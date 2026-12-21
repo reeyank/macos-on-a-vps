@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:49:13 +0000
+Subject: [PATCH 114/225] sys: DAIFSet/DAIFClr at EL1+ inline, without the
+ helper's hflags rebuild
+
+HELPER(msr_i_daifset/daifclear) call arm_rebuild_hflags, but DAIF is not
+an hflags input and daif_check only traps at EL0.  At EL1+ update
+env->daif inline: masking continues the block, unmasking leaves to the
+main loop only when an interrupt request is pending.  Linux disables and
+re-enables interrupts this way several times per syscall; with the
+hflags memo this takes the memo hit rate on a getppid loop from 0% to
+~100% (400K hits / 165 misses) and the loop from 0.28 to 0.21 s.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 32 +++++++++++++++++++++++++-------
+ 1 file changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 0ba5e18..94cb1dd 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -342,6 +342,24 @@ static bool tr_pstate(MaclCtx *c)
+         macl_exit_goto_tb(c, c->pc + 4);
+         return true;
+     }
++    if (op1 == 3 && (op2 == 6 || op2 == 7) && c->dc.current_el != 0) {
++        /*
++         * DAIFSet / DAIFClr at EL1+: no UMA trap (daif_check is EL0 only), and DAIF is not an
++         * hflags input, so the helper's arm_rebuild_hflags (~1 us, twice per Linux syscall) is
++         * a no-op for the TB state: update env->daif inline.  Masking needs no block end;
++         * unmasking leaves to the main loop only when an interrupt is pending.
++         */
++        uint32_t m = (imm << 6) & PSTATE_DAIF;
++
++        macl_flags_clobber(c);
++        if (op2 == 6) {
++            x_alu_mi(c, XA_OR, 0, HR_ENV, offsetof(CPUARMState, daif), m);
++        } else {
++            x_alu_mi(c, XA_AND, 0, HR_ENV, offsetof(CPUARMState, daif), ~m);
++            exit_if_irq_pending(c, c->pc + 4);
++        }
++        return true;
++    }
+     if (op1 == 3 && op2 == 6) {                     /* DAIFSet */
+         call_env_i32(c, HELPER(msr_i_daifset), 2, imm);
+         macl_exit_goto_tb(c, c->pc + 4);
+@@ -357,13 +375,6 @@ static bool tr_pstate(MaclCtx *c)
+ 
+ /* ------------------------------------------------------------------ MRS / MSR */
+ 
+-/*
+- * Generic sysreg access.  TCG's handle_sys picks, at translation time, between a plain field
+- * load/store, a CONST, or a readfn/writefn helper, with an optional runtime access check
+- * (access_check_cp_reg) and a hflags rebuild + TB end on writes.  The translation-time decisions
+- * are mirrored in tr_sysreg; this function performs the runtime steps in C for the forms that
+- * are not worth an inline fast path.  Returns the value read (0 for writes).
+- */
+ /*
+  * access_check_cp_reg without its per-call hash lookup of the register.  ri is the translating
+  * vCPU's copy; ARMCPRegInfo carries no per-vCPU data (all state is in env), so its accessfn may
+@@ -383,6 +394,13 @@ static const void *macl_cp_access(CPUARMState *env, const ARMCPRegInfo *ri, uint
+     return HELPER(access_check_cp_reg)(env, key, syndrome, isread);
+ }
+ 
++/*
++ * Generic sysreg access.  TCG's handle_sys picks, at translation time, between a plain field
++ * load/store, a CONST, or a readfn/writefn helper, with an optional runtime access check
++ * (access_check_cp_reg) and a hflags rebuild + TB end on writes.  The translation-time decisions
++ * are mirrored in tr_sysreg; this function performs the runtime steps in C for the forms that
++ * are not worth an inline fast path.  Returns the value read (0 for writes).
++ */
+ static uint64_t macl_sys_exec(CPUARMState *env, uint32_t insn, uint32_t el,
+                               const void *ri_p, uint64_t val, uint32_t check)
+ {
+-- 
+2.56.1
+

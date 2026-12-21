@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:41:24 +0000
+Subject: [PATCH 168/225] tcg: cross-address-space TB cache for jump-cache
+ misses (MACL ujc)
+
+The per-ASID bank jump cache is cold for every new address space, so each
+exec'd process, shared library or relaunched binary pays an htable lookup for
+its one-shot indirect branches even though the TB (keyed by physical page) is
+already there: on a whole macOS headless run 322M user helper lookups went to
+the htable with 2.8M jump-cache hits, and tb_lookup + tb_htable_lookup +
+qht_lookup_custom were 14.7% of samples on plutil10.  When the shared kernel
+cache is flushed the same happens to kernel lookups.
+
+Add a per-vCPU cross-address-space cache (ujc, QEMU_MACL_UJC_BITS=0 disables,
+bits-10 page bits) that every ASID bank shares and that is never swapped.  It
+is probed in tb_htable_lookup, after get_page_addr_code, so a hit re-validates
+the stored pc against the physical page the pc maps to now, requires a
+single-page TB, and compares cs_base/flags/cflags exactly as tb_lookup_cmp
+does; a TB invalidated since it was cached carries CF_INVALID and fails that
+test, and tb_flush (which recycles TB memory) clears the table.  A hit skips
+tb_hash_func, the qht probe and tb_lookup_cmp; the bank jump cache is still
+filled as before.
+
+Linux guest exec bench: 167k ujc hits of 282k probes, exec 0.436 vs 0.448 s
+min / 0.465 vs 0.483 s median interleaved, pipe unchanged, all bench results
+identical.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c     | 82 +++++++++++++++++++++++++++++++++++++++-
+ accel/tcg/cputlb.c       |  1 +
+ accel/tcg/tb-jmp-cache.h | 10 +++++
+ accel/tcg/tb-maint.c     |  3 ++
+ 4 files changed, 95 insertions(+), 1 deletion(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index e6fbd02..e2b5cde 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -195,12 +195,48 @@ static bool tb_lookup_cmp(const void *p, const void *d)
+     return false;
+ }
+ 
++/*
++ * MACL cross-address-space TB cache ("ujc", tb-jmp-cache.h): a TB stored here is reused only if
++ * its stored pc is this pc, its first page is still the physical page this pc maps to now, it is
++ * single-page, and its cs_base/flags/cflags match this lookup exactly - the same conditions
++ * tb_lookup_cmp checks for the first page, with the physical page re-read from the current
++ * translation rather than trusted from a per-ASID fill.  A TB invalidated since it was cached
++ * has CF_INVALID in cflags and fails the last test; tb_flush, which recycles TB memory, clears
++ * the table (macl_tb_ujc_flush).  It sits after the bank/kernel jump cache, so it only serves
++ * lookups whose direct-mapped jump-cache entry is cold: a new address space's user code, and
++ * kernel code after a shared kernel jump cache was flushed.
++ */
++static inline TranslationBlock *macl_ujc_lookup(CPUJumpCache *ujc, const TCGTBCPUState *s,
++                                                tb_page_addr_t phys_pc)
++{
++    uint32_t h = tb_jmp_cache_index(ujc, s->pc);
++    TranslationBlock *tb = qatomic_read(&ujc->array[h].tb);
++
++    if (tb && ujc->array[h].pc == s->pc && tb_page_addr0(tb) == phys_pc &&
++        tb_page_addr1(tb) == (tb_page_addr_t)-1 &&
++        tb->cs_base == s->cs_base && tb->flags == s->flags &&
++        tb_cflags(tb) == s->cflags) {
++        return tb;
++    }
++    return NULL;
++}
++
++void macl_tb_ujc_flush(CPUState *cpu)
++{
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++
++    if (jc && jc->ujc) {
++        tb_jmp_cache_clear_one(jc->ujc);
++    }
++}
++
+ static TranslationBlock * __attribute__((noinline))
+ tb_htable_lookup(CPUState *cpu, const TCGTBCPUState *sp)
+ {
+     TCGTBCPUState s = *sp;
+     tb_page_addr_t phys_pc;
+     struct tb_desc desc;
++    CPUJumpCache *ujc;
+     uint32_t h;
+ 
+     desc.s = s;
+@@ -210,9 +246,27 @@ tb_htable_lookup(CPUState *cpu, const TCGTBCPUState *sp)
+         return NULL;
+     }
+     desc.page_addr0 = phys_pc;
++    ujc = cpu->tb_jmp_cache->ujc;
++    if (unlikely(ujc != NULL)) {
++        TranslationBlock *tb = macl_ujc_lookup(ujc, &s, phys_pc);
++
++        if (unlikely(macl_jcstat_on)) {
++            macl_ujcstat[tb ? 0 : 1]++;
++        }
++        if (tb) {
++            return tb;
++        }
++    }
+     h = tb_hash_func(phys_pc, (s.cflags & CF_PCREL ? 0 : s.pc),
+                      s.flags, s.cs_base, s.cflags);
+-    return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
++    {
++        TranslationBlock *tb = qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
++
++        if (unlikely(ujc != NULL) && tb && tb_page_addr1(tb) == (tb_page_addr_t)-1) {
++            tb_jmp_cache_set(ujc, tb_jmp_cache_index(ujc, s.pc), s.pc, tb);
++        }
++        return tb;
++    }
+ }
+ 
+ /**
+@@ -247,6 +301,7 @@ uint64_t macl_ds_kind[4];           /* dispatch_miss calls by kind (macl-dispatc
+ bool macl_ds_kind_on;
+ bool macl_jcstat_on;
+ uint64_t macl_jcstat[12];
++uint64_t macl_ujcstat[2];           /* hits, misses */
+ bool macl_irqstat_on;               /* kick path (tcg-accel-ops.c) */
+ uint64_t macl_irqstat[4];
+ 
+@@ -291,6 +346,12 @@ static void macl_dstats_print(void)
+             " tb-flush %" PRIu64 "\n",
+             macl_jcstat[6], macl_jcstat[7], macl_jcstat[8], macl_jcstat[9],
+             macl_jcstat[10], macl_jcstat[11]);
++    {
++        extern int macl_ujc_bits, macl_ujc_page_bits;
++
++        fprintf(stderr, "MACL dstats: ujc hits %" PRIu64 " misses %" PRIu64 " (bits %d/%d)\n",
++                macl_ujcstat[0], macl_ujcstat[1], macl_ujc_bits, macl_ujc_page_bits);
++    }
+     {
+         fprintf(stderr, "MACL dstats: irq kicks: calls %" PRIu64 " skipped-already-pending %" PRIu64
+                 " (cross-thread %" PRIu64 ") kicked-halted %" PRIu64 "\n",
+@@ -1305,6 +1366,12 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+ 
+             cpu->tb_jmp_cache->kjc = tb_jmp_cache_alloc(macl_kjc_bits, pb);
+         }
++        if (e && *e == '1' && macl_ujc_bits) {
++            int pb = macl_ujc_page_bits >= 0 ? macl_ujc_page_bits
++                   : macl_ujc_bits >= 17 ? macl_ujc_bits - 10 : macl_ujc_bits / 2;
++
++            cpu->tb_jmp_cache->ujc = tb_jmp_cache_alloc(macl_ujc_bits, MIN(pb, macl_ujc_bits));
++        }
+     }
+ #endif
+     tlb_init(cpu);
+@@ -1321,6 +1388,8 @@ int macl_jc_page_bits = -1;         /* < 0: bits / 2 */
+ int macl_kjc_mode = 1;
+ int macl_kjc_bits = TB_JMP_KCACHE_BITS;
+ int macl_kjc_page_bits = -1;        /* < 0: bits - 8 when bits >= TCACHE_BITS, else bits / 2 */
++int macl_ujc_bits = 17;             /* 0 disables the cross-address-space user cache */
++int macl_ujc_page_bits = -1;        /* < 0: bits - 10 when bits >= 17, else bits / 2 */
+ 
+ #ifndef CONFIG_USER_ONLY
+ static void macl_jc_config(void)
+@@ -1352,6 +1421,14 @@ static void macl_jc_config(void)
+     if (e) {
+         macl_kjc_page_bits = MIN(MAX(atoi(e), 0), 12);
+     }
++    e = getenv("QEMU_MACL_UJC_BITS");
++    if (e) {
++        macl_ujc_bits = MIN(MAX(atoi(e), 0), 20);
++    }
++    e = getenv("QEMU_MACL_UJC_PAGE_BITS");
++    if (e) {
++        macl_ujc_page_bits = MIN(MAX(atoi(e), 0), 12);
++    }
+ }
+ #endif
+ 
+@@ -1366,5 +1443,8 @@ void tcg_exec_unrealizefn(CPUState *cpu)
+     if (cpu->tb_jmp_cache->kjc != cpu->tb_jmp_cache) {
+         g_free_rcu(cpu->tb_jmp_cache->kjc, rcu);
+     }
++    if (cpu->tb_jmp_cache->ujc) {
++        g_free_rcu(cpu->tb_jmp_cache->ujc, rcu);
++    }
+     g_free_rcu(cpu->tb_jmp_cache, rcu);
+ }
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 2c3c81d..2db42af 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -842,6 +842,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+                 tlb_mmu_init(&nb->d[k], &nb->f[k], now);
+             }
+             nb->jc = tb_jmp_cache_new();
++            nb->jc->ujc = c->jc->ujc;       /* MACL: shared by every bank, never swapped */
+             if (c->jc->kjc_own) {
+                 nb->jc->kjc = tb_jmp_cache_new_like(c->jc->kjc);
+                 nb->jc->kjc_own = true;
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index 2554c4c..04ad73d 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -31,6 +31,14 @@ typedef struct CPUJumpCache {
+      * mappings stay warm across context switches; see tb_jmp_cache_for().
+      */
+     struct CPUJumpCache *kjc;
++    /*
++     * MACL (system mode): the per-vCPU cross-address-space user cache ("ujc"), shared by every
++     * ASID bank and never swapped.  It holds TTBR0-half TBs and validates each hit against the
++     * physical page the pc maps to now (see macl_ujc_lookup), so a TB survives context switches
++     * and stays usable when the same physical page is mapped at the same pc in another address
++     * space (the same executable run again, shared libraries).  NULL when not enabled.
++     */
++    struct CPUJumpCache *ujc;
+     /*
+      * Geometry: @size entries; in system mode each guest page hashes to a group of
+      * 2^@page_bits consecutive entries (see tb-hash.h).  The default cache is
+@@ -70,6 +78,8 @@ typedef struct CPUJumpCache {
+  * guest page; defaults: bits/2, and bits-8 when bits >= 17).
+  */
+ extern int macl_jc_bits, macl_jc_page_bits, macl_kjc_mode, macl_kjc_bits, macl_kjc_page_bits;
++extern int macl_ujc_bits, macl_ujc_page_bits;
++extern uint64_t macl_ujcstat[2];
+ 
+ /* The cache to use for virtual pc (or page) @pc. */
+ static inline CPUJumpCache *tb_jmp_cache_for(CPUJumpCache *jc, vaddr pc)
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 0308ffe..705782e 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -779,7 +779,10 @@ void tb_flush__exclusive_or_serial(void)
+            (current_cpu && cpu_in_serial_context(current_cpu)));
+ 
+     CPU_FOREACH(cpu) {
++        extern void macl_tb_ujc_flush(CPUState *cpu);
++
+         tcg_flush_jmp_cache(cpu);
++        macl_tb_ujc_flush(cpu);     /* MACL: cached TB pointers outlive nothing here */
+     }
+ 
+     qht_reset_size(&tb_ctx.htable, CODE_GEN_HTABLE_SIZE);
+-- 
+2.56.1
+

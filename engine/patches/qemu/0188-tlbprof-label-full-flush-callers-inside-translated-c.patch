@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:04:03 +0000
+Subject: [PATCH 188/225] tlbprof: label full-flush callers inside translated
+ code
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 1136999..ca3507d 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1403,7 +1403,8 @@ static void tlb_fsrc_print(int secs)
+         dladdr((void *)ra, &info);
+         fprintf(stderr, "fflush-src/%ds +0x%lx %s idx 0x%lx: %lu\n", secs,
+                 (unsigned long)(ra - (uintptr_t)info.dli_fbase),
+-                info.dli_sname ? info.dli_sname : "?",
++                info.dli_sname ? info.dli_sname :
++                info.dli_fbase ? "?" : "jit(writefn called from translated code)",
+                 (unsigned long)qatomic_read(&tlb_fsrc[i].idx),
+                 (unsigned long)(n - prev[i]));
+         prev[i] = n;
+-- 
+2.56.1
+

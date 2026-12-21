@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:50:33 +0000
+Subject: [PATCH 172/225] macl/mem: in-place TBI sign-extension when both TBI
+ bits are set
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index cdc5f12..359e947 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -53,6 +53,11 @@ static void clean_tbi(MaclCtx *c)
+     if (tbi == 0) {
+         return;
+     }
++    if (tbi == 3 && regime_has_2_ranges(c->dc.mmu_idx)) {
++        x_shift_ri(c, XS_SHL, 1, HR_RAX, 8);
++        x_shift_ri(c, XS_SAR, 1, HR_RAX, 8);
++        return;
++    }
+     x_mov_rr(c, 1, HR_RCX, HR_RAX);
+     x_shift_ri(c, XS_SHL, 1, HR_RCX, 8);
+     x_shift_ri(c, XS_SAR, 1, HR_RCX, 8);
+-- 
+2.56.1
+

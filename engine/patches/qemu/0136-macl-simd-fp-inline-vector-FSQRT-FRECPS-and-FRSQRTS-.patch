@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:30:26 +0000
+Subject: [PATCH 136/225] macl simd-fp: inline vector FSQRT, FRECPS and FRSQRTS
+ (s/d) on the exponent-window path
+
+FRECPS = 2 - n*m and FRSQRTS = (3 - n*m)/2 are one fused op (the halving is
+exact inside the window); FSQRT takes +-window inputs (or +0).  All three need
+Inexact already recorded, else the helper.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 63 +++++++++++++++++++++++++++----
+ 1 file changed, 55 insertions(+), 8 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index 7d38273..cb11b32 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -736,10 +736,10 @@ FN3(f_vector_ah_fabd, gvec_ah_fabd_h, gvec_ah_fabd_s, gvec_ah_fabd_d)
+ TRANS(FABD_v, do_fp3_vector_fast, a, 6, f_vector_fabd, f_vector_ah_fabd)
+ FN3(f_vector_frecps, gvec_recps_h, gvec_recps_s, gvec_recps_d)
+ FN3(f_vector_ah_frecps, gvec_ah_recps_h, gvec_ah_recps_s, gvec_ah_recps_d)
+-TRANS(FRECPS_v, do_fp3_vector_ah_2fn, a, 0, f_vector_frecps, f_vector_ah_frecps)
++TRANS(FRECPS_v, do_fp3_vector_fast, a, 7, f_vector_frecps, f_vector_ah_frecps)
+ FN3(f_vector_frsqrts, gvec_rsqrts_h, gvec_rsqrts_s, gvec_rsqrts_d)
+ FN3(f_vector_ah_frsqrts, gvec_ah_rsqrts_h, gvec_ah_rsqrts_s, gvec_ah_rsqrts_d)
+-TRANS(FRSQRTS_v, do_fp3_vector_ah_2fn, a, 0, f_vector_frsqrts, f_vector_ah_frsqrts)
++TRANS(FRSQRTS_v, do_fp3_vector_fast, a, 8, f_vector_frsqrts, f_vector_ah_frsqrts)
+ FN3(f_vector_faddp, gvec_faddp_h, gvec_faddp_s, gvec_faddp_d)
+ TRANS(FADDP_v, do_fp3_vector_mm, a, 4, true, f_vector_faddp, NULL)
+ FN3(f_vector_fmaxp, gvec_fmaxp_h, gvec_fmaxp_s, gvec_fmaxp_d)
+@@ -1244,6 +1244,7 @@ static bool trans_FCVTXN_s(DisasContext *s, arg_rr_e *a)
+ 
+ enum {
+     VU_FRINT, VU_FRINTX, VU_FRINTA, VU_FCVTS, VU_FCVTU, VU_FCVTAS, VU_FCVTAU, VU_SCVTF, VU_UCVTF,
++    VU_FSQRT,
+ };
+ 
+ static void emit_vun_fast(MaclCtx *c, int op, int imm, int esz, bool q, int rd, int rn,
+@@ -1256,6 +1257,13 @@ static bool do_fp1_vector(DisasContext *s, arg_qrr_e *a, const FPScalar1 *f, int
+     if (check <= 0) {
+         return check == 0;
+     }
++    if (f == &f_scalar_fsqrt && (a->esz == MO_32 || a->esz == MO_64) && !s->fpcr_ah) {
++        emit_vun_fast(mc(s), VU_FSQRT, 0, a->esz, a->q, a->rd, a->rn, (void *)rt_fp1,
++                      PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_Q(a->q) |
++                      PK_RMODE(rmode) | PK_FPST(FPST_A64) | PK_MISC(1),
++                      fps_fn(f, a->esz), NULL, 0);
++        return true;
++    }
+     if ((f == &f_scalar_frint || f == &f_scalar_frintx) && (a->esz == MO_32 || a->esz == MO_64) &&
+         !s->fpcr_ah) {
+         static const int8_t imm_of[] = {
+@@ -2216,6 +2224,12 @@ static const uint32_t vk[] QEMU_ALIGNED(16) = {
+     K2(897),                                /* 320 double->single window low exponent */
+     K4(0x00800000u << 1),                   /* 336 min normal, single (on bits << 1) */
+     K2(0x0010000000000000ull << 1),         /* 352 min normal, double */
++    K4(0x40000000u),                        /* 368 2.0f */
++    K2(0x4000000000000000ull),              /* 384 2.0 */
++    K4(0x40400000u),                        /* 400 3.0f */
++    K2(0x4008000000000000ull),              /* 416 3.0 */
++    K4(0x3f000000u),                        /* 432 0.5f */
++    K2(0x3fe0000000000000ull),              /* 448 0.5 */
+ #undef K4
+ #undef K2
+ };
+@@ -2224,6 +2238,7 @@ enum {
+     VK_SIGN_D = 96, VK_ONE_S = 112, VK_ONE_D = 128, VK_HALFM_S = 144, VK_HALFM_D = 160,
+     VK_2P31 = 176, VK_U31MAX = 192, VK_LO16 = 208, VK_65536 = 224, VK_HABS = 240, VK_HINF = 256,
+     VK_HWLO = 272, VK_HWSPAN = 288, VK_DSHI = 304, VK_DSLO = 320, VK_MINN_S = 336, VK_MINN_D = 352,
++    VK_TWO_S = 368, VK_TWO_D = 384, VK_THREE_S = 400, VK_THREE_D = 416, VK_HALF_S = 432, VK_HALF_D = 448,
+ };
+ 
+ static void vk_base(MaclCtx *c)
+@@ -2346,6 +2361,7 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+     const int S0 = MACL_VC_S0, S1 = MACL_VC_S1, S2 = MACL_VC_S2;
+     const int lm = lanes_mask(dbl, q);
+     const int op = kind == 6 ? 1 : kind;
++    const bool acc = op == 4 || op == 5, step = op == 7 || op == 8;
+     int j[6], nj = 0, j_mx, j_join;
+     int xn, xm = -1, xa = -1, xd, xmv;
+     VSlow sl = { .gfn = slow, .nvec = nvec, .sv = { rd, rn, rm, rd }, .data = data,
+@@ -2355,7 +2371,7 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+     if (!bc) {
+         xm = macl_vc_get(c, rm);
+     }
+-    if (op >= 4) {
++    if (acc) {
+         xa = macl_vc_get(c, rd);
+     }
+     xd = macl_vc_dst(c, rd);
+@@ -2379,15 +2395,29 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+     }
+     vw_bad(c, dbl, xn, S0, S2, true, true);
+     vw_bad(c, dbl, xmv, S0, S2, op != 3, false);
+-    if (op >= 4) {
++    if (acc) {
+         vw_bad(c, dbl, xa, S0, S2, true, false);
+         x_vmovaps(c, S0, xa);
+     }
+-    x_vfp_arith(c, op, dbl, S0, xn, xmv);
++    if (step) {
++        /* FRECPS: 2 - n*m, FRSQRTS: (3 - n*m) / 2, both fused (halving exact in the window) */
++        x_vex_rm(c, dbl, 1, 0, 0, 0x28, S0, 0, HR_RDX,
++                 op == 7 ? (dbl ? VK_TWO_D : VK_TWO_S) : (dbl ? VK_THREE_D : VK_THREE_S));
++        x_vfp_arith(c, 5, dbl, S0, xn, xmv);
++        if (op == 8) {
++            x_v3k(c, dbl, 1, 0x59, S0, S0, dbl ? VK_HALF_D : VK_HALF_S);
++        }
++    } else {
++        x_vfp_arith(c, op, dbl, S0, xn, xmv);
++    }
+     vw_bad(c, dbl, S0, S1, S2, true, false);
+     x_test_ri(c, 0, HR_RAX, lm);
+     j[nj++] = x_jcc(c, XC_NE);
+     j_join = x_jmp(c);
++    if (step) {
++        j[nj++] = j_mx;                 /* Inexact not yet recorded: helper */
++        goto join;
++    }
+ 
+     /* MXCSR path: q=0 operands get their low half duplicated so the upper lanes raise exactly
+      * the flags of the real ones */
+@@ -2405,7 +2435,7 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+         x_vdup_lo64(c, S1, xm);
+         xm = S1;
+     }
+-    if (op >= 4) {
++    if (acc) {
+         if (q) {
+             x_vmovaps(c, S0, xa);
+         } else {
+@@ -2434,6 +2464,7 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+     x_test_ri(c, 0, HR_RAX, lm);
+     j[nj++] = x_jcc(c, XC_NE);
+ 
++join:
+     x_patch_here(c, j_join);
+     if (kind == 6) {
+         x_vshi(c, dbl, 6, S0, S0, 1);                  /* |x|: shift the sign out and back */
+@@ -2546,7 +2577,7 @@ static void emit_vun_fast(MaclCtx *c, int op, int imm, int esz, bool q, int rd,
+     macl_slow_prep_lite(c);
+     emit_vfpcr_guard(c, j, &nj);
+     vk_base(c);
+-    if (dbl && op >= VU_FCVTS) {
++    if (dbl && op >= VU_FCVTS && op <= VU_UCVTF) {
+         emit_vcvt_d(c, op, imm, xn, j, &nj);
+         inexact = true;
+         op = -1;
+@@ -2554,6 +2585,17 @@ static void emit_vun_fast(MaclCtx *c, int op, int imm, int esz, bool q, int rd,
+     switch (op) {
+     case -1:
+         break;
++    case VU_FSQRT:
++        /* positive window values (or +0): the root is in the window, only Inexact possible */
++        x_test_mem(c, 0, HR_ENV, fpst_ofs, 0x10);
++        j[nj++] = x_jcc(c, XC_E);
++        vw_bad(c, dbl, xn, S1, S2, true, true);
++        x_vmsk(c, dbl, HR_RCX, xn);
++        x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RCX);
++        x_test_ri(c, 0, HR_RAX, lm);
++        j[nj++] = x_jcc(c, XC_NE);
++        x_v3(c, dbl, 1, 0x51, S0, 0, xn);                   /* vsqrtp */
++        break;
+     case VU_FRINT:
+     case VU_FRINTX:
+     case VU_FRINTA:
+@@ -2914,7 +2956,12 @@ static bool do_fp3_vector_fast(DisasContext *s, arg_qrrr_e *a, int kind,
+ {
+     MFn * const *t = (s->fpcr_ah && fah) ? fah : fnormal;
+     MemOp esz = a->esz;
+-    int check = fp_access_check_vector_hsd(s, a->q, esz);
++    int check;
++
++    if (kind >= 7 && s->fpcr_ah) {
++        return do_fp3_vector_ah_2fn(s, a, 0, fnormal, fah);     /* FPST_AH */
++    }
++    check = fp_access_check_vector_hsd(s, a->q, esz);
+ 
+     if (check <= 0) {
+         return check == 0;
+-- 
+2.56.1
+

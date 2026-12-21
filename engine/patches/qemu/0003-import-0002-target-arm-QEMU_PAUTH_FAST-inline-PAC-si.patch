@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:36:36 +0000
+Subject: [PATCH 003/225] import:
+ 0002-target-arm-QEMU_PAUTH_FAST-inline-PAC-sign-and-auth.patch
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/translate-a64.c | 88 +++++++++++++++++++++++++++-------
+ 1 file changed, 71 insertions(+), 17 deletions(-)
+
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index 9412549..cfd3666 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -1943,6 +1943,55 @@ static bool trans_RET(DisasContext *s, arg_r *a)
+     return true;
+ }
+ 
++/*
++ * tcg-speed prototype: QEMU_PAUTH_FAST=1 makes PAC* an identity (no signature
++ * is inserted) and AUT* an inline canonical-pointer check that only calls
++ * the real helper when the pointer carries non-canonical high bits.
++ */
++static int pauth_fast_mode = -1;
++static bool pauth_fast(void)
++{
++    if (pauth_fast_mode < 0) {
++        const char *e = getenv("QEMU_PAUTH_FAST");
++        pauth_fast_mode = e && *e == '1';
++    }
++    return pauth_fast_mode;
++}
++
++static void gen_pauth_sign(NeonGenTwo64OpEnvFn *fn, TCGv_i64 d, TCGv_env env,
++                           TCGv_i64 x, TCGv_i64 m)
++{
++    if (pauth_fast()) {
++        tcg_gen_mov_i64(d, x);
++    } else {
++        fn(d, env, x, m);
++    }
++}
++
++static void gen_pauth_auth(NeonGenTwo64OpEnvFn *fn, TCGv_i64 d, TCGv_env env,
++                           TCGv_i64 x, TCGv_i64 m)
++{
++    TCGLabel *slow, *done;
++    TCGv_i64 t;
++
++    if (!pauth_fast()) {
++        fn(d, env, x, m);
++        return;
++    }
++    slow = gen_new_label();
++    done = gen_new_label();
++    t = tcg_temp_new_i64();
++    tcg_gen_shli_i64(t, x, 8);
++    tcg_gen_sari_i64(t, t, 55);
++    tcg_gen_addi_i64(t, t, 1);
++    tcg_gen_brcondi_i64(TCG_COND_GTU, t, 1, slow);
++    tcg_gen_mov_i64(d, x);
++    tcg_gen_br(done);
++    gen_set_label(slow);
++    fn(d, env, x, m);
++    gen_set_label(done);
++}
++
+ static TCGv_i64 auth_branch_target(DisasContext *s, TCGv_i64 dst,
+                                    TCGv_i64 modifier, bool use_key_a)
+ {
+@@ -1958,9 +2007,9 @@ static TCGv_i64 auth_branch_target(DisasContext *s, TCGv_i64 dst,
+ 
+     truedst = tcg_temp_new_i64();
+     if (use_key_a) {
+-        gen_helper_autia_combined(truedst, tcg_env, dst, modifier);
++        gen_pauth_auth(gen_helper_autia_combined, truedst, tcg_env, dst, modifier);
+     } else {
+-        gen_helper_autib_combined(truedst, tcg_env, dst, modifier);
++        gen_pauth_auth(gen_helper_autib_combined, truedst, tcg_env, dst, modifier);
+     }
+     return truedst;
+ }
+@@ -2218,7 +2267,7 @@ static bool trans_XPACLRI(DisasContext *s, arg_XPACLRI *a)
+ static bool trans_PACIA1716(DisasContext *s, arg_PACIA1716 *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_pacia(cpu_X[17], tcg_env, cpu_X[17], cpu_X[16]);
++        gen_pauth_sign(gen_helper_pacia, cpu_X[17], tcg_env, cpu_X[17], cpu_X[16]);
+     }
+     return true;
+ }
+@@ -2226,7 +2275,7 @@ static bool trans_PACIA1716(DisasContext *s, arg_PACIA1716 *a)
+ static bool trans_PACIB1716(DisasContext *s, arg_PACIB1716 *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_pacib(cpu_X[17], tcg_env, cpu_X[17], cpu_X[16]);
++        gen_pauth_sign(gen_helper_pacib, cpu_X[17], tcg_env, cpu_X[17], cpu_X[16]);
+     }
+     return true;
+ }
+@@ -2234,7 +2283,7 @@ static bool trans_PACIB1716(DisasContext *s, arg_PACIB1716 *a)
+ static bool trans_AUTIA1716(DisasContext *s, arg_AUTIA1716 *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_autia(cpu_X[17], tcg_env, cpu_X[17], cpu_X[16]);
++        gen_pauth_auth(gen_helper_autia, cpu_X[17], tcg_env, cpu_X[17], cpu_X[16]);
+     }
+     return true;
+ }
+@@ -2242,7 +2291,7 @@ static bool trans_AUTIA1716(DisasContext *s, arg_AUTIA1716 *a)
+ static bool trans_AUTIB1716(DisasContext *s, arg_AUTIB1716 *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_autib(cpu_X[17], tcg_env, cpu_X[17], cpu_X[16]);
++        gen_pauth_auth(gen_helper_autib, cpu_X[17], tcg_env, cpu_X[17], cpu_X[16]);
+     }
+     return true;
+ }
+@@ -2278,7 +2327,7 @@ static bool trans_GCSB(DisasContext *s, arg_GCSB *a)
+ static bool trans_PACIAZ(DisasContext *s, arg_PACIAZ *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_pacia(cpu_X[30], tcg_env, cpu_X[30], tcg_constant_i64(0));
++        gen_pauth_sign(gen_helper_pacia, cpu_X[30], tcg_env, cpu_X[30], tcg_constant_i64(0));
+     }
+     return true;
+ }
+@@ -2286,7 +2335,7 @@ static bool trans_PACIAZ(DisasContext *s, arg_PACIAZ *a)
+ static bool trans_PACIASP(DisasContext *s, arg_PACIASP *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_pacia(cpu_X[30], tcg_env, cpu_X[30], cpu_X[31]);
++        gen_pauth_sign(gen_helper_pacia, cpu_X[30], tcg_env, cpu_X[30], cpu_X[31]);
+     }
+     return true;
+ }
+@@ -2294,7 +2343,7 @@ static bool trans_PACIASP(DisasContext *s, arg_PACIASP *a)
+ static bool trans_PACIBZ(DisasContext *s, arg_PACIBZ *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_pacib(cpu_X[30], tcg_env, cpu_X[30], tcg_constant_i64(0));
++        gen_pauth_sign(gen_helper_pacib, cpu_X[30], tcg_env, cpu_X[30], tcg_constant_i64(0));
+     }
+     return true;
+ }
+@@ -2302,7 +2351,7 @@ static bool trans_PACIBZ(DisasContext *s, arg_PACIBZ *a)
+ static bool trans_PACIBSP(DisasContext *s, arg_PACIBSP *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_pacib(cpu_X[30], tcg_env, cpu_X[30], cpu_X[31]);
++        gen_pauth_sign(gen_helper_pacib, cpu_X[30], tcg_env, cpu_X[30], cpu_X[31]);
+     }
+     return true;
+ }
+@@ -2310,7 +2359,7 @@ static bool trans_PACIBSP(DisasContext *s, arg_PACIBSP *a)
+ static bool trans_AUTIAZ(DisasContext *s, arg_AUTIAZ *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_autia(cpu_X[30], tcg_env, cpu_X[30], tcg_constant_i64(0));
++        gen_pauth_auth(gen_helper_autia, cpu_X[30], tcg_env, cpu_X[30], tcg_constant_i64(0));
+     }
+     return true;
+ }
+@@ -2318,7 +2367,7 @@ static bool trans_AUTIAZ(DisasContext *s, arg_AUTIAZ *a)
+ static bool trans_AUTIASP(DisasContext *s, arg_AUTIASP *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_autia(cpu_X[30], tcg_env, cpu_X[30], cpu_X[31]);
++        gen_pauth_auth(gen_helper_autia, cpu_X[30], tcg_env, cpu_X[30], cpu_X[31]);
+     }
+     return true;
+ }
+@@ -2326,7 +2375,7 @@ static bool trans_AUTIASP(DisasContext *s, arg_AUTIASP *a)
+ static bool trans_AUTIBZ(DisasContext *s, arg_AUTIBZ *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_autib(cpu_X[30], tcg_env, cpu_X[30], tcg_constant_i64(0));
++        gen_pauth_auth(gen_helper_autib, cpu_X[30], tcg_env, cpu_X[30], tcg_constant_i64(0));
+     }
+     return true;
+ }
+@@ -2334,7 +2383,7 @@ static bool trans_AUTIBZ(DisasContext *s, arg_AUTIBZ *a)
+ static bool trans_AUTIBSP(DisasContext *s, arg_AUTIBSP *a)
+ {
+     if (s->pauth_active) {
+-        gen_helper_autib(cpu_X[30], tcg_env, cpu_X[30], cpu_X[31]);
++        gen_pauth_auth(gen_helper_autib, cpu_X[30], tcg_env, cpu_X[30], cpu_X[31]);
+     }
+     return true;
+ }
+@@ -4349,10 +4398,10 @@ static bool trans_LDRA(DisasContext *s, arg_LDRA *a)
+ 
+     if (s->pauth_active) {
+         if (!a->m) {
+-            gen_helper_autda_combined(dirty_addr, tcg_env, dirty_addr,
++            gen_pauth_auth(gen_helper_autda_combined, dirty_addr, tcg_env, dirty_addr,
+                                       tcg_constant_i64(0));
+         } else {
+-            gen_helper_autdb_combined(dirty_addr, tcg_env, dirty_addr,
++            gen_pauth_auth(gen_helper_autdb_combined, dirty_addr, tcg_env, dirty_addr,
+                                       tcg_constant_i64(0));
+         }
+     }
+@@ -9084,7 +9133,12 @@ static bool gen_pacaut(DisasContext *s, arg_pacaut *a, NeonGenTwo64OpEnvFn fn)
+     }
+     if (s->pauth_active) {
+         tcg_rd = cpu_reg(s, a->rd);
+-        fn(tcg_rd, tcg_env, tcg_rd, tcg_rn);
++        if (fn == gen_helper_pacia || fn == gen_helper_pacib ||
++            fn == gen_helper_pacda || fn == gen_helper_pacdb) {
++            gen_pauth_sign(fn, tcg_rd, tcg_env, tcg_rd, tcg_rn);
++        } else {
++            gen_pauth_auth(fn, tcg_rd, tcg_env, tcg_rd, tcg_rn);
++        }
+     }
+     return true;
+ }
+-- 
+2.56.1
+

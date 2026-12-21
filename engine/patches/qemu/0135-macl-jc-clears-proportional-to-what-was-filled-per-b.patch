@@ -1,0 +1,433 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:22:59 +0000
+Subject: [PATCH 135/225] macl jc: clears proportional to what was filled;
+ per-bank kernel caches once a non-global TTBR1 translation is seen; A/B knobs
+
+Each CPUJumpCache keeps a 512-bit map of regions filled since their last
+clear (set after the entry store by tb_jmp_cache_set, the only insert
+path).  tb_jmp_cache_clear empties only those regions, so a stale/new
+ASID bank's 16K-entry cache (~88K cycles per switch measured by tlb2)
+and the 128K-entry kernel cache cost what was used.  Per-page clears
+(tb_jmp_cache_clear_page) skip regions never filled.
+
+Once a non-global TTBR1 translation is filled (XNU), the shared kernel
+cache used to be cleared on every ASID switch.  Now every bank gets its
+own kernel cache (cleared with its bank) instead; QEMU_MACL_KJC=2 keeps
+the old behaviour.
+
+Runtime knobs (system mode, read at vCPU realize/first translation):
+QEMU_MACL_KJC=0 no kernel cache split, 1 auto (default), 2 shared and
+cleared per switch when nG, 3 per-bank from the start;
+QEMU_MACL_KJC_BITS=n, QEMU_MACL_JC_BITS=n (e.g. 12 = fb91 geometry);
+QEMU_MACL_HOT=0 disables pin-live (hot-entry) dispatch exits.
+DSTATS prints the mode and how often the kernel cache was split.
+
+Linux guest, min of 5: exec 0.568 -> 0.514 s, fork 0.141 -> 0.132,
+pexec(smp1) 0.796 -> 0.732, pipe/sys unchanged.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c                | 59 +++++++++++++++++--
+ accel/tcg/cputlb.c                  | 65 ++++++++++++++-------
+ accel/tcg/tb-jmp-cache.h            | 88 ++++++++++++++++++++++++++++-
+ target/arm/tcg/macl/macl-dispatch.c | 13 ++++-
+ 4 files changed, 194 insertions(+), 31 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 2485241..b8d0934 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -262,6 +262,16 @@ static void macl_dstats_print(void)
+         fprintf(stderr, "MACL dstats: %-18s %12" PRIu64 " %12" PRIu64 "\n",
+                 ds_names[i], t[0][i], t[1][i]);
+     }
++#ifndef CONFIG_USER_ONLY
++    {
++        extern uint64_t tlbstat_kjc_split;
++
++        fprintf(stderr, "MACL dstats: kjc %s, jc bits %d, kjc bits %d/%d, split to per-bank %" PRIu64 "x\n",
++                macl_kjc_mode == 0 ? "off" : macl_kjc_mode == 1 ? "auto" :
++                macl_kjc_mode == 3 ? "per-bank" : "shared",
++                macl_jc_bits, macl_kjc_bits, macl_kjc_page_bits, tlbstat_kjc_split);
++    }
++#endif
+     macl_ds_insn_print();
+     for (int b = 0; b < 32; b++) {
+         if (macl_ds_irqbit[b]) {
+@@ -359,8 +369,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+         return NULL;
+     }
+ 
+-    jc->array[hash].pc = s->pc;
+-    qatomic_set(&jc->array[hash].tb, tb);
++    tb_jmp_cache_set(jc, hash, s->pc, tb);
+ 
+ hit:
+     /*
+@@ -1150,8 +1159,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                  */
+                 jc = tb_jmp_cache_for(cpu->tb_jmp_cache, s.pc);
+                 h = tb_jmp_cache_index(jc, s.pc);
+-                jc->array[h].pc = s.pc;
+-                qatomic_set(&jc->array[h].tb, tb);
++                tb_jmp_cache_set(jc, h, s.pc, tb);
+             }
+ 
+ #ifndef CONFIG_USER_ONLY
+@@ -1224,6 +1232,10 @@ int cpu_exec(CPUState *cpu)
+     return excp;
+ }
+ 
++#ifndef CONFIG_USER_ONLY
++static void macl_jc_config(void);
++#endif
++
+ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+ {
+     static bool tcg_target_initialized;
+@@ -1246,6 +1258,9 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     /* Pick up one-insn-per-tb and -d nochain from the command line. */
+     tcg_update_cflags(cpu);
+ 
++#ifndef CONFIG_USER_ONLY
++    macl_jc_config();
++#endif
+     cpu->tb_jmp_cache = tb_jmp_cache_new();
+ #ifndef CONFIG_USER_ONLY
+     {
+@@ -1254,8 +1269,8 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+          * the start (see tb_jmp_cache_for); the ASID banks share it.
+          */
+         const char *e = getenv("QEMU_MACL");
+-        if (e && *e == '1') {
+-            cpu->tb_jmp_cache->kjc = tb_jmp_cache_alloc(TB_JMP_KCACHE_BITS, TB_JMP_KPAGE_BITS);
++        if (e && *e == '1' && macl_kjc_mode) {
++            cpu->tb_jmp_cache->kjc = tb_jmp_cache_alloc(macl_kjc_bits, macl_kjc_page_bits);
+         }
+     }
+ #endif
+@@ -1268,6 +1283,38 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     return true;
+ }
+ 
++int macl_jc_bits = TB_JMP_CACHE_BITS;
++int macl_kjc_mode = 1;
++int macl_kjc_bits = TB_JMP_KCACHE_BITS;
++int macl_kjc_page_bits = TB_JMP_KPAGE_BITS;
++
++#ifndef CONFIG_USER_ONLY
++static void macl_jc_config(void)
++{
++    static bool done;
++    const char *e;
++
++    if (done) {
++        return;
++    }
++    done = true;
++    e = getenv("QEMU_MACL_JC_BITS");
++    if (e) {
++        macl_jc_bits = MIN(MAX(atoi(e), 6), 20);
++    }
++    e = getenv("QEMU_MACL_KJC");
++    if (e) {
++        macl_kjc_mode = MIN(MAX(atoi(e), 0), 3);
++    }
++    e = getenv("QEMU_MACL_KJC_BITS");
++    if (e) {
++        macl_kjc_bits = MIN(MAX(atoi(e), 6), 20);
++        macl_kjc_page_bits = macl_kjc_bits >= TB_JMP_KCACHE_BITS ? macl_kjc_bits - 8
++                                                                 : macl_kjc_bits / 2;
++    }
++}
++#endif
++
+ /* undo the initializations in reverse order */
+ void tcg_exec_unrealizefn(CPUState *cpu)
+ {
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index a18cd20..bfccda8 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -175,9 +175,7 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+     jc = tb_jmp_cache_for(jc, page_addr);
+ 
+     i0 = tb_jmp_cache_page_index(jc, page_addr);
+-    for (i = 0; i < tb_jmp_cache_page_size(jc); i++) {
+-        qatomic_set(&jc->array[i0 + i].tb, NULL);
+-    }
++    tb_jmp_cache_clear_range(jc, i0, tb_jmp_cache_page_size(jc));
+ }
+ 
+ /**
+@@ -484,7 +482,7 @@ static bool tlb_kernel_ng[256];
+ static int asid_banks = -1;
+ uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+-uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare;
++uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_kjc_split;
+ 
+ int tlb_asid_banks(void)
+ {
+@@ -609,14 +607,12 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+                 CPUJumpCache *bjc = tb_jmp_cache_for(b->jc, pg);
+                 unsigned i0;
+ 
+-                if (bjc != b->jc) {
++                if (bjc != b->jc && !b->jc->kjc_own) {
+                     ksb = MAX(ksb, jsb);
+                     continue;
+                 }
+                 i0 = tb_jmp_cache_page_index(bjc, pg);
+-                for (int j = 0; j < tb_jmp_cache_page_size(bjc); j++) {
+-                    qatomic_set(&bjc->array[i0 + j].tb, NULL);
+-                }
++                tb_jmp_cache_clear_range(bjc, i0, tb_jmp_cache_page_size(bjc));
+             }
+         }
+     }
+@@ -632,9 +628,7 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+                 continue;
+             }
+             i0 = tb_jmp_cache_page_index(bjc, pg);
+-            for (int j = 0; j < tb_jmp_cache_page_size(bjc); j++) {
+-                qatomic_set(&bjc->array[i0 + j].tb, NULL);
+-            }
++            tb_jmp_cache_clear_range(bjc, i0, tb_jmp_cache_page_size(bjc));
+         }
+     }
+ }
+@@ -689,7 +683,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+          * Kernel (TTBR1-half) TBs move to one per-vCPU cache shared by every bank, so an ASID
+          * switch keeps them.  Bank caches hold only TTBR0-half entries from here on.
+          */
+-        if (cpu->tb_jmp_cache->kjc == cpu->tb_jmp_cache) {
++        if (cpu->tb_jmp_cache->kjc == cpu->tb_jmp_cache && macl_kjc_mode) {
+             CPUJumpCache *k = tb_jmp_cache_new();
+ 
+             tb_jmp_cache_clear(cpu->tb_jmp_cache);
+@@ -734,7 +728,12 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+                 tlb_mmu_init(&nb->d[k], &nb->f[k], now);
+             }
+             nb->jc = tb_jmp_cache_new();
+-            nb->jc->kjc = c->jc->kjc;
++            if (c->jc->kjc_own) {
++                nb->jc->kjc = tb_jmp_cache_new_like(c->jc->kjc);
++                nb->jc->kjc_own = true;
++            } else {
++                nb->jc->kjc = c->jc->kjc;
++            }
+         }
+         nb->asid = asid;
+         nb->tlb_stale = nb->jc_stale = true;
+@@ -793,14 +792,32 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+     }
+     /*
+      * The shared kernel cache is exact for every address space only while every TTBR1-half
+-     * translation is global.  Once a non-global one was filled, it may hold TBs found through
+-     * another ASID's mapping: drop it on every switch, which is what a per-bank cache did.
++     * translation is global.  Once a non-global one was filled (XNU), it may hold TBs found
++     * through another ASID's mapping.  Default: give every bank its own kernel cache from then
++     * on (each cleared with its bank, like the TTBR0-half cache), so a switch keeps them warm;
++     * the shared one, emptied, stays with this bank.  QEMU_MACL_KJC=2: keep sharing it and
++     * drop it on every switch.
+      */
+-    if (tlb_kernel_ng[cpu->cpu_index & 255]) {
+-        tb_jmp_cache_clear(nb->jc->kjc);
++    if ((tlb_kernel_ng[cpu->cpu_index & 255] || macl_kjc_mode == 3) &&
++        nb->jc->kjc != nb->jc && !nb->jc->kjc_own) {
++        CPUJumpCache *k = nb->jc->kjc;
++
++        tb_jmp_cache_clear_one(k);
+         if (tlbprof_on) {
+             TLBPROF(cpu)->bsw_kjc++;
+         }
++        if (macl_kjc_mode != 2) {
++            for (int i = 0; i < B->n; i++) {
++                CPUJumpCache *bjc = B->b[i].jc;
++
++                if (bjc && bjc != nb->jc && bjc->kjc == k) {
++                    qatomic_set(&bjc->kjc, tb_jmp_cache_new_like(k));
++                    bjc->kjc_own = true;
++                }
++            }
++            nb->jc->kjc_own = true;
++            qatomic_inc(&tlbstat_kjc_split);
++        }
+     }
+     if (tlbprof_on) {
+         TLBPROF(cpu)->cyc_bsw_jc += tlbprof_t() - tj;
+@@ -1653,13 +1670,19 @@ static void tlb_jmp_cache_clear_live(CPUState *cpu, bool user_only)
+     if (!jc) {
+         return;
+     }
+-    for (uint32_t i = 0; i < jc->size; i++) {
+-        if (!user_only || !extract64(qatomic_read(&jc->array[i].pc), 55, 1)) {
+-            qatomic_set(&jc->array[i].tb, NULL);
++    if (!user_only || jc->kjc != jc) {
++        tb_jmp_cache_clear_one(jc);
++    } else {
++        TB_JMP_CACHE_FOREACH_DIRTY(jc, false, i0, n) {
++            for (uint32_t i = i0; i < i0 + n && i < jc->size; i++) {
++                if (!extract64(qatomic_read(&jc->array[i].pc), 55, 1)) {
++                    qatomic_set(&jc->array[i].tb, NULL);
++                }
++            }
+         }
+     }
+     if (!user_only && jc->kjc != jc) {
+-        tb_jmp_cache_clear(jc->kjc);
++        tb_jmp_cache_clear_one(jc->kjc);
+     }
+ }
+ 
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index 334d02a..839348e 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -40,6 +40,16 @@ typedef struct CPUJumpCache {
+      */
+     uint32_t size;
+     uint8_t page_bits;
++    /*
++     * Clears are proportional to what was filled: bit r of @dirty covers entries
++     * [r << region_shift, (r + 1) << region_shift).  An insert stores the entry, then sets the
++     * bit (tb_jmp_cache_set); a clear takes the bits and empties only those regions.  A plain
++     * NULL store of entries (page clears) may leave bits set, which only costs a later clear.
++     */
++    uint8_t region_shift;
++    /* @kjc is this cache's own (MACL per-bank kernel cache): cleared together with it. */
++    bool kjc_own;
++    uint64_t dirty[8];
+     struct {
+         TranslationBlock *tb;
+         vaddr pc;
+@@ -49,6 +59,16 @@ typedef struct CPUJumpCache {
+ #define TB_JMP_KCACHE_BITS 17
+ #define TB_JMP_KPAGE_BITS 9
+ 
++/*
++ * MACL runtime geometry knobs (cpu-exec.c, read once at vCPU realize in system mode):
++ * QEMU_MACL_JC_BITS=n bank/default cache of 2^n entries (2^(n/2) per page);
++ * QEMU_MACL_KJC=0 no separate kernel cache, 1 shared by the ASID banks until a non-global
++ * TTBR1 translation is seen, then one per bank (default), 2 always shared (cleared on every
++ * ASID switch once a non-global TTBR1 translation is seen), 3 one per bank from the first switch
++ * (testing); QEMU_MACL_KJC_BITS=n kernel cache.
++ */
++extern int macl_jc_bits, macl_kjc_mode, macl_kjc_bits, macl_kjc_page_bits;
++
+ /* The cache to use for virtual pc (or page) @pc. */
+ static inline CPUJumpCache *tb_jmp_cache_for(CPUJumpCache *jc, vaddr pc)
+ {
+@@ -62,18 +82,80 @@ static inline CPUJumpCache *tb_jmp_cache_alloc(int bits, int page_bits)
+     jc->kjc = jc;
+     jc->size = 1u << bits;
+     jc->page_bits = page_bits;
++    jc->region_shift = bits > 9 ? bits - 9 : 0;
+     return jc;
+ }
+ 
+ static inline CPUJumpCache *tb_jmp_cache_new(void)
+ {
+-    return tb_jmp_cache_alloc(TB_JMP_CACHE_BITS, TB_JMP_CACHE_BITS / 2);
++    return tb_jmp_cache_alloc(macl_jc_bits, macl_jc_bits / 2);
++}
++
++/* A cache with @jc's geometry. */
++static inline CPUJumpCache *tb_jmp_cache_new_like(const CPUJumpCache *jc)
++{
++    return tb_jmp_cache_alloc(ctz32(jc->size), jc->page_bits);
++}
++
++static inline void tb_jmp_cache_set(CPUJumpCache *jc, uint32_t h, vaddr pc,
++                                    TranslationBlock *tb)
++{
++    uint64_t *w = &jc->dirty[(h >> jc->region_shift) / 64];
++    uint64_t m = 1ull << ((h >> jc->region_shift) % 64);
++
++    jc->array[h].pc = pc;
++    qatomic_set(&jc->array[h].tb, tb);
++    /* entry before bit: a concurrent clear that misses the entry leaves the bit set */
++    smp_mb();
++    if (!(qatomic_read(w) & m)) {
++        qatomic_or(w, m);
++    }
++}
++
++/*
++ * Visit the regions filled since the last visit: entries [i0, i0 + n).  With @take the
++ * bits are cleared first (the caller then empties the regions).
++ */
++#define TB_JMP_CACHE_FOREACH_DIRTY(jc, take, i0, n)                                     \
++    for (int _k = 0; _k < 8; _k++)                                                      \
++        for (uint64_t _w = !qatomic_read(&(jc)->dirty[_k]) ? 0 :                        \
++                 (take) ? qatomic_xchg(&(jc)->dirty[_k], 0) : qatomic_read(&(jc)->dirty[_k]); \
++             _w; _w &= _w - 1)                                                          \
++            for (uint32_t i0 = (uint32_t)(_k * 64 + ctz64(_w)) << (jc)->region_shift,  \
++                 n = 1u << (jc)->region_shift, _once = 1; _once; _once = 0)
++
++static inline void tb_jmp_cache_clear_one(CPUJumpCache *jc)
++{
++    TB_JMP_CACHE_FOREACH_DIRTY(jc, true, i0, n) {
++        for (uint32_t i = i0; i < i0 + n && i < jc->size; i++) {
++            qatomic_set(&jc->array[i].tb, NULL);
++        }
++    }
++}
++
++/* Empty entries [i0, i0 + n), skipping regions nothing was filled into since their last clear. */
++static inline void tb_jmp_cache_clear_range(CPUJumpCache *jc, uint32_t i0, uint32_t n)
++{
++    uint32_t step = 1u << jc->region_shift;
++
++    for (uint32_t i = i0; i < i0 + n; ) {
++        uint32_t r = i >> jc->region_shift, end = MIN((r + 1) * step, i0 + n);
++
++        if (qatomic_read(&jc->dirty[r / 64]) & (1ull << (r % 64))) {
++            for (; i < end; i++) {
++                qatomic_set(&jc->array[i].tb, NULL);
++            }
++        }
++        i = end;
++    }
+ }
+ 
++/* Clear @jc, and its kernel cache if that is @jc's own. */
+ static inline void tb_jmp_cache_clear(CPUJumpCache *jc)
+ {
+-    for (uint32_t i = 0; i < jc->size; i++) {
+-        qatomic_set(&jc->array[i].tb, NULL);
++    tb_jmp_cache_clear_one(jc);
++    if (jc->kjc_own) {
++        tb_jmp_cache_clear_one(jc->kjc);
+     }
+ }
+ 
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 311d5f0..c464e1c 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -441,7 +441,18 @@ static void emit_load_jc(MaclCtx *c, uint64_t dest, bool dest_const)
+ #ifdef CONFIG_USER_ONLY
+ #define HOT_EXITS 0
+ #else
+-#define HOT_EXITS 1
++/* QEMU_MACL_HOT=0 turns them off (A/B knob); fixed at the first translation. */
++static int hot_exits = -1;
++static bool hot_exits_on(void)
++{
++    if (unlikely(hot_exits < 0)) {
++        const char *e = getenv("QEMU_MACL_HOT");
++
++        hot_exits = !(e && *e == '0');
++    }
++    return hot_exits;
++}
++#define HOT_EXITS hot_exits_on()
+ #endif
+ 
+ static void emit_pin_spill(MaclCtx *c)
+-- 
+2.56.1
+

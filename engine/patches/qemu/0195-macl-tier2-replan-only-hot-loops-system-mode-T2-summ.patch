@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:10:20 +0000
+Subject: [PATCH 195/225] macl tier2: replan only hot loops; system-mode T2
+ summary
+
+Replanning costs a second translation, which pays only for loops that iterate.
+Record the vreg stream only for traces whose start pc is in a hot-loop set; any
+other looped trace counts its back-edges down from QEMU_MACL_T2_HOT (default
+10000, 0 = replan every looped trace at translation) and at zero leaves through a
+STUB_HOT exit: env exact, the start pc enters the set and the TB is invalidated
+(tb_phys_invalidate under mmap_lock), so the next lookup translates it again with
+the plan.  The exit is exit_tb(NULL), as the TB must not be linked.
+
+Linux guest smp1 host instructions vs QEMU_MACL_T2_RA=0: +1.3% replanning every
+looped trace, +0.2% gated; the ireg/icall/loops kernels keep their gains.
+QEMU_MACL_STATS now prints the T2 summary at exit in system mode too.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-t2-alloc.c |  20 +++++-
+ target/arm/tcg/macl/macl-trace.c    | 107 ++++++++++++++++++++++++++--
+ target/arm/tcg/macl/macl-trace.h    |   3 +
+ 3 files changed, 122 insertions(+), 8 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-t2-alloc.c b/target/arm/tcg/macl/macl-t2-alloc.c
+index af2916e..cc9f35d 100644
+--- a/target/arm/tcg/macl/macl-t2-alloc.c
++++ b/target/arm/tcg/macl/macl-t2-alloc.c
+@@ -93,6 +93,10 @@ void macl_t2a_begin(MaclCtx *c, bool retry)
+         ta->mode = T2A_REPLAY;
+         return;
+     }
++    if (ta_min_regret < 2 && !macl_trace_pc_hot(c)) {
++        ta->mode = T2A_OFF;         /* only a hot loop's trace is ever replanned */
++        return;
++    }
+     ta->mode = T2A_RECORD;
+     ta->nev = 0;
+     ta->regret = 0;
+@@ -111,6 +115,11 @@ void macl_t2a_begin(MaclCtx *c, bool retry)
+     ta->keep = ta->pins;
+ }
+ 
++bool macl_t2a_wants_hot(void)
++{
++    return t2a_enabled();
++}
++
+ bool macl_t2a_planning(void)
+ {
+     return ta && ta->mode == T2A_REPLAY && !ta->bad;
+@@ -399,8 +408,17 @@ bool macl_t2a_end(MaclCtx *c)
+     if (ta->mode == T2A_RECORD) {
+         ta->mode = T2A_OFF;
+         qatomic_inc(&st_traces);
+-        if (!ta->bad && (ta->looped || (ta_min_regret > 1 && ta->regret > 0))) {
++        if (!ta->bad && ((ta->looped && macl_trace_is_hot()) ||
++                         (ta_min_regret > 1 && ta->regret > 0))) {
++            uint32_t head = 0;
++
+             t2a_build();
++            for (int g = 0; g < 32; g++) {
++                head |= (ta->head[g] >= 0) << g;
++            }
++            if (!ta->regret && !head) {
++                return false;       /* nothing to gain: keep the first translation */
++            }
+             qatomic_add(&st_loads_rec, ta->loads);
+             ta->mode = T2A_PENDING;
+             return true;
+diff --git a/target/arm/tcg/macl/macl-trace.c b/target/arm/tcg/macl/macl-trace.c
+index 1626c5c..eef3c0d 100644
+--- a/target/arm/tcg/macl/macl-trace.c
++++ b/target/arm/tcg/macl/macl-trace.c
+@@ -23,6 +23,7 @@
+  */
+ #include "macl.h"
+ #include "macl-trace.h"
++#include "../../../accel/tcg/internal-common.h"
+ 
+ #define TRACE_MAX_RUNS   32
+ #define TRACE_CODE_LIMIT 0x6000     /* stop following edges past this much host code */
+@@ -38,10 +39,11 @@ typedef struct TrStub {
+     uint64_t dest;      /* guest pc for exit stubs */
+     MaclRegState st;    /* compile-time cache state at the branch/back-edge */
+     bool fl_live;       /* fl_live_after for the tier-1 exit */
+-    uint8_t kind;       /* STUB_EXIT (tier-1 exit_goto_tb) or STUB_IRQ (exit request) */
++    uint8_t kind;       /* STUB_EXIT (tier-1 exit_goto_tb), STUB_IRQ (exit request) or
++                         * STUB_HOT (the loop got hot: replan it) */
+ } TrStub;
+ 
+-enum { STUB_EXIT, STUB_IRQ };
++enum { STUB_EXIT, STUB_IRQ, STUB_HOT };
+ 
+ typedef struct MaclTrace {
+     bool on;            /* this translation forms a trace */
+@@ -53,6 +55,8 @@ typedef struct MaclTrace {
+     bool body_ready;    /* internal loop head label exists */
+     bool tfs_ready;     /* TFS prologue emitted at insn 0 */
+     bool declined;      /* the last instruction rolled back */
++    bool hot;           /* start pc is in the hot-loop set: the allocator may replan */
++    uint32_t *hot_ctr;  /* back-edge countdown of a looped trace that is not hot yet */
+     int len;            /* final trace length, set at close */
+     uint8_t side_pending;
+     int head;           /* x_here handle of the tier-1 hot entry */
+@@ -306,6 +310,41 @@ static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *us
+     return false;
+ }
+ 
++/*
++ * Hot loops.  Replanning a trace (macl-t2-alloc.c) costs a second translation, which only pays
++ * for loops that iterate.  A looped trace whose start is not known hot counts its back-edges
++ * down from QEMU_MACL_T2_HOT (default 10000; 0 replans every looped trace at once).  At zero it
++ * leaves through STUB_HOT: env exact, the start pc enters the hot set and the TB is
++ * invalidated, so the next lookup translates the trace again, this time with the plan.  The
++ * set and the counters are direct-mapped by pc and flags; a collision only costs a replan.
++ */
++#define HOT_BITS 16
++static uint64_t hot_set[1 << HOT_BITS];
++static uint32_t hot_ctr[1 << HOT_BITS];
++static int hot_thresh = -1;
++static uint64_t st_hot;
++
++static uint64_t hot_key(uint64_t pc, uint32_t flags)
++{
++    return (pc ^ ((uint64_t)flags << 32)) | 1;
++}
++
++static uint32_t hot_idx(uint64_t key)
++{
++    return (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> (64 - HOT_BITS));
++}
++
++static void macl_trace_hot(TranslationBlock *tb)
++{
++    uint64_t key = hot_key(tb->pc, tb->flags);
++
++    qatomic_set(&hot_set[hot_idx(key)], key);
++    qatomic_inc(&st_hot);
++    mmap_lock();
++    tb_phys_invalidate(tb, -1);
++    mmap_unlock();
++}
++
+ void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
+ {
+     memset(&tr, 0, sizeof(tr));
+@@ -314,6 +353,16 @@ void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
+         return;
+     }
+     tr.on = true;
++#ifndef CONFIG_USER_ONLY
++    {
++        static gsize summary_once;
++
++        if (macl_stats_on && g_once_init_enter(&summary_once)) {
++            atexit(macl_trace_summary);     /* user mode prints it from macl_stats_exit */
++            g_once_init_leave(&summary_once, 1);
++        }
++    }
++#endif
+     tr.loop_ok = irq_check && c->dc.btype == 0;
+     tr.head = x_here(c);
+     tr.max_insns = max_insns;
+@@ -329,6 +378,15 @@ void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
+         }
+     }
+     tr.lc = tr.loop_ok && macl_t2a_head(tr.lc_h, &tr.lc_written);
++    tr.hot = macl_trace_pc_hot(c);
++    {
++        uint32_t i = hot_idx(hot_key(c->pc_first, c->tb->flags));
++
++        if (!tr.hot && tr.loop_ok && macl_t2a_wants_hot()) {
++            tr.hot_ctr = &hot_ctr[i];
++            qatomic_set(tr.hot_ctr, hot_thresh);
++        }
++    }
+     tr.tfs_hmask = 0;
+     {
+         uint32_t used = 0, freq[32];
+@@ -495,7 +553,7 @@ static int trace_len(MaclCtx *c)
+     return c->idx + (tr.declined ? 0 : 1);
+ }
+ 
+-static void emit_irq_exit(MaclCtx *c)
++static void emit_irq_exit(MaclCtx *c, bool hot)
+ {
+     /*
+      * The trace is about to loop to its start pc: return to the main loop with env exact.
+@@ -523,10 +581,33 @@ static void emit_irq_exit(MaclCtx *c)
+         x_mov_ri(c, HR_RAX, pc);
+         x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
+     }
+-    x_mov_ri(c, HR_RAX, (uintptr_t)c->tb + TB_EXIT_REQUESTED);
++    if (hot) {
++        /* env is exact; the TB is invalidated, so leave without a link (exit_tb(NULL)) */
++        x_mov_ri(c, HR_RDI, (uintptr_t)c->tb);
++        x_call_abs(c, macl_trace_hot);
++        x_mov_ri(c, HR_RAX, 0);
++    } else {
++        x_mov_ri(c, HR_RAX, (uintptr_t)c->tb + TB_EXIT_REQUESTED);
++    }
+     x_jmp_abs(c, tcg_macl_tb_ret_addr);
+ }
+ 
++bool macl_trace_pc_hot(MaclCtx *c)
++{
++    uint64_t key = hot_key(c->pc_first, c->tb->flags);
++
++    if (hot_thresh < 0) {
++        const char *e = getenv("QEMU_MACL_T2_HOT");
++        hot_thresh = e ? atoi(e) : 10000;
++    }
++    return hot_thresh <= 0 || qatomic_read(&hot_set[hot_idx(key)]) == key;
++}
++
++bool macl_trace_is_hot(void)
++{
++    return tr.on && tr.hot;
++}
++
+ void macl_trace_close(MaclCtx *c)
+ {
+     tr.have_next = false;
+@@ -573,8 +654,8 @@ void macl_trace_close(MaclCtx *c)
+                     stats_adjust(c, -(tr.len - (st->idx + 1)));
+                 }
+                 macl_exit_goto_tb(c, st->dest);
+-            } else if (st->kind == STUB_IRQ) {
+-                emit_irq_exit(c);
++            } else {
++                emit_irq_exit(c, st->kind == STUB_HOT);
+             }
+             c->ended = true;
+             TR_COUNT(4, st_stubs);
+@@ -593,6 +674,7 @@ void macl_trace_summary(void)
+             " loops=%" PRIu64 " stubs=%" PRIu64 " tfs=%" PRIu64 "\n",
+             qatomic_read(&st_tbs), qatomic_read(&st_traces), qatomic_read(&st_edges),
+             qatomic_read(&st_back_edges), qatomic_read(&st_stubs), qatomic_read(&st_tfs));
++    fprintf(stderr, "MACL-T2 hot loops: %" PRIu64 "\n", qatomic_read(&st_hot));
+     macl_t2a_summary();
+ }
+ 
+@@ -772,6 +854,17 @@ static void emit_back_edge(MaclCtx *c)
+         x_alu_mi(c, XA_ADD, 1, HR_ENV, (int32_t)offsetof(CPUARMState, macl_insns),
+                  (int32_t)(c->idx + 1));
+     }
++    if (tr.hot_ctr && stub_room(c)) {
++        TrStub *st = &tr.stubs[tr.nstubs++];
++
++        x_mov_ri(c, HR_RCX, (uintptr_t)tr.hot_ctr);
++        x_alu_mi(c, XA_SUB, 0, HR_RCX, 0, 1);
++        st->patch = x_jcc(c, XC_E);
++        st->kind = STUB_HOT;
++        st->st = c->st;
++        st->fl_live = true;
++        st->dest = tr.start;
++    }
+     /* Only the trace entry and back-edges carry the interrupt/exit-request check. */
+     x_alu_mi(c, XA_CMP, 0, HR_ENV,
+              (int32_t)offsetof(CPUState, neg.icount_decr.u32) - (int32_t)sizeof(CPUState), 0);
+@@ -787,7 +880,7 @@ static void emit_back_edge(MaclCtx *c)
+         st->dest = tr.start;
+     } else {
+         x_patch_here(c, jl);
+-        emit_irq_exit(c);
++        emit_irq_exit(c, false);
+     }
+     tr.back_edge = true;
+     c->ended = true;
+diff --git a/target/arm/tcg/macl/macl-trace.h b/target/arm/tcg/macl/macl-trace.h
+index 9233c16..681108e 100644
+--- a/target/arm/tcg/macl/macl-trace.h
++++ b/target/arm/tcg/macl/macl-trace.h
+@@ -34,6 +34,9 @@ void macl_trace_close(MaclCtx *c);                 /* no more edges are followed
+ uint32_t macl_trace_size(MaclCtx *c, uint32_t straight_size);      /* guest bytes covered */
+ 
+ void macl_trace_uncount(void);    /* the trace is translated again: drop its stats */
++bool macl_trace_is_hot(void);     /* the trace start is a hot loop: worth a replan */
++bool macl_trace_pc_hot(MaclCtx *c);
++bool macl_t2a_wants_hot(void);    /* allocator on: count looped traces to find hot ones */
+ 
+ /* trace-wide register allocation (macl-t2-alloc.c): vregs 16..47 = guest X0..X30, SP */
+ void macl_t2a_begin(MaclCtx *c, bool retry);   /* each translation pass, before insn 0 */
+-- 
+2.56.1
+

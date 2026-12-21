@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:56:45 +0000
+Subject: [PATCH 057/225] macl simd: allow 64-bit SUQADD/USQADD with q=1
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index fea7661..6615f6b 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -1951,8 +1951,10 @@ static bool simd_3same_v(MaclCtx *c, int id)
+             case SID_MLS_v:
+                 return false;
+             case SID_SUQADD_v: case SID_USQADD_v:
+-                /* do_gvec_fn3 checks only !q && esz == MO_64 */
+-                return false;
++                if (!q) {
++                    return false;
++                }
++                break;
+             default:
+                 break;
+             }
+-- 
+2.56.1
+

@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:32:21 +0000
+Subject: [PATCH 034/225] macl-mem: integer slow stubs call the softmmu helper
+ directly; only vector accesses use the YMM-preserving thunk
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index f253d6c..b37698b 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -10,8 +10,8 @@
+  *
+  * Stub/snapshot mechanism: at each access the register-cache state is copied (with the access's own
+  * destinations treated as not yet written).  The stub replays macl_slow_begin from that copy (dirty guest
+- * registers to env; live NZCV were already put in env before the probe), calls the softmmu helper through
+- * a thunk that preserves YMM0-15, with the inline resume address as retaddr so faults unwind to the right
++ * registers to env; live NZCV were already put in env before the probe), calls the softmmu helper (for
++ * vector accesses through a thunk that preserves YMM0-15, since other XMMs may be live), with the inline resume address as retaddr so faults unwind to the right
+  * guest instruction, reloads caller-saved cache registers, writes the destinations and jumps back.  The
+  * fast path and the stub leave the cache in the same state, so callers never see the difference.
+  *
+@@ -191,10 +191,18 @@ void macl_mem_block_begin(MaclCtx *c)
+     n_stubs = 0;
+ }
+ 
+-static void emit_call_thunk(MaclCtx *c, void *fn)
++/*
++ * Vector accesses go through the YMM-preserving thunk; integer accesses call the helper directly
++ * (XMM registers are instruction-local scratch and an integer access has none live).
++ */
++static void emit_call_thunk(MaclCtx *c, void *fn, bool vec)
+ {
+     int64_t rel;
+ 
++    if (!vec) {
++        x_call_abs(c, fn);
++        return;
++    }
+     x_mov_ri(c, HR_RAX, (uintptr_t)fn);
+     rel = (const uint8_t *)macl_mem_thunk - (c->p + 5);
+     if (rel == (int32_t)rel) {
+@@ -286,7 +294,7 @@ static void emit_slow(MaclCtx *c, const MemAcc *a, const MaclRegState *s, int ra
+         break;
+     }
+     ra_disp = emit_lea_rip(c, ra_reg);
+-    emit_call_thunk(c, fn);
++    emit_call_thunk(c, fn, a->kind == MK_LDV || a->kind == MK_STV);
+     if ((a->kind == MK_LD || a->kind == MK_LDP)) {
+         if (a->r1 >= 0) {
+             keep |= 1 << a->r1;
+-- 
+2.56.1
+

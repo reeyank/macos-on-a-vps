@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:28:12 +0000
+Subject: [PATCH 202/225] tlb: the kernel-entry share across banks reads the
+ inactive banks without the TLB lock
+
+Only the vCPU's own thread writes inactive banks; tlb_reset_dirty, the one
+cross-thread TLB writer, touches only the live tables and the banks'
+notdirty_pending flags, and the fill recomputes dirty tracking for the
+copied entry.  The lock's xchg was ~20% of victim_tlb_hit samples (Linux
+exec bench), paid on every miss that missed the victim TLB.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 8ff767c..3a4ed10 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -3306,7 +3306,14 @@ static bool tlb_bank_share_global(CPUState *cpu, size_t mmu_idx,
+     if (!B || mmu_idx >= BANK_NIDX) {
+         return false;
+     }
+-    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    /*
++     * No TLB lock: only this vCPU's thread writes inactive banks (bank
++     * switches, flush work); the one cross-thread writer, tlb_reset_dirty,
++     * touches only the live tables and the banks' notdirty_pending flags.
++     * The copied entry's dirty-tracking flags are recomputed by the fill.
++     * The xchg of the lock was ~20% of victim_tlb_hit on every miss that
++     * missed the victim TLB.
++     */
+     for (int i = 0; i < B->n && !found; i++) {
+         TLBBank *b = &B->b[i];
+         CPUTLBDescFast *f = &b->f[mmu_idx];
+@@ -3325,7 +3332,6 @@ static bool tlb_bank_share_global(CPUState *cpu, size_t mmu_idx,
+             found = true;
+         }
+     }
+-    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+     if (found) {
+         TLBSTAT(tlbstat_gshare);
+         tlb_set_page_full_1(cpu, mmu_idx, page, &full);
+-- 
+2.56.1
+

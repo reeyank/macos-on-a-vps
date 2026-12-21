@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:17:59 +0000
+Subject: [PATCH 129/225] macl simd: inline scalar D-register
+ three-same/two-reg-misc forms, 64-bit ABS/SQABS, byte MUL in the cache
+
+add/sub/cmeq/cmgt/cmge/cmhi/cmhs/cmtst/sqadd/uqadd/sqsub/uqsub/ushl d and abs/neg/sqabs/sqneg/
+cm*0 d reuse the 64-bit vector emitters on lane 0 with q=false (upper half zeroed, QC from the
+low lane only).  ABS/SQABS on 64-bit lanes use (x ^ m) - m with m = 0 > x.  MUL.8b/16b no longer
+drops the V cache and reloads XMM0-3: pmullw on even and odd bytes in scratch registers.
+Checked with bench/scald.c against TCG (edge-heavy, QC included).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 202 ++++++++++-----------------------
+ 1 file changed, 61 insertions(+), 141 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 5b2437f..57e608a 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -2845,17 +2845,10 @@ static void inline_bitsel(MaclCtx *c, int q, int rd, int maskreg, int breg, int
+ }
+ 
+ /* data: op(5) | esz<<5 | scalar<<7 */
+-static void inline_v3_old(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm);
+-
+ static void inline_v3(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm)
+ {
+     int xn, xm, xd;
+ 
+-    if (op == IO_MUL && esz == 0) {
+-        sc_drop();
+-        inline_v3_old(c, op, esz, q, rd, rn, rm);
+-        return;
+-    }
+     xn = sc_get(c, rn);
+     xm = (rm == rn) ? xn : sc_get(c, rm);
+     xd = sc_dst(c, rd);
+@@ -2872,7 +2865,21 @@ static void inline_v3(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm
+     case IO_EOR: x_vex_rr(c, 1, 1, 0, 0, 0xef, xd, xn, xm); break;
+     case IO_ADD: x_vpadd_bhsq(c, esz, xd, xn, xm); break;
+     case IO_SUB: x_vpsub_bhsq(c, esz, xd, xn, xm); break;
+-    case IO_MUL: x_vpmull(c, esz, xd, xn, xm); break;
++    case IO_MUL:
++        if (esz == 0) {
++            /* even bytes: low byte of pmullw(a, b); odd bytes: pmullw(a >> 8, b >> 8) << 8 */
++            x_vpmull(c, 1, SC_S0, xn, xm);
++            x_vpsrlw_i(c, SC_S1, xn, 8);
++            x_vpsrlw_i(c, SC_S2, xm, 8);
++            x_vpmull(c, 1, SC_S1, SC_S1, SC_S2);
++            x_vpsllw_i(c, SC_S1, SC_S1, 8);
++            x_vpsllw_i(c, SC_S0, SC_S0, 8);
++            x_vpsrlw_i(c, SC_S0, SC_S0, 8);
++            x_vpor(c, xd, SC_S0, SC_S1);
++        } else {
++            x_vpmull(c, esz, xd, xn, xm);
++        }
++        break;
+     case IO_SMAX: case IO_UMAX: case IO_SMIN: case IO_UMIN:
+         x_vpmaxmin(c, op - IO_SMAX, esz, xd, xn, xm);
+         break;
+@@ -2924,18 +2931,29 @@ enum {
+ };
+ 
+ /* data: op(5) | esz<<5 */
++/* d = |s| on 64-bit lanes (INT64_MIN stays INT64_MIN); d is SC_S0, clobbers SC_S2 */
++static void e_abs64(MaclCtx *c, int d, int s)
++{
++    x_vpxor(c, d, d, d);
++    x_vpcmpgt_bhs(c, 3, d, d, s);
++    x_vpxor(c, SC_S2, s, d);
++    x_vpsub_bhsq(c, 3, d, SC_S2, d);
++}
++
+ static bool simd_v2misc_inline(MaclCtx *c, int op, int esz, int q, int rd, int rn)
+ {
+     int xn, xd;
+ 
+     switch (op) {
+     case V2M_ABS:
+-        if (esz == 3) {
+-            return false;
+-        }
+         xn = sc_get(c, rn);
+         xd = sc_dst(c, rd);
+-        x_vpabs_bhs(c, esz, xd, xn);
++        if (esz == 3) {
++            e_abs64(c, SC_S0, xn);
++            x_vmov_xx(c, xd, SC_S0);
++        } else {
++            x_vpabs_bhs(c, esz, xd, xn);
++        }
+         break;
+     case V2M_NEG:
+         xn = sc_get(c, rn);
+@@ -2968,14 +2986,13 @@ static bool simd_v2misc_inline(MaclCtx *c, int op, int esz, int q, int rd, int r
+     }
+     case V2M_SQABS: case V2M_SQNEG: {
+         uint64_t smin = simd_rep_const(esz, 1ULL << ((8 << esz) - 1));
+-        if (op == V2M_SQABS && esz == 3) {
+-            return false;
+-        }
+         xn = sc_get(c, rn);
+         xd = sc_dst(c, rd);
+         x_vmov_imm128(c, SC_S1, smin, smin);
+         x_vpcmpeq_bhs(c, esz, SC_S1, xn, SC_S1);
+-        if (op == V2M_SQABS) {
++        if (op == V2M_SQABS && esz == 3) {
++            e_abs64(c, SC_S0, xn);
++        } else if (op == V2M_SQABS) {
+             x_vpabs_bhs(c, esz, SC_S0, xn);
+         } else {
+             x_vpxor(c, SC_S0, SC_S0, SC_S0);
+@@ -3332,131 +3349,6 @@ static void inline_bitsel_old(MaclCtx *c, int q, int rd, int maskreg, int breg,
+     vec_clear_from(c, rd, 16);
+ }
+ 
+-static void inline_v3_old(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm)
+-{
+-    int pp, map, opc;
+-    x_vld(c, 0, HR_ENV, MOFF_V(rn));
+-    x_vld(c, 1, HR_ENV, MOFF_V(rm));
+-
+-    switch (op) {
+-    case IO_AND: x_vpand(c, 0, 0, 1); break;
+-    case IO_BIC: x_vpandn(c, 0, 1, 0); break;      /* ~vm & vn */
+-    case IO_ORR: x_vpor(c, 0, 0, 1); break;
+-    case IO_ORN:
+-        x_vpcmpeqd(c, 2, 2, 2);
+-        x_vpxor(c, 1, 1, 2);
+-        x_vpor(c, 0, 0, 1);
+-        break;
+-    case IO_EOR: x_vpxor(c, 0, 0, 1); break;
+-    case IO_ADD:
+-        x_vex_rr_op(c, (const int[]){ 0xfc, 0xfd, 0xfe, 0xd4 }[esz], 0, 0, 1);
+-        break;
+-    case IO_SUB:
+-        x_vex_rr_op(c, (const int[]){ 0xf8, 0xf9, 0xfa, 0xfb }[esz], 0, 0, 1);
+-        break;
+-    case IO_MUL:
+-        if (esz == 0) {
+-            /* byte products: even bytes from pmullw(vn, vm) low bytes, odd bytes from the same on
+-             * both operands shifted right by 8 */
+-            x_vmov_imm128(c, 2, 0x00ff00ff00ff00ffULL, 0x00ff00ff00ff00ffULL);
+-            x_vex_rr_op(c, 0xd5, 0, 0, 1);
+-            x_vpand(c, 0, 0, 2);
+-            x_vld(c, 3, HR_ENV, MOFF_V(rn));
+-            x_vpsh_i(c, 2, 3, 3, 8);
+-            x_vld(c, 1, HR_ENV, MOFF_V(rm));
+-            x_vpsh_i(c, 2, 1, 1, 8);
+-            x_vex_rr_op(c, 0xd5, 3, 3, 1);
+-            x_vpsh_i(c, 6, 3, 3, 8);
+-            x_vpor(c, 0, 0, 3);
+-        } else if (esz == 1) {
+-            x_vex_rr_op(c, 0xd5, 0, 0, 1);
+-        } else {
+-            x_vex_rr(c, 1, 2, 0, 0, 0x40, 0, 0, 1); /* pmulld */
+-        }
+-        break;
+-    case IO_SMAX: case IO_UMAX: case IO_SMIN: case IO_UMIN: {
+-        static const int mx_s[3] = { 0x0F38 ? 0 : 0, 0, 0 };
+-        (void)mx_s;
+-        if (op == IO_SMAX) {
+-            static const int t[3][3] = { {1,2,0x3c}, {1,1,0xee}, {1,2,0x3d} };
+-            pp = t[esz][0]; map = t[esz][1]; opc = t[esz][2];
+-        } else if (op == IO_UMAX) {
+-            static const int t[3][3] = { {1,1,0xde}, {1,2,0x3e}, {1,2,0x3f} };
+-            pp = t[esz][0]; map = t[esz][1]; opc = t[esz][2];
+-        } else if (op == IO_SMIN) {
+-            static const int t[3][3] = { {1,2,0x38}, {1,1,0xea}, {1,2,0x39} };
+-            pp = t[esz][0]; map = t[esz][1]; opc = t[esz][2];
+-        } else {
+-            static const int t[3][3] = { {1,1,0xda}, {1,2,0x3a}, {1,2,0x3b} };
+-            pp = t[esz][0]; map = t[esz][1]; opc = t[esz][2];
+-        }
+-        x_vex_rr(c, pp, map, 0, 0, opc, 0, 0, 1);
+-        break;
+-    }
+-    case IO_CMEQ:
+-        if (esz == 3) {
+-            x_vex_rr(c, 1, 2, 0, 0, 0x29, 0, 0, 1); /* pcmpeqq */
+-        } else {
+-            x_vex_rr_op(c, (const int[]){ 0x74, 0x75, 0x76 }[esz], 0, 0, 1);
+-        }
+-        break;
+-    case IO_CMGT:
+-        if (esz == 3) {
+-            x_vex_rr(c, 1, 2, 0, 0, 0x37, 0, 0, 1); /* pcmpgtq */
+-        } else {
+-            x_vex_rr_op(c, (const int[]){ 0x64, 0x65, 0x66 }[esz], 0, 0, 1);
+-        }
+-        break;
+-    case IO_CMHI: case IO_CMGE: case IO_CMHS: {
+-        /* CMHI = Vn >u Vm, CMHS = Vn >=u Vm, CMGE = Vn >=s Vm */
+-        uint64_t sign = esz == 0 ? 0x8080808080808080ULL : esz == 1 ? 0x8000800080008000ULL :
+-                        esz == 2 ? 0x8000000080000000ULL : 0x8000000000000000ULL;
+-        bool ge = (op != IO_CMHI);
+-        if (op != IO_CMGE) {
+-            x_vmov_imm128(c, 2, sign, sign);
+-            x_vpxor(c, 0, 0, 2);
+-            x_vpxor(c, 1, 1, 2);
+-        }
+-        if (ge) {
+-            /* !(vm > vn) */
+-            if (esz == 3) {
+-                x_vex_rr(c, 1, 2, 0, 0, 0x37, 0, 1, 0);
+-            } else {
+-                x_vex_rr_op(c, (const int[]){ 0x64, 0x65, 0x66 }[esz], 0, 1, 0);
+-            }
+-            x_vpcmpeqd(c, 2, 2, 2);
+-            x_vpxor(c, 0, 0, 2);
+-        } else {
+-            if (esz == 3) {
+-                x_vex_rr(c, 1, 2, 0, 0, 0x37, 0, 0, 1);
+-            } else {
+-                x_vex_rr_op(c, (const int[]){ 0x64, 0x65, 0x66 }[esz], 0, 0, 1);
+-            }
+-        }
+-        break;
+-    }
+-    case IO_CMTST: {
+-        x_vpand(c, 0, 0, 1);
+-        x_vpxor(c, 2, 2, 2);
+-        if (esz == 3) {
+-            x_vex_rr(c, 1, 2, 0, 0, 0x29, 0, 0, 2);
+-        } else {
+-            x_vex_rr_op(c, (const int[]){ 0x74, 0x75, 0x76 }[esz], 0, 0, 2);
+-        }
+-        x_vpcmpeqd(c, 2, 2, 2);
+-        x_vpxor(c, 0, 0, 2);
+-        break;
+-    }
+-    default:
+-        g_assert_not_reached();
+-    }
+-    if (!q) {
+-        x_vpxor(c, 15, 15, 15);
+-        x_vpunpcklqdq(c, 0, 0, 15);
+-    }
+-    x_vst(c, 0, HR_ENV, MOFF_V(rd));
+-    vec_clear_from(c, rd, 16);
+-}
+ 
+ /* generic runtime helper for 3-vector ops without a TCG gvec helper */
+ enum {
+@@ -5064,6 +4956,10 @@ static bool simd_v2misc(MaclCtx *c, int id)
+         if (op >= V2M_SQXTUN && esz == 3) {
+             return false;
+         }
++        if (esz == 3 && op < V2M_SQXTUN) {
++            /* D-register forms: lane 0 of the vector form, upper half zeroed, QC from lane 0 */
++            return simd_v2misc_inline(c, op, 3, false, rd, rn);
++        }
+         gv2p_env(c, (void *)macl_h_v2misc, rd, rn, false, op | (esz << 5) | (1 << 7), 0);
+         return true;
+     }
+@@ -5580,6 +5476,30 @@ static bool simd_scalar3same(MaclCtx *c, int id)
+             };
+             op = map[id - SID_SQADD_s];
+         }
++        if (esz == 3 && op != S3_SUQADD && op != S3_USQADD) {
++            /* D-register forms: lane 0 of the 64-bit vector form, upper half zeroed by q=false */
++            static const int8_t io[] = {
++                [S3_ADD] = IO_ADD, [S3_SUB] = IO_SUB, [S3_CMGT] = IO_CMGT, [S3_CMHI] = IO_CMHI,
++                [S3_CMGE] = IO_CMGE, [S3_CMHS] = IO_CMHS, [S3_CMTST] = IO_CMTST,
++                [S3_CMEQ] = IO_CMEQ,
++            };
++            switch (op) {
++            case S3_SQADD: case S3_UQADD: case S3_SQSUB: case S3_UQSUB:
++                inline_qaddsub_wide(c, op - S3_SQADD, 3, false, rd, rn, rm);
++                return true;
++            case S3_ADD: case S3_SUB: case S3_CMGT: case S3_CMHI: case S3_CMGE: case S3_CMHS:
++            case S3_CMTST: case S3_CMEQ:
++                inline_v3(c, io[op], 3, false, rd, rn, rm);
++                return true;
++            case S3_SSHL: case S3_USHL:
++                if (inline_vshl_reg(c, op == S3_SSHL, 3, false, rd, rn, rm)) {
++                    return true;
++                }
++                break;
++            default:
++                break;
++            }
++        }
+         if (op == S3_SQDMULH || op == S3_SQRDMULH) {
+             if (esz != 1 && esz != 2) {
+                 return false;
+-- 
+2.56.1
+

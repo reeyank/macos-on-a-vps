@@ -1,0 +1,42 @@
+# class int: integer data processing. Format: README.md ("Template format").
+# NAME       | ENCODING (MSB first)                                  | CONSTRAINTS               | reject: EXPR
+ADR          | 0 lo:2 10000 hi:19 rd:5                               | rd=w
+ADRP         | 1 lo:2 10000 hi:19 rd:5                               | rd=w
+ADD_i        | sf:1 00 100010 sh:1 imm:12 rn:5 rd:5                  | rd=wsp rn=rsp weight=3
+ADDS_i       | sf:1 01 100010 sh:1 imm:12 rn:5 rd:5                  | rd=w rn=rsp weight=2
+SUB_i        | sf:1 10 100010 sh:1 imm:12 rn:5 rd:5                  | rd=wsp rn=rsp weight=2
+SUBS_i       | sf:1 11 100010 sh:1 imm:12 rn:5 rd:5                  | rd=w rn=rsp weight=3
+AND_i        | sf:1 00 100100 N:1 immr:6 imms:6 rn:5 rd:5            | rd=wsp rn=r | reject: not logimm_ok(sf, N, imms)
+ORR_i        | sf:1 01 100100 N:1 immr:6 imms:6 rn:5 rd:5            | rd=wsp rn=r | reject: not logimm_ok(sf, N, imms)
+EOR_i        | sf:1 10 100100 N:1 immr:6 imms:6 rn:5 rd:5            | rd=wsp rn=r | reject: not logimm_ok(sf, N, imms)
+ANDS_i       | sf:1 11 100100 N:1 immr:6 imms:6 rn:5 rd:5            | rd=w rn=r   | reject: not logimm_ok(sf, N, imms)
+MOVN         | sf:1 00 100101 hw:2 imm:16 rd:5                       | rd=w | reject: sf == 0 and hw >= 2
+MOVZ         | sf:1 10 100101 hw:2 imm:16 rd:5                       | rd=w weight=2 | reject: sf == 0 and hw >= 2
+MOVK         | sf:1 11 100101 hw:2 imm:16 rd:5                       | rd=w | reject: sf == 0 and hw >= 2
+SMAX_i       | sf:1 00 1000111 00 opc:2 imm:8 rn:5 rd:5              | rd=w rn=r
+SBFM         | sf:1 00 100110 N:1 immr:6 imms:6 rn:5 rd:5            | rd=w rn=r weight=2 | reject: N != sf or (sf == 0 and (immr >= 32 or imms >= 32))
+BFM          | sf:1 01 100110 N:1 immr:6 imms:6 rn:5 rd:5            | rd=w rn=r weight=2 | reject: N != sf or (sf == 0 and (immr >= 32 or imms >= 32))
+UBFM         | sf:1 10 100110 N:1 immr:6 imms:6 rn:5 rd:5            | rd=w rn=r weight=3 | reject: N != sf or (sf == 0 and (immr >= 32 or imms >= 32))
+EXTR         | sf:1 00 100111 N:1 0 rm:5 imms:6 rn:5 rd:5            | rd=w rn=r rm=r | reject: N != sf or (sf == 0 and imms >= 32)
+ADDSUB_r     | sf:1 op:1 S:1 01011 shift:2 0 rm:5 imm6:6 rn:5 rd:5   | rd=w rn=r rm=r weight=4 | reject: shift == 3 or (sf == 0 and imm6 >= 32)
+ADDSUB_ext   | sf:1 op:1 0 01011 00 1 rm:5 option:3 imm3:3 rn:5 rd:5 | rd=wsp rn=rsp rm=r weight=2 | reject: imm3 > 4
+ADDSUBS_ext  | sf:1 op:1 1 01011 00 1 rm:5 option:3 imm3:3 rn:5 rd:5 | rd=w rn=rsp rm=r weight=2 | reject: imm3 > 4
+LOGIC_r      | sf:1 opc:2 01010 shift:2 N:1 rm:5 imm6:6 rn:5 rd:5    | rd=w rn=r rm=r weight=4 | reject: sf == 0 and imm6 >= 32
+ADC_SBC      | sf:1 op:1 S:1 11010000 rm:5 000000 rn:5 rd:5          | rd=w rn=r rm=r weight=2
+RMIF         | 1 01 11010000 imm:6 00001 rn:5 0 mask:4               | rn=r
+SETF8        | 0 01 11010000 00000 0 sz:1 0010 rn:5 01101            | rn=r
+CCMP_r       | sf:1 op:1 1 11010010 rm:5 cond:4 0 0 rn:5 0 nzcv:4    | rn=r rm=r weight=2
+CCMP_i       | sf:1 op:1 1 11010010 imm:5 cond:4 1 0 rn:5 0 nzcv:4   | rn=r weight=2
+CSEL         | sf:1 op:1 0 11010100 rm:5 cond:4 0 o2:1 rn:5 rd:5     | rd=w rn=r rm=r weight=4
+DIV          | sf:1 0 0 11010110 rm:5 00001 o1:1 rn:5 rd:5           | rd=w rn=r rm=r weight=2
+SHIFTV       | sf:1 0 0 11010110 rm:5 0010 op2:2 rn:5 rd:5           | rd=w rn=r rm=r weight=2
+CRC32        | sf:1 0 0 11010110 rm:5 010 C:1 sz:2 rn:5 rd:5         | rd=w rn=r rm=r | reject: (sz == 3) != (sf == 1)
+MINMAX_r     | sf:1 0 0 11010110 rm:5 0110 op:2 rn:5 rd:5            | rd=w rn=r rm=r
+RBIT_REV     | sf:1 1 0 11010110 00000 0000 opc:2 rn:5 rd:5          | rd=w rn=r weight=2 | reject: sf == 0 and opc == 3
+CLZ_CLS_CTZ_CNT | sf:1 1 0 11010110 00000 0001 opc:2 rn:5 rd:5       | rd=w rn=r weight=2
+ABS          | sf:1 1 0 11010110 00000 001000 rn:5 rd:5              | rd=w rn=r
+MADD_MSUB    | sf:1 00 11011 000 rm:5 o0:1 ra:5 rn:5 rd:5            | rd=w rn=r rm=r ra=r weight=3
+SMADDL       | 1 00 11011 001 rm:5 o0:1 ra:5 rn:5 rd:5               | rd=w rn=r rm=r ra=r
+UMADDL       | 1 00 11011 101 rm:5 o0:1 ra:5 rn:5 rd:5               | rd=w rn=r rm=r ra=r
+SMULH_UMULH  | 1 00 11011 U:1 10 rm:5 0 11111 rn:5 rd:5              | rd=w rn=r rm=r
+CFINV_XAFLAG | 1101 0101 0000 0 000 0100 0000 op2:3 11111            | op2=0-2

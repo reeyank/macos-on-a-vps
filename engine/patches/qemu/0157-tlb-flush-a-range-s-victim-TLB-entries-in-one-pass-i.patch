@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:56:18 +0000
+Subject: [PATCH 157/225] tlb: flush a range's victim TLB entries in one pass
+ instead of once per page
+
+tlb_flush_range_locked and tlb_banks_flush_range_locked tested all
+CPU_VTLB_SIZE victim entries for every 4K page of a range; on XNU a range
+TLBI averages ~1400 pages, so ~90% of the live-table loop was the victim
+scan.  tlb_vtlb_range_clear_mask_locked tests each victim entry against
+the range directly (mask is MAKE_64BIT_MASK(0, bits) or -1; falls back to
+the per-page scan when the range wraps the masked window).  The single
+page and leaf paths use the same helper.
+
+QEMU_TLB_VTLB_CHECK=1 (with QEMU_TLBSTAT set) cross-checks every call
+against the per-page scan and aborts on any difference; clean over the 16K
+tlbbench suite in TCG, engine and nosync modes.
+
+tlbprof also reports installed pages and SET cycles per installed page
+(the 16K leaf fill makes fills and pages differ).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 119 ++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 111 insertions(+), 8 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 4ca39ef..dbe8f91 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -145,13 +145,14 @@ static inline CPUTLBEntry *tlb_entry(CPUState *cpu, uintptr_t mmu_idx,
+  * Each vCPU only writes its own slot; the stat thread reads racily.
+  */
+ typedef struct TLBProf {
+-    uint64_t fill, cyc_walk, cyc_set, miss, cyc_miss;
++    uint64_t fill, cyc_walk, cyc_set, miss, cyc_miss, pages;
+     uint64_t pflush, cyc_pflush, rflush, cyc_rflush, rpages, cyc_bflush;
+     uint64_t aflush, cyc_aflush, bsw, cyc_bsw, grow, shrink, fast, cyc_bsw_jc, bsw_kjc, bcast, cyc_bcast, cyc_bwait;
+     uint64_t lg[64];
+ } QEMU_ALIGNED(64) TLBProf;
+ static TLBProf tlbprof[256];
+ bool tlbprof_on;
++static bool vtlb_check_on;
+ #define TLBPROF(cpu) (&tlbprof[(cpu)->cpu_index & 255])
+ static inline uint64_t tlbprof_t(void)
+ {
+@@ -371,9 +372,10 @@ static void tlbprof_print(int secs)
+     }
+ #define PER(c, k) ((k) ? (unsigned long)((c) / (k)) : 0ul)
+     n += snprintf(buf + n, sizeof(buf) - n,
+-                  "tlbprof/%ds miss %lu (%lu cyc) fill %lu fast %lu decl %lu walk %lu cyc set %lu cyc | pflush %lu (%lu cyc) rflush %lu pages %lu (%lu cyc) banks %lu cyc | asid %lu (%lu cyc) bsw %lu (%lu cyc, jc %lu, kjc %lu) | bcast %lu (%lu cyc, wait %lu) | grow %lu shrink %lu | lg",
++                  "tlbprof/%ds miss %lu (%lu cyc) fill %lu fast %lu decl %lu walk %lu cyc set %lu cyc pages %lu set/pg %lu cyc | pflush %lu (%lu cyc) rflush %lu pages %lu (%lu cyc) banks %lu cyc | asid %lu (%lu cyc) bsw %lu (%lu cyc, jc %lu, kjc %lu) | bcast %lu (%lu cyc, wait %lu) | grow %lu shrink %lu | lg",
+                   secs, (unsigned long)d.miss, PER(d.cyc_miss, d.miss), (unsigned long)d.fill, (unsigned long)d.fast, (unsigned long)fast_decl,
+-                  PER(d.cyc_walk, d.fill), PER(d.cyc_set, d.fill),
++                  PER(d.cyc_walk, d.fill), PER(d.cyc_set, d.fill), (unsigned long)d.pages,
++                  PER(d.cyc_set, d.pages),
+                   (unsigned long)d.pflush, PER(d.cyc_pflush, d.pflush), (unsigned long)d.rflush, (unsigned long)d.rpages,
+                   PER(d.cyc_rflush, d.rflush), PER(d.cyc_bflush, d.pflush + d.rflush),
+                   (unsigned long)d.aflush, PER(d.cyc_aflush, d.aflush), (unsigned long)d.bsw, PER(d.cyc_bsw, d.bsw), PER(d.cyc_bsw_jc, d.bsw), (unsigned long)d.bsw_kjc,
+@@ -437,6 +439,7 @@ static void tlbstat_start(void)
+         QemuThread t;
+         started = true;
+         tlbprof_on = true;
++        vtlb_check_on = getenv("QEMU_TLB_VTLB_CHECK") != NULL;
+         qemu_thread_create(&t, "tlbstat", tlbstat_thread, (void *)(intptr_t)atoi(e), QEMU_THREAD_DETACHED);
+     }
+ }
+@@ -484,6 +487,7 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+ 
+ 
+ static bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry, vaddr page, vaddr mask);
++static int tlb_vtlb_range_clear_mask_locked(CPUTLBDesc *d, vaddr addr, vaddr len, vaddr mask);
+ /*
+  * host-mmu QEMU_ASID_BANKS=<n>: ASID-tagged softmmu TLB.  Instead of flushing
+  * the EL1&0 TLBs (and the jump cache) on every ASID change, keep up to n sets
+@@ -627,9 +631,9 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+                 if (tlb_flush_entry_mask_locked(&f->table[idx], page, mask)) {
+                     d->n_used_entries--;
+                 }
+-                for (int v = 0; vt && v < CPU_VTLB_SIZE; v++) {
+-                    tlb_flush_entry_mask_locked(&d->vtable[v], page, mask);
+-                }
++            }
++            if (vt) {
++                d->n_used_entries -= tlb_vtlb_range_clear_mask_locked(d, a, l, mask);
+             }
+         }
+         /*
+@@ -1278,6 +1282,93 @@ static inline void tlb_flush_vtlb_page_locked(CPUState *cpu, int mmu_idx,
+     tlb_flush_vtlb_page_mask_locked(cpu, mmu_idx, page, -1);
+ }
+ 
++/*
++ * Flush every victim entry of @d that matches any TARGET_PAGE of
++ * [addr, addr + len) under @mask, exactly as tlb_flush_entry_mask_locked does
++ * for each page in range.  The per-page form tested all CPU_VTLB_SIZE entries
++ * for every page of a range; a range TLBI of thousands of pages spent nearly
++ * all its time there.  Returns the number of entries cleared (each was
++ * counted in n_used_entries, the caller decrements).
++ */
++static int tlb_vtlb_range_clear_mask_locked(CPUTLBDesc *d, vaddr addr,
++                                            vaddr len, vaddr mask)
++{
++    vaddr base, end, em;
++    int k, n = 0;
++    CPUTLBEntry ref[CPU_VTLB_SIZE];
++
++    if (unlikely(vtlb_check_on)) {
++        memcpy(ref, d->vtable, sizeof(ref));
++    }
++    if (mask == (vaddr)-1) {
++        base = addr;
++        end = addr + len;
++        em = TARGET_PAGE_MASK | TLB_INVALID_MASK;
++    } else if ((mask & (mask + 1)) == 0) {
++        base = addr & mask;
++        end = base + len;
++        if (end > mask + 1 || end <= base) {
++            /* the range wraps the masked window: per-page */
++            goto per_page;
++        }
++        em = mask & (TARGET_PAGE_MASK | TLB_INVALID_MASK);
++    } else {
++        goto per_page;
++    }
++    if (end <= base) {
++        return 0;
++    }
++    for (k = 0; k < CPU_VTLB_SIZE; k++) {
++        CPUTLBEntry *tv = &d->vtable[k];
++        uint64_t q;
++
++        if (tv->addr_read == -1 && tv->addr_write == -1 && tv->addr_code == -1) {
++            continue;
++        }
++        q = tv->addr_read & em;
++        if ((vaddr)(q - base) < len && !(q & (TARGET_PAGE_SIZE - 1))) {
++            goto hit;
++        }
++        q = qatomic_read(&tv->addr_write) & em;
++        if ((vaddr)(q - base) < len && !(q & (TARGET_PAGE_SIZE - 1))) {
++            goto hit;
++        }
++        q = tv->addr_code & em;
++        if (!((vaddr)(q - base) < len && !(q & (TARGET_PAGE_SIZE - 1)))) {
++            continue;
++        }
++    hit:
++        memset(tv, -1, sizeof(*tv));
++        n++;
++    }
++    if (unlikely(vtlb_check_on)) {
++        int rn = 0;
++        for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
++            for (k = 0; k < CPU_VTLB_SIZE; k++) {
++                if (tlb_flush_entry_mask_locked(&ref[k], addr + i, mask)) {
++                    rn++;
++                }
++            }
++        }
++        if (rn != n || memcmp(ref, d->vtable, sizeof(ref))) {
++            fprintf(stderr, "vtlb range mismatch addr %lx len %lx mask %lx n %d rn %d\n",
++                    (unsigned long)addr, (unsigned long)len, (unsigned long)mask, n, rn);
++            abort();
++        }
++    }
++    return n;
++
++ per_page:
++    for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
++        for (k = 0; k < CPU_VTLB_SIZE; k++) {
++            if (tlb_flush_entry_mask_locked(&d->vtable[k], addr + i, mask)) {
++                n++;
++            }
++        }
++    }
++    return n;
++}
++
+ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+ {
+     vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
+@@ -1299,7 +1390,10 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+             if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
+                 tlb_n_used_entries_dec(cpu, midx);
+             }
+-            tlb_flush_vtlb_page_locked(cpu, midx, page);
++        }
++        for (int n = tlb_vtlb_range_clear_mask_locked(&cpu->neg.tlb.d[midx], base,
++                                                      end - base, -1); n--; ) {
++            tlb_n_used_entries_dec(cpu, midx);
+         }
+     }
+ }
+@@ -1502,6 +1596,10 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+         return;
+     }
+ 
++    for (int n = tlb_vtlb_range_clear_mask_locked(&cpu->neg.tlb.d[midx], addr,
++                                                  len, mask); n--; ) {
++        tlb_n_used_entries_dec(cpu, midx);
++    }
+     for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
+         vaddr page = addr + i;
+         CPUTLBEntry *entry = tlb_entry(cpu, midx, page);
+@@ -1509,7 +1607,6 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+         if (tlb_flush_entry_mask_locked(entry, page, mask)) {
+             tlb_n_used_entries_dec(cpu, midx);
+         }
+-        tlb_flush_vtlb_page_mask_locked(cpu, midx, page, mask);
+     }
+ }
+ 
+@@ -2273,6 +2370,9 @@ static bool tlb_set_leaf_ram(CPUState *cpu, int mmu_idx, vaddr addr,
+         tlb_set_compare(dst, &tn, v, wf, MMU_DATA_STORE, prot & PAGE_WRITE);
+         copy_tlb_helper_locked(te, &tn);
+         tlb_n_used_entries_inc(cpu, mmu_idx);
++        if (unlikely(tlbprof_on)) {
++            TLBPROF(cpu)->pages++;
++        }
+     }
+     qemu_spin_unlock(&tlb->c.lock);
+     return true;
+@@ -2523,6 +2623,9 @@ static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
+ 
+     copy_tlb_helper_locked(te, &tn);
+     tlb_n_used_entries_inc(cpu, mmu_idx);
++    if (unlikely(tlbprof_on)) {
++        TLBPROF(cpu)->pages++;
++    }
+     qemu_spin_unlock(&tlb->c.lock);
+ }
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,433 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:12:03 +0000
+Subject: [PATCH 122/225] tlb: stage-1 fast walker for EL1&0 fills (QEMU_MACL=1
+ default, QEMU_PTW_FAST=0/1/2)
+
+get_phys_addr_s1_fast handles the OS common case: EL1&0 regime on a CPU
+without EL2/EL3, MMU on, little-endian AArch64 tables (4K/16K/64K granule,
+FEAT_LPA but not LPA2/DS) read straight from host RAM through the fill RAM
+cache (tlb_ram_host_ptw), direct or S1PIE permissions via the same
+get_S1prot/get_S1prot_indirect, MAIR/AIE, BTI GP, nG, device alignment.  It
+has no side effects and declines on everything else (any fault, AF clear,
+DBM/nDirty updates, MTX, tables outside RAM), so the reference walker
+produces faults and hardware updates exactly.
+
+QEMU_PTW_FAST=2 runs both walkers on every fill and aborts on any difference
+in the result; QEMU_TLBSTAT counts fast hits and decline reasons.  The RAM
+section cache is now on only with the MACL TLB architecture (QEMU_TLB_FIX),
+so plain TCG keeps the reference fill path.
+
+16K Linux exec bench: walk 1117 -> 548 cycles per fill average, 106K of 135K
+walks/s fast (declines: 24K translation faults, 3K Phys/MMU-off).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c    |  63 ++++++++++-
+ include/exec/cputlb.h |   1 +
+ target/arm/ptw.c      | 250 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 310 insertions(+), 4 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index a5f5c59..7ed845a 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -308,8 +308,10 @@ uint64_t tlbstat_fill[16], tlbstat_fullflush[16], tlbstat_lpflush, tlbstat_range
+ extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+ extern uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_nosync, tlbstat_syncwait;
++extern uint64_t ptw_fast_hits, ptw_fast_declines;
+ static void tlbprof_print(int secs)
+ {
++    uint64_t fast_decl;
+     static TLBProf prev;
+     TLBProf sum = {0}, d;
+     char buf[1024];
+@@ -324,10 +326,18 @@ static void tlbprof_print(int secs)
+         ((uint64_t *)&d)[i] = ((uint64_t *)&sum)[i] - ((uint64_t *)&prev)[i];
+     }
+     prev = sum;
++    {
++        static uint64_t ph, pd;
++        uint64_t h = qatomic_read(&ptw_fast_hits), dc = qatomic_read(&ptw_fast_declines);
++        d.fast = h - ph;
++        ph = h;
++        fast_decl = dc - pd;
++        pd = dc;
++    }
+ #define PER(c, k) ((k) ? (unsigned long)((c) / (k)) : 0ul)
+     n += snprintf(buf + n, sizeof(buf) - n,
+-                  "tlbprof/%ds miss %lu (%lu cyc) fill %lu fast %lu walk %lu cyc set %lu cyc | pflush %lu (%lu cyc) rflush %lu pages %lu (%lu cyc) banks %lu cyc | asid %lu (%lu cyc) bsw %lu (%lu cyc) | grow %lu shrink %lu | lg",
+-                  secs, (unsigned long)d.miss, PER(d.cyc_miss, d.miss), (unsigned long)d.fill, (unsigned long)d.fast,
++                  "tlbprof/%ds miss %lu (%lu cyc) fill %lu fast %lu decl %lu walk %lu cyc set %lu cyc | pflush %lu (%lu cyc) rflush %lu pages %lu (%lu cyc) banks %lu cyc | asid %lu (%lu cyc) bsw %lu (%lu cyc) | grow %lu shrink %lu | lg",
++                  secs, (unsigned long)d.miss, PER(d.cyc_miss, d.miss), (unsigned long)d.fill, (unsigned long)d.fast, (unsigned long)fast_decl,
+                   PER(d.cyc_walk, d.fill), PER(d.cyc_set, d.fill),
+                   (unsigned long)d.pflush, PER(d.cyc_pflush, d.pflush), (unsigned long)d.rflush, (unsigned long)d.rpages,
+                   PER(d.cyc_rflush, d.rflush), PER(d.cyc_bflush, d.pflush + d.rflush),
+@@ -338,6 +348,15 @@ static void tlbprof_print(int secs)
+             n += snprintf(buf + n, sizeof(buf) - n, " %d:%lu", i, (unsigned long)d.lg[i]);
+         }
+     }
++    {
++        extern uint64_t ptw_dbg[64];
++        n += snprintf(buf + n, sizeof(buf) - n, " | decl");
++        for (int i = 0; i < 16; i++) {
++            if (ptw_dbg[i]) {
++                n += snprintf(buf + n, sizeof(buf) - n, " %d:%lu", i, (unsigned long)ptw_dbg[i]);
++            }
++        }
++    }
+     snprintf(buf + n, sizeof(buf) - n, "\n");
+     fputs(buf, stderr);
+ }
+@@ -1989,6 +2008,42 @@ static void tlb_ramcache_clear(CPUState *cpu)
+     tlb_ramcache[cpu->cpu_index & 255].fv = NULL;
+ }
+ 
++/*
++ * Host address of a page-table descriptor at guest physical @pa (address
++ * space 0), or NULL unless @pa is in a RAM section.  Fast stage-1 walker.
++ */
++void *tlb_ram_host_ptw(CPUState *cpu, hwaddr pa)
++{
++    TLBRamCache *rc = &tlb_ramcache[cpu->cpu_index & 255];
++    FlatView *fv = address_space_to_flatview(cpu_get_address_space(cpu, 0));
++    MemoryRegionSection *section;
++    hwaddr xlat, sz = 8;
++    int prot = PAGE_READ;
++
++    if (likely(rc->fv == fv && rc->asidx == 0 && pa >= rc->start && pa + 8 <= rc->end)) {
++        return (void *)(rc->host + pa + rc->delta);
++    }
++    section = address_space_translate_for_iotlb(cpu, 0, pa & TARGET_PAGE_MASK, &xlat, &sz,
++                                                MEMTXATTRS_UNSPECIFIED, &prot);
++    if (!memory_region_is_ram(section->mr) || memory_region_is_romd(section->mr) ||
++        int128_gethi(section->size) != 0 || prot != PAGE_READ) {
++        return NULL;
++    }
++    rc->fv = NULL;
++    rc->asidx = 0;
++    rc->start = section->offset_within_address_space;
++    rc->end = rc->start + int128_getlo(section->size);
++    rc->delta = section->offset_within_region - rc->start;
++    rc->section = section;
++    rc->host = (uintptr_t)memory_region_get_ram_ptr(section->mr);
++    rc->ram = memory_region_get_ram_addr(section->mr);
++    rc->fv = fv;
++    if (pa < rc->start || pa + 8 > rc->end) {
++        return NULL;
++    }
++    return (void *)(rc->host + pa + rc->delta);
++}
++
+ static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
+                                 vaddr addr, CPUTLBEntryFull *full)
+ {
+@@ -2026,7 +2081,7 @@ static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
+         TLBRamCache *rc = &tlb_ramcache[cpu->cpu_index & 255];
+         FlatView *fv = address_space_to_flatview(cpu_get_address_space(cpu, asidx));
+ 
+-        if (rc->fv == fv && rc->asidx == asidx &&
++        if (tlb_fix() && rc->fv == fv && rc->asidx == asidx &&
+             paddr_page >= rc->start && paddr_page < rc->end) {
+             section = rc->section;
+             xlat = paddr_page + rc->delta;
+@@ -2043,7 +2098,7 @@ static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
+         section = address_space_translate_for_iotlb(cpu, asidx, paddr_page,
+                                                     &xlat, &sz, full->attrs, &prot);
+         assert(sz >= TARGET_PAGE_SIZE);
+-        if (memory_region_is_ram(section->mr) && !memory_region_is_romd(section->mr) &&
++        if (tlb_fix() && memory_region_is_ram(section->mr) && !memory_region_is_romd(section->mr) &&
+             int128_gethi(section->size) == 0 && prot == full->prot) {
+             rc->fv = NULL;
+             rc->asidx = asidx;
+diff --git a/include/exec/cputlb.h b/include/exec/cputlb.h
+index 168bcce..23b04b5 100644
+--- a/include/exec/cputlb.h
++++ b/include/exec/cputlb.h
+@@ -51,6 +51,7 @@ void tlb_reset_dirty_range_all(ram_addr_t start, ram_addr_t length);
+  * single TARGET_PAGE_SIZE region is mapped; @full->lg_page_size is only
+  * used by tlb_flush_page.
+  */
++void *tlb_ram_host_ptw(CPUState *cpu, hwaddr pa);
+ void tlb_set_page_full(CPUState *cpu, int mmu_idx, vaddr addr,
+                        CPUTLBEntryFull *full);
+ 
+diff --git a/target/arm/ptw.c b/target/arm/ptw.c
+index 0f7cff2..3772b34 100644
+--- a/target/arm/ptw.c
++++ b/target/arm/ptw.c
+@@ -15,6 +15,7 @@
+ #include "exec/tlb-flags.h"
+ #ifdef CONFIG_TCG
+ #include "accel/tcg/probe.h"
++#include "exec/cputlb.h"
+ #include "target/arm/tcg/idau.h"
+ #endif
+ #include "cpu.h"
+@@ -4089,6 +4090,212 @@ arm_mmu_idx_to_security_space(CPUARMState *env, ARMMMUIdx mmu_idx)
+     return ss;
+ }
+ 
++
++/*
++ * MACL tlb2: stage-1 fast walker.
++ *
++ * The common case of a TLB fill under an OS is an EL1&0 stage-1 walk on a
++ * CPU without EL2/EL3, with the MMU on, little-endian tables in RAM and no
++ * fault.  get_phys_addr reaches it through the generic regime dispatch,
++ * reads every descriptor through a probe of the Phys TLB, and recomputes
++ * everything per level.  This walker reads descriptors straight from host
++ * RAM and computes the result with the same helpers (aa64_va_parameters,
++ * get_S1prot, MAIR lookup) as get_phys_addr_lpae.  It has no side effects
++ * and declines (returns false, result untouched) on anything else: faults
++ * of any kind, hardware AF/DBM updates, FEAT_LPA2 (DS), S1PIE, MTX, FEAT_NV,
++ * big-endian tables, tables outside the RAM cache.  The caller then runs the
++ * reference walk, which produces the fault or update exactly.
++ * On by default under QEMU_MACL=1 (TCG alone keeps the reference walk);
++ * QEMU_PTW_FAST=0/1 force it off/on, QEMU_PTW_FAST=2 runs both walks on
++ * every fill and aborts on any difference.
++ */
++int ptw_fast_mode = -1;
++uint64_t ptw_fast_hits, ptw_fast_declines;
++
++extern bool tlbprof_on;
++uint64_t ptw_dbg[64];
++/* Decline reasons, counted for QEMU_TLBSTAT. */
++#define PTWD(n) do { if (unlikely(tlbprof_on)) { qatomic_inc(&ptw_dbg[n]); } return false; } while (0)
++static bool get_phys_addr_s1_fast(CPUARMState *env, vaddr address,
++                                  MMUAccessType access_type, MemOp memop,
++                                  ARMMMUIdx mmu_idx, GetPhysAddrResult *out)
++{
++    ARMCPU *cpu = env_archcpu(env);
++    CPUState *cs = env_cpu(env);
++    ARMMMUIdx s1_idx;
++    ARMVAParameters param;
++    int ps, outputsize, inputsize, addrsize, stride, level;
++    uint64_t descaddr, indexmask, indexmask_grainsize, descaddrmask, descriptor = 0;
++    uint64_t page_size, attrs, ttbr;
++    uint32_t tableattrs = 0;
++    int ap, prot, xn, pxn, user_rw, prot_rw;
++    uint8_t attrindx;
++    uint64_t mair;
++    bool device;
++    GetPhysAddrResult r = {};
++
++    switch (mmu_idx) {
++    case ARMMMUIdx_E10_0:
++        s1_idx = ARMMMUIdx_Stage1_E0;
++        break;
++    case ARMMMUIdx_E10_1:
++        s1_idx = ARMMMUIdx_Stage1_E1;
++        break;
++    case ARMMMUIdx_E10_1_PAN:
++        s1_idx = ARMMMUIdx_Stage1_E1_PAN;
++        break;
++    default:
++        PTWD(1);
++    }
++    if (arm_feature(env, ARM_FEATURE_EL2) || arm_feature(env, ARM_FEATURE_EL3) ||
++        arm_feature(env, ARM_FEATURE_M) || arm_feature(env, ARM_FEATURE_PMSA) ||
++        !arm_feature(env, ARM_FEATURE_V8) || !arm_el_is_aa64(env, 1) ||
++        FIELD_EX64(env->cp15.gpccr_el3, GPCCR, GPC)) {
++        PTWD(2);
++    }
++    if (!(env->cp15.sctlr_el[1] & SCTLR_M) || (env->cp15.sctlr_el[1] & SCTLR_EE)) {
++        PTWD(3);
++    }
++    if (regime_translation_disabled(env, s1_idx, ARMSS_NonSecure) ||
++        !regime_using_lpae_format(env, s1_idx)) {
++        PTWD(4);
++    }
++
++    param = aa64_va_parameters(env, address, s1_idx, access_type != MMU_INST_FETCH, false);
++    if (param.tsz_oob || param.epd || param.ds || param.mtx) {
++        PTWD(5);
++    }
++    addrsize = 64 - 8 * param.tbi;
++    inputsize = 64 - param.tsz;
++    ps = FIELD_EX64_IDREG(&cpu->isar, ID_AA64MMFR0, PARANGE);
++    ps = MIN(ps, param.ps);
++    outputsize = pamax_map[ps];
++    if (param.gran != Gran64K) {
++        outputsize = MIN(outputsize, 48);
++    }
++    if (inputsize < addrsize &&
++        ((address ^ -param.select) & MAKE_64BIT_MASK(inputsize, addrsize - inputsize))) {
++        PTWD(6);
++    }
++    stride = arm_granule_bits(param.gran) - 3;
++    ttbr = param.select ? env->cp15.ttbr1_el[1] : env->cp15.ttbr0_el[1];
++    level = 4 - (inputsize - 4) / stride;
++    indexmask_grainsize = MAKE_64BIT_MASK(0, stride + 3);
++    indexmask = MAKE_64BIT_MASK(0, inputsize - (stride * (4 - level)));
++    descaddr = extract64(ttbr, 0, 48);
++    if (outputsize > 48) {
++        descaddr &= ~MAKE_64BIT_MASK(0, 6);
++        descaddr |= extract64(ttbr, 2, 4) << 48;
++    }
++    if (descaddr >> outputsize) {
++        PTWD(7);
++    }
++    descaddr &= ~indexmask;
++    descaddrmask = MAKE_64BIT_MASK(0, 48) & ~indexmask_grainsize;
++
++    for (;;) {
++        uint64_t *host;
++
++        descaddr |= (address >> (stride * (4 - level))) & indexmask;
++        descaddr &= ~7ULL;
++        host = tlb_ram_host_ptw(cs, descaddr);
++        if (!host) {
++            PTWD(8);
++        }
++        descriptor = le64_to_cpu(qatomic_read(host));
++        if (!(descriptor & 1) ||
++            (!(descriptor & 2) && !lpae_block_desc_valid(cpu, false, param.gran, level))) {
++            PTWD(9);
++        }
++        descaddr = descriptor & descaddrmask;
++        if (outputsize > 48) {
++            descaddr |= extract64(descriptor, 12, 4) << 48;
++        } else if (descaddr >> outputsize) {
++            PTWD(10);
++        }
++        if ((descriptor & 2) && level < 3) {
++            tableattrs |= extract64(descriptor, 59, 5);
++            level++;
++            indexmask = indexmask_grainsize;
++            continue;
++        }
++        break;
++    }
++
++    page_size = 1ULL << ((stride * (4 - level)) + 3);
++    descaddr &= ~(page_size - 1);
++    descaddr |= address & (page_size - 1);
++
++    /* AF clear (fault, or a hardware update with HA), or a DBM dirty update. */
++    if (!(descriptor & (1 << 10))) {
++        PTWD(11);
++    }
++    if (param.hd && extract64(descriptor, 51, 1) && access_type == MMU_DATA_STORE &&
++        (descriptor & (1ull << 7))) {
++        PTWD(12);
++    }
++
++    attrs = descriptor & (MAKE_64BIT_MASK(2, 10) | MAKE_64BIT_MASK(50, 14));
++    if (!param.hpd) {
++        attrs |= extract64(tableattrs, 0, 2) << 53;
++        attrs &= ~(extract64(tableattrs, 2, 1) << 6);
++        attrs |= extract32(tableattrs, 3, 1) << 7;
++    }
++    if (param.pie) {
++        S1Translate pt = { .in_mmu_idx = s1_idx, .in_space = ARMSS_NonSecure };
++        int pi = extract64(attrs, 6, 1)
++               | (extract64(attrs, 51, 1) << 1)
++               | (extract64(attrs, 53, 2) << 2);
++        int po = extract64(attrs, 60, 3);
++        prot = get_S1prot_indirect(env, &pt, s1_idx, pi, po,
++                                   ARMSS_NonSecure, ARMSS_NonSecure);
++    } else {
++        ap = extract32(attrs, 6, 2);
++        xn = extract64(attrs, 54, 1);
++        pxn = extract64(attrs, 53, 1);
++        user_rw = simple_ap_to_rw_prot_is_user(ap, true);
++        prot_rw = simple_ap_to_rw_prot_is_user(ap, false);
++        prot = get_S1prot(env, s1_idx, true, user_rw, prot_rw, xn, pxn,
++                          ARMSS_NonSecure, ARMSS_NonSecure);
++    }
++
++    attrindx = extract32(attrs, 2, 3);
++    mair = (param.aie && extract64(attrs, 59, 1)
++            ? env->cp15.mair2_el[1] : env->cp15.mair_el[1]);
++    r.cacheattrs.is_s2_format = false;
++    r.cacheattrs.attrs = extract64(mair, attrindx * 8, 8);
++    if (cpu_isar_feature(aa64_bti, cpu)) {
++        r.f.extra.arm.guarded = extract64(attrs, 50, 1);
++    }
++    device = S1_attrs_are_device(r.cacheattrs.attrs);
++    if (device) {
++        unsigned a_bits = memop_tlb_alignment_bits(memop, true);
++        if (address & ((1 << a_bits) - 1)) {
++            PTWD(13);
++        }
++        r.f.tlb_fill_flags = TLB_CHECK_ALIGNED;
++    }
++    if ((1 << access_type) & ~prot) {
++        PTWD(14);
++    }
++    /* S1PIE: bit 7 is nDirty; a store to a clean page faults unless HA && HD. */
++    if (access_type == MMU_DATA_STORE && param.pie &&
++        extract64(attrs, 7, 1) && !(param.ha && param.hd)) {
++        PTWD(15);
++    }
++
++    r.f.prot = prot;
++    r.f.global = regime_has_2_ranges(s1_idx) && !extract64(attrs, 11, 1);
++    r.f.attrs.space = ARMSS_NonSecure;
++    r.f.attrs.secure = false;
++    r.f.attrs.user = regime_is_user(s1_idx);
++    r.cacheattrs.shareability = extract32(attrs, 8, 2);
++    r.f.phys_addr = descaddr;
++    r.f.lg_page_size = ctz64(page_size);
++    *out = r;
++    return true;
++}
++
+ bool get_phys_addr(CPUARMState *env, vaddr address,
+                    MMUAccessType access_type, MemOp memop, ARMMMUIdx mmu_idx,
+                    GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
+@@ -4099,6 +4306,49 @@ bool get_phys_addr(CPUARMState *env, vaddr address,
+         .in_prot_check = 1 << access_type,
+     };
+ 
++    if (unlikely(ptw_fast_mode < 0)) {
++        const char *e = getenv("QEMU_PTW_FAST");
++        const char *m = getenv("QEMU_MACL");
++        ptw_fast_mode = e ? atoi(e) : (m && *m == '1');
++    }
++    if (ptw_fast_mode == 1) {
++        if (get_phys_addr_s1_fast(env, address, access_type, memop, mmu_idx, result)) {
++            if (unlikely(tlbprof_on)) {
++                qatomic_inc(&ptw_fast_hits);
++            }
++            return true;
++        }
++        if (unlikely(tlbprof_on)) {
++            qatomic_inc(&ptw_fast_declines);
++        }
++    } else if (ptw_fast_mode == 2) {
++        GetPhysAddrResult fr = {}, sr;
++        bool fok = get_phys_addr_s1_fast(env, address, access_type, memop, mmu_idx, &fr);
++
++        sr = *result;
++        if (fok) {
++            ARMMMUFaultInfo sfi = {};
++            S1Translate ptw2 = ptw;
++            bool sok = get_phys_addr_gpc(env, &ptw2, address, access_type, memop, &sr, &sfi);
++            if (!sok || memcmp(&sr, &fr, sizeof(sr))) {
++                fprintf(stderr, "ptw fast mismatch: va %" PRIx64 " at %d idx %d sok %d "
++                        "slow pa %" PRIx64 " prot %x lg %d g %d sp %d fl %x attrs %x sh %d gp %d | "
++                        "fast pa %" PRIx64 " prot %x lg %d g %d sp %d fl %x attrs %x sh %d gp %d\n",
++                        (uint64_t)address, access_type, mmu_idx, sok,
++                        (uint64_t)sr.f.phys_addr, sr.f.prot, sr.f.lg_page_size, sr.f.global,
++                        sr.f.attrs.space, sr.f.tlb_fill_flags, sr.cacheattrs.attrs,
++                        sr.cacheattrs.shareability, sr.f.extra.arm.guarded,
++                        (uint64_t)fr.f.phys_addr, fr.f.prot, fr.f.lg_page_size, fr.f.global,
++                        fr.f.attrs.space, fr.f.tlb_fill_flags, fr.cacheattrs.attrs,
++                        fr.cacheattrs.shareability, fr.f.extra.arm.guarded);
++                abort();
++            }
++            qatomic_inc(&ptw_fast_hits);
++        } else {
++            qatomic_inc(&ptw_fast_declines);
++        }
++    }
++
+     return get_phys_addr_gpc(env, &ptw, address, access_type,
+                              memop, result, fi);
+ }
+-- 
+2.56.1
+

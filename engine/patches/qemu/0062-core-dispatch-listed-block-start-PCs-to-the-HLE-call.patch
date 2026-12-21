@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:22:45 +0000
+Subject: [PATCH 062/225] core: dispatch listed block-start PCs to the HLE
+ call-out TB
+
+tr_insn() asks macl_hle_try() at instruction 0; a hit emits one pseudo
+instruction whose call-out exits the block, so sizes, icount, unwinding and
+chaining paths apply unchanged.  Also adds a64-hle.c to meson.build.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c | 4 ++++
+ target/arm/tcg/macl/meson.build | 1 +
+ 2 files changed, 5 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index ed3af77..309df51 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "macl.h"
++#include "macl-hle.h"
+ #include "exec/helper-proto-common.h"
+ #include "accel/tcg/tb-cpu-state.h"
+ 
+@@ -511,6 +512,9 @@ static bool tr_insn(MaclCtx *c)
+ {
+     uint32_t op0 = extract32(c->insn, 25, 4);
+ 
++    if (c->idx == 0 && macl_hle_try(c)) {
++        return true;
++    }
+     if ((op0 & 0xe) == 0x8) {
+         return macl_tr_int(c);
+     }
+diff --git a/target/arm/tcg/macl/meson.build b/target/arm/tcg/macl/meson.build
+index bbcd47c..cef2038 100644
+--- a/target/arm/tcg/macl/meson.build
++++ b/target/arm/tcg/macl/meson.build
+@@ -11,4 +11,5 @@ arm_ss.add(when: 'TARGET_AARCH64', if_true: files(
+   'a64-pac.c',
+   'a64-simd-fp.c',
+   'macl-dispatch.c',
++  'a64-hle.c',
+ ))
+-- 
+2.56.1
+

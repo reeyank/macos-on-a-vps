@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:35:39 +0000
+Subject: [PATCH 142/225] macl simd: inline 64-bit SSHL by register (vector and
+ scalar D)
+
+No vpsravq exists, so the arithmetic right shift by a clamped count n = max(count, -63) is
+done as ((x >>> n) ^ m) - m with m = INT64_MIN >>> n; a positive count gives n >= 64 and zero.
+Checked with bench/sshl64.c against TCG (counts -128..127).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 27 +++++++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 07949b0..2226b2b 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -2614,12 +2614,12 @@ static void inline_pairwise(MaclCtx *c, int kind, int esz, int q, int rd, int rn
+     sc_put(c, rd, xd, q);
+ }
+ 
+-/* SSHL/USHL by register, 32-bit lanes (both) and 64-bit lanes (USHL) via AVX2 variable shifts */
++/* SSHL/USHL by register, 32- and 64-bit lanes, via AVX2 variable shifts */
+ static bool inline_vshl_reg(MaclCtx *c, bool is_signed, int esz, int q, int rd, int rn, int rm)
+ {
+     int xn, xm, xd;
+ 
+-    if (esz < 2 || (esz == 3 && is_signed)) {
++    if (esz < 2) {
+         return false;
+     }
+     xn = sc_get(c, rn);
+@@ -2638,6 +2638,29 @@ static bool inline_vshl_reg(MaclCtx *c, bool is_signed, int esz, int q, int rd,
+         } else {
+             x_vex_rr(c, 1, 2, 0, 0, 0x45, SC_S1, xn, SC_S1);  /* vpsrlvd */
+         }
++    } else if (is_signed) {
++        /*
++         * No vpsravq: with n = -count clamped to 63 (count >= -63 in the byte domain, where
++         * -64..-128 give the same all-sign result), x >> n arithmetic = (x >>> n ^ m) - m,
++         * m = INT64_MIN >>> n.  A positive count makes n huge, so both terms are 0.
++         */
++        x_vmov_imm128(c, SC_S2, 0xc1c1c1c1c1c1c1c1ULL, 0xc1c1c1c1c1c1c1c1ULL);
++        x_vpmaxmin(c, 0, 0, SC_S2, xm, SC_S2);
++        x_vpsllq_i(c, SC_S2, SC_S2, 56);
++        x_vpxor(c, SC_S1, SC_S1, SC_S1);
++        x_vpcmpgt_bhs(c, 3, SC_S1, SC_S1, SC_S2);
++        x_vpsrlq_i(c, SC_S2, SC_S2, 56);
++        x_vpsllq_i(c, SC_S1, SC_S1, 8);
++        x_vpor(c, SC_S2, SC_S2, SC_S1);                       /* sign-extended count */
++        x_vex_rr(c, 1, 2, 1, 0, 0x47, SC_S0, xn, SC_S2);      /* vpsllvq */
++        x_vpxor(c, SC_S1, SC_S1, SC_S1);
++        x_vpsub_bhsq(c, 3, SC_S1, SC_S1, SC_S2);              /* n */
++        x_vpcmpeq_bhs(c, 0, SC_S2, SC_S2, SC_S2);
++        x_vpsllq_i(c, SC_S2, SC_S2, 63);
++        x_vex_rr(c, 1, 2, 1, 0, 0x45, SC_S2, SC_S2, SC_S1);   /* m = INT64_MIN >>> n */
++        x_vex_rr(c, 1, 2, 1, 0, 0x45, SC_S1, xn, SC_S1);      /* x >>> n */
++        x_vpxor(c, SC_S1, SC_S1, SC_S2);
++        x_vpsub_bhsq(c, 3, SC_S1, SC_S1, SC_S2);
+     } else {
+         x_vpsllq_i(c, SC_S2, xm, 56);
+         x_vpxor(c, SC_S1, SC_S1, SC_S1);
+-- 
+2.56.1
+

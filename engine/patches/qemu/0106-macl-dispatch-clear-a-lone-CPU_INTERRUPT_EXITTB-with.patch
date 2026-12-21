@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:18:05 +0000
+Subject: [PATCH 106/225] macl dispatch: clear a lone CPU_INTERRUPT_EXITTB
+ without the BQL; dstats exit histograms
+
+arm_cpu_do_interrupt sets CPU_INTERRUPT_EXITTB on every exception entry,
+so each syscall took the BQL a second time in cpu_handle_interrupt just
+to clear it.  Under MACL (tcg_alt_translate set), when EXITTB is the
+only pending bit, clear it atomically and drop last_tb without the lock:
+bits are set/cleared with atomics and any bit raised afterwards kicks
+the vCPU through icount_decr.  Linux guest getppid loop: interrupt-path
+BQL acquisitions 200K -> 0.8K.
+
+QEMU_MACL_DSTATS now also prints the instruction word before each pc
+the main loop resumes at after a NULL exit (what ended the block) and a
+histogram of interrupt_request bits seen by cpu_handle_interrupt.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c | 66 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 4e703af..7319e60 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -244,6 +244,9 @@ typedef struct { uint64_t v[2][DS_N]; char pad[64]; } MaclDStats;
+ static MaclDStats macl_dstats[64];
+ static int macl_dstats_on = -1;
+ 
++static void macl_ds_insn_print(void);
++static uint64_t macl_ds_irqbit[32];
++
+ static void macl_dstats_print(void)
+ {
+     uint64_t t[2][DS_N] = { };
+@@ -259,6 +262,47 @@ static void macl_dstats_print(void)
+         fprintf(stderr, "MACL dstats: %-18s %12" PRIu64 " %12" PRIu64 "\n",
+                 ds_names[i], t[0][i], t[1][i]);
+     }
++    macl_ds_insn_print();
++    for (int b = 0; b < 32; b++) {
++        if (macl_ds_irqbit[b]) {
++            fprintf(stderr, "MACL dstats: interrupt_request bit 0x%x  %" PRIu64 "\n", 1u << b,
++                    macl_ds_irqbit[b]);
++        }
++    }
++}
++
++/* insn word before the pc a NULL exit resumes at: what ended the block (stats only) */
++#define DS_INSN_N 4096
++static struct { uint32_t insn; uint64_t n; } macl_ds_insn[DS_INSN_N];
++
++static void macl_ds_insn_count(CPUState *cpu, vaddr pc)
++{
++    uint32_t w = 0;
++
++    if (cpu_memory_rw_debug(cpu, pc - 4, &w, 4, false) == 0) {
++        for (unsigned h = (w * 2654435761u) % DS_INSN_N, k = 0; k < 64; k++, h = (h + 1) % DS_INSN_N) {
++            if (macl_ds_insn[h].n == 0 || macl_ds_insn[h].insn == w) {
++                macl_ds_insn[h].insn = w;
++                qatomic_inc(&macl_ds_insn[h].n);
++                break;
++            }
++        }
++    }
++}
++
++static int macl_ds_insn_cmp(const void *a, const void *b)
++{
++    uint64_t x = ((const typeof(macl_ds_insn[0]) *)a)->n, y = ((const typeof(macl_ds_insn[0]) *)b)->n;
++    return x < y ? 1 : x > y ? -1 : 0;
++}
++
++static void macl_ds_insn_print(void)
++{
++    qsort(macl_ds_insn, DS_INSN_N, sizeof(macl_ds_insn[0]), macl_ds_insn_cmp);
++    for (int i = 0; i < 24 && macl_ds_insn[i].n; i++) {
++        fprintf(stderr, "MACL dstats: null-exit after insn %08x  %" PRIu64 "\n",
++                macl_ds_insn[i].insn, macl_ds_insn[i].n);
++    }
+ }
+ 
+ static inline bool macl_ds_on(void)
+@@ -893,8 +937,27 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
+ #ifdef CONFIG_USER_ONLY
+     assert(!cpu_test_interrupt(cpu, ~0));
+ #else
++    /*
++     * MACL: every exception entry (arm_cpu_do_interrupt) leaves just CPU_INTERRUPT_EXITTB
++     * behind.  Clearing it needs no BQL (interrupt_request bits are set and cleared
++     * atomically, and a bit raised after this read kicks the vCPU again through icount_decr),
++     * so skip the second BQL round trip per exception that the generic path takes.
++     */
++    if (tcg_alt_translate &&
++        qatomic_load_acquire(&cpu->interrupt_request) == CPU_INTERRUPT_EXITTB) {
++        cpu_reset_interrupt(cpu, CPU_INTERRUPT_EXITTB);
++        *last_tb = NULL;
++    }
+     if (unlikely(cpu_test_interrupt(cpu, ~0))) {
+         macl_ds(cpu, 0, DS_IRQ);
++        if (unlikely(macl_dstats_on > 0)) {
++            uint32_t r = cpu->interrupt_request;
++            for (int b = 0; b < 32; b++) {
++                if (r & (1u << b)) {
++                    qatomic_inc(&macl_ds_irqbit[b]);
++                }
++            }
++        }
+         bql_lock();
+         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_DEBUG)) {
+             cpu_reset_interrupt(cpu, CPU_INTERRUPT_DEBUG);
+@@ -1062,6 +1125,9 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+             if (unlikely(macl_ds_on())) {
+                 macl_ds(cpu, s.pc, DS_LOOP);
+                 macl_ds(cpu, s.pc, !last_tb ? DS_NOLINK : tb_exit == 1 ? DS_EXIT1 : DS_EXIT0);
++                if (!last_tb) {
++                    macl_ds_insn_count(cpu, s.pc);
++                }
+             }
+             tb = tb_lookup(cpu, &s);
+             if (tb == NULL) {
+-- 
+2.56.1
+

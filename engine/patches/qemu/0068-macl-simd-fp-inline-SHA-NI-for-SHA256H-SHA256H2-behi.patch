@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:59:16 +0000
+Subject: [PATCH 068/225] macl simd-fp: inline SHA-NI for SHA256H/SHA256H2
+ behind a CPUID check
+
+Map each ARM SHA256H/SHA256H2 (4 rounds) onto two legacy SHA256RNDS2 instructions, the
+implicit xmm0 holding the W+K dwords (low pair first, pshufd 0x0E for the second call).
+Intel's SHA256RNDS2 takes (C,D,G,H) as dwords [H,G,D,C] in its destination register and
+(A,B,E,F) as [F,E,B,A] in rm, writing the new (A,B,E,F) as [F,E,B,A] to the destination;
+the (C,D,G,H) after two more rounds are the old (A,B,E,F), so the second call uses the old
+(A,B,E,F) register as destination and the first result as rm.  The prologue builds
+(A,B,E,F) = punpcklqdq(pshufd(Qn,0xB1), pshufd(Qd,0xB1)) and (C,D,G,H) = punpckhqdq(...);
+the epilogue shuffles both results by 0x1B and picks punpcklqdq for the new (a,b,c,d)
+(SHA256H) or punpckhqdq for the new (e,f,g,h) (SHA256H2, which runs the same primitive with
+Qn as (a,b,c,d) and Qd as (e,f,g,h)).  SHA-NI has no VEX form, so the surrounding shuffles
+use legacy SSE encodings.  Hosts without CPUID leaf 7 EBX bit 29 keep the crypto_sha256*
+helpers.  SHA1/SHA512/SHA3/SM3/SM4 remain helper-based.
+
+Bench: sha256_block_neon 637 (TCG) / 564 (MACL helper) -> 120 ns/block under MACL.  KAT
+sha256 PASS in TCG and MACL.  Differential simd-fp: 1000 user + 300 each system
+4k/16k/smp2, 0 mismatches.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 132 +++++++++++++++++++++++++++++-
+ 1 file changed, 130 insertions(+), 2 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index 0879902..0ee7869 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -19,6 +19,9 @@
+  */
+ #include "macl.h"
+ #include "host/cpuinfo.h"
++#if defined(__x86_64__) || defined(__i386__)
++# include <cpuid.h>
++#endif
+ #include "helper.h"
+ #include "helper-a64.h"
+ #include "helper-sme.h"
+@@ -419,8 +422,133 @@ TRANS_FEAT(SHA1P, aa64_sha1, do_gvec_op3_ool, a, 0, HELPER(crypto_sha1p))
+ TRANS_FEAT(SHA1M, aa64_sha1, do_gvec_op3_ool, a, 0, HELPER(crypto_sha1m))
+ TRANS_FEAT(SHA1SU0, aa64_sha1, do_gvec_op3_ool, a, 0, HELPER(crypto_sha1su0))
+ 
+-TRANS_FEAT(SHA256H, aa64_sha256, do_gvec_op3_ool, a, 0, HELPER(crypto_sha256h))
+-TRANS_FEAT(SHA256H2, aa64_sha256, do_gvec_op3_ool, a, 0, HELPER(crypto_sha256h2))
++/*
++ * Inline SHA-NI for SHA256H / SHA256H2 (hosts with the SHA extension; CPUID leaf 7 EBX bit 29).
++ *
++ * Intel SHA256RNDS2 reg, rm does two SHA-256 rounds: the implicit xmm0 holds the two W+K
++ * dwords, the explicit destination register (reg) holds (C,D,G,H) as dwords [H,G,D,C] and
++ * receives the new (A,B,E,F) as [F,E,B,A], and rm holds (A,B,E,F) as [F,E,B,A].  The
++ * (C,D,G,H) of the result are the input (A,B,E,F) shifted by two rounds.  Two calls (second
++ * with the W+K dwords shuffled to the low pair, its destination holding the old (A,B,E,F)
++ * and its rm the first result) therefore produce
++ * r2 = [F4,E4,B4,A4] and r1 = [F2,E2,B2,A2] = the final (C,D,G,H) layout.  ARM keeps
++ * (a,b,c,d) and (e,f,g,h) in two registers as dword triples [a,b,c,d] / [e,f,g,h], so the
++ * prologue builds T = pshufd(Qd,0xB1) = [b,a,d,c], U = pshufd(Qn,0xB1) = [f,e,h,g],
++ * (A,B,E,F) = punpcklqdq(U,T) and (C,D,G,H) = punpckhqdq(U,T); the epilogue shuffles
++ * X = pshufd(r2,0x1B) = [A4,B4,E4,F4], Y = pshufd(r1,0x1B) = [C4,D4,G4,H4] and takes
++ * punpcklqdq(X,Y) = [a4,b4,c4,d4] for SHA256H or punpckhqdq(X,Y) = [e4,f4,g4,h4] for SHA256H2.
++ * SHA256H2's e-chain only needs the shifting (a,b,c,d) as addends, so it runs the same
++ * 4-round primitive with Qn as (a,b,c,d) and Qd as (e,f,g,h) and keeps the (e,f,g,h) output.
++ */
++static bool host_sha_ni(void)
++{
++#if defined(__x86_64__) || defined(__i386__)
++    static int v = -1;
++    if (v < 0) {
++        unsigned a, b, c, d;
++        v = __get_cpuid_max(0, NULL) >= 7;
++        if (v) {
++            __cpuid_count(7, 0, a, b, c, d);
++            v = (b >> 29) & 1;
++        }
++    }
++    return v;
++#else
++    return false;
++#endif
++}
++
++/* legacy SSE encodings (no VEX form for SHA-NI): regs are 0..7, GPR scratch not used */
++static void x_sse_ldqu(MaclCtx *c, int xmm, int base, int32_t disp)
++{
++    x_e8(c, 0xf3); x_e8(c, 0x0f); x_e8(c, 0x6f); x_mem(c, xmm, base, disp);
++}
++
++static void x_sse_stqu(MaclCtx *c, int xmm, int base, int32_t disp)
++{
++    x_e8(c, 0xf3); x_e8(c, 0x0f); x_e8(c, 0x7f); x_mem(c, xmm, base, disp);
++}
++
++static void x_sse_rr(MaclCtx *c, int prefix, int op, int dst, int src)
++{
++    if (prefix) {
++        x_e8(c, prefix);
++    }
++    x_e8(c, 0x0f); x_e8(c, op); x_e8(c, 0xc0 | ((dst & 7) << 3) | (src & 7));
++}
++
++static void x_movdqa(MaclCtx *c, int dst, int src) { x_sse_rr(c, 0x66, 0x6f, dst, src); }
++
++static void x_pshufd(MaclCtx *c, int dst, int src, int imm)
++{
++    x_sse_rr(c, 0x66, 0x70, dst, src);
++    x_e8(c, imm);
++}
++
++static void x_punpcklqdq(MaclCtx *c, int dst, int src) { x_sse_rr(c, 0x66, 0x6c, dst, src); }
++static void x_punpckhqdq(MaclCtx *c, int dst, int src) { x_sse_rr(c, 0x66, 0x6d, dst, src); }
++
++static void x_sha256rnds2(MaclCtx *c, int dst, int src)
++{
++    x_e8(c, 0x0f); x_e8(c, 0x38); x_e8(c, 0xcb);
++    x_e8(c, 0xc0 | ((dst & 7) << 3) | (src & 7));
++}
++
++static void emit_sha256_4r(MaclCtx *c, bool out_efgh, int rd, int r_abcd, int r_efgh, int rm)
++{
++    /* SHA256RNDS2 dst(reg), src(rm) with implicit xmm0: dst = (C,D,G,H) layout [H,G,D,C] in and
++     * (A,B,E,F) layout [F,E,B,A] out; rm = (A,B,E,F) in; xmm0 = the two W+K dwords. */
++    x_sse_ldqu(c, 1, HR_ENV, MOFF_V(r_abcd));
++    x_pshufd(c, 1, 1, 0xb1);                    /* T = [b,a,d,c] */
++    x_sse_ldqu(c, 2, HR_ENV, MOFF_V(r_efgh));
++    x_pshufd(c, 2, 2, 0xb1);                    /* U = [f,e,h,g] */
++    x_movdqa(c, 3, 2);
++    x_punpckhqdq(c, 3, 1);                      /* (C,D,G,H) = [h,g,d,c] */
++    x_punpcklqdq(c, 2, 1);                      /* (A,B,E,F) = [f,e,b,a] */
++    x_sse_ldqu(c, 0, HR_ENV, MOFF_V(rm));       /* xmm0 = W+K dwords */
++    x_sha256rnds2(c, 3, 2);                     /* xmm3 = r1 = (A,B,E,F) after 2 rounds */
++    x_pshufd(c, 0, 0, 0x0e);                    /* [w2,w3,w0,w0] */
++    x_sha256rnds2(c, 2, 3);                     /* xmm2 = r2: dst was old (A,B,E,F) = new (C,D,G,H) */
++    x_pshufd(c, 2, 2, 0x1b);                    /* X = [A4,B4,E4,F4] */
++    x_pshufd(c, 3, 3, 0x1b);                    /* Y = [C4,D4,G4,H4] */
++    if (out_efgh) {
++        x_punpckhqdq(c, 2, 3);                  /* [E4,F4,G4,H4] = [e4,f4,g4,h4] */
++    } else {
++        x_punpcklqdq(c, 2, 3);                  /* [A4,B4,C4,D4] = [a4,b4,c4,d4] */
++    }
++    x_sse_stqu(c, 2, HR_ENV, MOFF_V(rd));
++    vec_clear_from(c, rd, 16);
++}
++
++static bool trans_SHA256H(DisasContext *s, arg_SHA256H *a)
++{
++    if (!dc_isar_feature(aa64_sha256, s)) {
++        return false;
++    }
++    if (fp_access_check(s)) {
++        if (host_sha_ni()) {
++            emit_sha256_4r(mc(s), false, a->rd, a->rd, a->rn, a->rm);
++        } else {
++            gen_gvec_op3_ool(s, true, a->rd, a->rn, a->rm, 0, HELPER(crypto_sha256h));
++        }
++    }
++    return true;
++}
++
++static bool trans_SHA256H2(DisasContext *s, arg_SHA256H2 *a)
++{
++    if (!dc_isar_feature(aa64_sha256, s)) {
++        return false;
++    }
++    if (fp_access_check(s)) {
++        if (host_sha_ni()) {
++            emit_sha256_4r(mc(s), true, a->rd, a->rn, a->rd, a->rm);
++        } else {
++            gen_gvec_op3_ool(s, true, a->rd, a->rn, a->rm, 0, HELPER(crypto_sha256h2));
++        }
++    }
++    return true;
++}
+ TRANS_FEAT(SHA256SU1, aa64_sha256, do_gvec_op3_ool, a, 0, HELPER(crypto_sha256su1))
+ 
+ TRANS_FEAT(SHA1H, aa64_sha1, do_gvec_op2_ool, a, 0, HELPER(crypto_sha1h))
+-- 
+2.56.1
+

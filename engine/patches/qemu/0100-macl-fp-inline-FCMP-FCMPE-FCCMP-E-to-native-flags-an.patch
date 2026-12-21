@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:08:08 +0000
+Subject: [PATCH 100/225] macl fp: inline FCMP/FCMPE/FCCMP(E) to native flags
+ and FRINTN/P/M/Z/A/I/X via roundsd
+
+FCMP leaves the guest NZCV in EFLAGS (MFK_SUB) through a compare code x
+(lt 0, eq 1, gt 2, unordered 0x80000000; cmp x, 1), so a following b.cond/csel
+uses the host flags directly. Unordered, denormal, FZ/FIZ and AH cases take
+the softfloat helper, whose result is mapped to the same code. FRINT* use
+vroundsd/ss (ties-away via trunc + exact tie test) for zero and finite normal
+inputs, FZ=FIZ=0, AH=0 (I/X also RMode=RN); FRINTX raises Inexact iff the
+result differs. cmpb (4 frint + 2 fcmp per iteration): 0.60 s -> 0.099 s (TCG 0.59 s).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 219 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 210 insertions(+), 9 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 9e11427..1cb69e5 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -350,6 +350,94 @@ static void emit_fcmp_call(MaclCtx *c, int sz, int rn, int rm, bool with_zero, b
+     emit_fcmp_body(c, sz, rn, rm, with_zero, signal);
+ }
+ 
++/*
++ * Inline FCMP/FCMPE (s and d).  The compare result is encoded as x in ECX: 0 = less, 1 = equal,
++ * 2 = greater, 0x80000000 = unordered, so that "cmp ecx, 1" leaves exactly the guest NZCV in
++ * EFLAGS as MFK_SUB (1000, 0110, 0010, 0011).  Fast when FPCR.FZ = FIZ = 0 (runtime) and AH = 0
++ * (TB flag) and the operands are ordered: vucomis then raises nothing softfloat would flag
++ * (denormal operands are compared exactly and set no flag without flushing).  Unordered operands
++ * take the softfloat helper for its IOC rules; its NZCV result is mapped to the same x.
++ */
++static bool fp_cmp_fast_ok(MaclCtx *c, int sz)
++{
++    return sz != FS_H && !c->dc.fpcr_ah;
++}
++
++/* ECX = x for the compare of V[rn] with V[rm] (or +0.0); every path ends at the returned point */
++static void emit_fcmp_x(MaclCtx *c, int sz, int rn, int rm, bool with_zero, bool signal)
++{
++    const void *fn;
++    int w = sz == FS_D, upp = w ? 1 : 0;
++    int j[4], nj = 0, j_done;
++
++    if (sz == FS_D) {
++        fn = signal ? (const void *)HELPER(vfp_cmped_a64) : (const void *)HELPER(vfp_cmpd_a64);
++    } else {
++        fn = signal ? (const void *)HELPER(vfp_cmpes_a64) : (const void *)HELPER(vfp_cmps_a64);
++    }
++    macl_slow_prep_lite(c);
++    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01000001);
++    j[nj++] = x_jcc(c, XC_NE);
++    /* denormal operands take the helper (softfloat records float_flag_input_denormal_used) */
++    for (int k = 0; k < (with_zero ? 1 : 2); k++) {
++        x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(k ? rm : rn));
++        x_vmovq_xr(c, w, k, HR_RAX);
++        x_mov_rr(c, w, HR_RDX, HR_RAX);
++        x_alu_rr(c, XA_ADD, w, HR_RDX, HR_RAX);           /* drop the sign */
++        x_alu_ri(c, XA_SUB, w, HR_RDX, 1);
++        x_mov_ri(c, HR_RCX, w ? (1ULL << 53) - 1 : (1u << 24) - 1);
++        x_alu_rr(c, XA_CMP, w, HR_RDX, HR_RCX);
++        j[nj++] = x_jcc(c, XC_B);
++    }
++    if (with_zero) {
++        x_vzero(c, 1);
++    }
++    x_mov_ri(c, HR_RCX, 0);
++    x_vex_rr(c, upp, 1, 0, 0, 0x2e, 0, 0, 1);         /* vucomis xmm0, xmm1 */
++    j[nj++] = x_jcc(c, XC_P);
++    x_setcc(c, XC_A, HR_RCX);                         /* cl = greater */
++    x_alu_ri(c, XA_SBB, 0, HR_RCX, -1);               /* ecx = greater + 1 - less */
++    j_done = x_jmp(c);
++    for (int i = 0; i < nj; i++) {
++        x_patch_here(c, j[i]);
++    }
++    macl_slow_save_lite(c);
++    v_ld(c, sz, rn, HR_RDI);
++    if (with_zero) {
++        x_mov_ri(c, HR_RSI, 0);
++    } else {
++        v_ld(c, sz, rm, HR_RSI);
++    }
++    arg_fpst(c, HR_RDX, fs_fl(sz));
++    x_call_abs(c, fn);
++    /* eax = NZCV << 28: nibble 8 (lt) -> 0, 6 (eq) -> 1, 2 (gt) -> 2, 3 (un) -> 0x80000000 */
++    x_shift_ri(c, XS_SHR, 0, HR_RAX, 26);             /* nibble * 4 */
++    x_mov_ri(c, HR_RCX, 0x01003200u);              /* 4-bit codes: [2]=2 [3]=3 [6]=1 [8]=0 */
++    x_vex_rr(c, 3, 2, 1, 0, 0xf7, HR_RCX, HR_RAX, HR_RCX);  /* shrx rcx, rcx, rax */
++    x_alu_ri(c, XA_AND, 0, HR_RCX, 0xf);
++    x_mov_ri(c, HR_RDX, 0x80000000u);
++    x_alu_ri(c, XA_CMP, 0, HR_RCX, 3);
++    x_cmov(c, XC_E, 0, HR_RCX, HR_RDX);
++    macl_slow_end_lite(c, -1);
++    x_patch_here(c, j_done);
++}
++
++/* env NZCV from x in ECX (lt 1000, eq 0110, gt 0010, un 0011); clobbers RDX and EFLAGS */
++static void emit_fcmp_x_to_env(MaclCtx *c)
++{
++    x_lea(c, 0, HR_RDX, HR_RCX, -1);
++    x_st(c, 0, HR_RDX, HR_ENV, MOFF_ZF);              /* Z iff x == 1 */
++    x_alu_ri(c, XA_AND, 0, HR_RDX, (int32_t)0x80000000u);
++    x_st(c, 0, HR_RDX, HR_ENV, MOFF_NF);              /* N iff x == 0 */
++    x_mov_rr(c, 0, HR_RDX, HR_RCX);
++    x_alu_ri(c, XA_AND, 0, HR_RDX, (int32_t)0x80000000u);
++    x_st(c, 0, HR_RDX, HR_ENV, MOFF_VF);              /* V iff unordered */
++    x_alu_ri(c, XA_CMP, 0, HR_RCX, 1);
++    x_setcc(c, XC_AE, HR_RDX);
++    x_movzx8(c, HR_RDX, HR_RDX);
++    x_st(c, 0, HR_RDX, HR_ENV, MOFF_CF);              /* C iff x != 0 */
++}
++
+ static void set_nzcv_imm(MaclCtx *c, int nzcv)
+ {
+     int n = (nzcv >> 3) & 1, z = (nzcv >> 2) & 1, cy = (nzcv >> 1) & 1, v = nzcv & 1;
+@@ -833,6 +921,14 @@ static bool tr_fcmp(MaclCtx *c)
+     if (sz < 0 || !fp16_ok(c, sz)) {
+         return false;
+     }
++    if (fp_cmp_fast_ok(c, sz)) {
++        /* fcmp writes all of NZCV: the previous flags are dead here */
++        c->st.fl_state = MFL_ENV;
++        emit_fcmp_x(c, sz, rn, rm, z, e);
++        x_alu_ri(c, XA_CMP, 0, HR_RCX, 1);
++        macl_flags_set(c, MFK_SUB);
++        return true;
++    }
+     emit_fcmp_call(c, sz, rn, rm, z, e);
+     return true;
+ }
+@@ -852,12 +948,15 @@ static bool tr_fccmp(MaclCtx *c)
+     if (sz < 0 || !fp16_ok(c, sz)) {
+         return false;
+     }
+-    if (cond >= 14) {
+-        emit_fcmp_call(c, sz, rn, rm, false, e);
+-        return true;
+-    }
+-    xcc = macl_cond(c, cond);
++    xcc = cond >= 14 ? XC_ALWAYS : macl_cond(c, cond);
+     if (xcc == XC_ALWAYS) {
++        if (fp_cmp_fast_ok(c, sz)) {
++            c->st.fl_state = MFL_ENV;
++            emit_fcmp_x(c, sz, rn, rm, false, e);
++            x_alu_ri(c, XA_CMP, 0, HR_RCX, 1);
++            macl_flags_set(c, MFK_SUB);
++            return true;
++        }
+         emit_fcmp_call(c, sz, rn, rm, false, e);
+         return true;
+     }
+@@ -872,8 +971,13 @@ static bool tr_fccmp(MaclCtx *c)
+          * intact, so xcc is still valid when the branch is emitted. */
+         macl_slow_prep_lite(c);
+         j = x_jcc(c, xcc ^ 1);      /* condition false: take the immediate NZCV */
+-        macl_slow_save_lite(c);
+-        emit_fcmp_body(c, sz, rn, rm, false, e);
++        if (fp_cmp_fast_ok(c, sz)) {
++            emit_fcmp_x(c, sz, rn, rm, false, e);
++            emit_fcmp_x_to_env(c);
++        } else {
++            macl_slow_save_lite(c);
++            emit_fcmp_body(c, sz, rn, rm, false, e);
++        }
+         j2 = x_jmp(c);
+         x_patch_here(c, j);
+         set_nzcv_imm(c, nzcv);
+@@ -908,9 +1012,8 @@ static bool tr_fmovi(MaclCtx *c)
+ 
+ /* ---------------------------------------------------- 1-source forms */
+ 
+-static void call_un1_rm(MaclCtx *c, const void *fn, int sz, int rn, int fl, int rmode)
++static void call_un1_rm_body(MaclCtx *c, const void *fn, int sz, int rn, int fl, int rmode)
+ {
+-    macl_slow_begin_lite(c);
+     if (rmode >= 0) {
+         x_alu_ri(c, XA_SUB, 1, HR_RSP, 16);
+         x_mov_ri(c, HR_RDI, (uint64_t)arm_rmode_to_sf(rmode));
+@@ -933,6 +1036,97 @@ static void call_un1_rm(MaclCtx *c, const void *fn, int sz, int rn, int fl, int
+     }
+ }
+ 
++static void call_un1_rm(MaclCtx *c, const void *fn, int sz, int rn, int fl, int rmode)
++{
++    macl_slow_begin_lite(c);
++    call_un1_rm_body(c, fn, sz, rn, fl, rmode);
++}
++
++/*
++ * XMM1 = V[rn] (in XMM0 and RAX) rounded to an integral value: mode 0 nearest-even, 1 toward
++ * -inf, 2 toward +inf, 3 toward zero (the SSE4.1 round immediates), 4 nearest with ties away.
++ * Ties-away: t = trunc(x), d = x - t is exact; it is a tie iff |2d| == 1, then t + 2d, otherwise
++ * round-to-nearest cannot meet a tie.  Clobbers XMM2/3, RCX, RDX.
++ */
++static void emit_round_x01(MaclCtx *c, int sz, int mode)
++{
++    int w = sz == FS_D, opc = w ? 0x0b : 0x0a;
++
++    if (mode < 4) {
++        x_vex_rr_imm8(c, 1, 3, 0, 0, opc, 1, 0, 0, mode | 8);
++        return;
++    }
++    x_vex_rr_imm8(c, 1, 3, 0, 0, opc, 1, 0, 0, 3 | 8);
++    x_vsd(c, sz, 0x5c, 2, 0, 1);                      /* d = x - t */
++    x_vsd(c, sz, 0x58, 3, 2, 2);                      /* 2d */
++    x_vmovq_rx(c, w, HR_RCX, 3);
++    x_btr_imm(c, w, HR_RCX, w ? 63 : 31);
++    x_mov_ri(c, HR_RDX, w ? 0x3ff0000000000000ULL : 0x3f800000u);
++    x_alu_rr(c, XA_CMP, w, HR_RCX, HR_RDX);
++    int j_nt = x_jcc(c, XC_NE);
++    x_vsd(c, sz, 0x58, 1, 1, 3);                      /* tie: t + 2d */
++    int j_d = x_jmp(c);
++    x_patch_here(c, j_nt);
++    x_vex_rr_imm8(c, 1, 3, 0, 0, opc, 1, 0, 0, 0 | 8);
++    x_patch_here(c, j_d);
++}
++
++/*
++ * Guarded fast path for FRINTN/P/M/Z/A/I/X (s and d).  Fast when FZ = FIZ = 0 (and, for the
++ * FPCR-rounding forms I/X, RMode = RN) at run time, AH = 0, and the input is zero or a finite
++ * normal: roundsd is exact IEEE roundToIntegral there, and the only possible flag is FRINTX's
++ * Inexact (result != input).  NaN, Inf and denormal inputs take the softfloat helper.
++ */
++static bool fp_rint_fast(MaclCtx *c, int sz, int mode, bool dyn, bool exact, const void *fn,
++                         int rmode, int rn, int rd)
++{
++    int w = sz == FS_D, upp = w ? 1 : 0, fl = fs_fl(sz);
++    int j[3], nj = 0, j_ok, j_done;
++
++    if ((sz != FS_S && sz != FS_D) || c->dc.fpcr_ah) {
++        return false;
++    }
++    macl_slow_prep_lite(c);
++    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, dyn ? 0x01c00001 : 0x01000001);
++    j[nj++] = x_jcc(c, XC_NE);
++    x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
++    x_mov_rr(c, w, HR_RDX, HR_RAX);
++    x_alu_rr(c, XA_ADD, w, HR_RDX, HR_RDX);            /* drop the sign; zero is fine */
++    j_ok = x_jcc(c, XC_E);
++    if (w) {
++        x_mov_ri(c, HR_RCX, 1ULL << 53);
++        x_alu_rr(c, XA_SUB, 1, HR_RDX, HR_RCX);
++        x_mov_ri(c, HR_RCX, 0xffc0000000000000ULL);
++        x_alu_rr(c, XA_CMP, 1, HR_RDX, HR_RCX);
++    } else {
++        x_alu_ri(c, XA_SUB, 0, HR_RDX, 1 << 24);
++        x_mov_ri(c, HR_RCX, 0xfe000000u);
++        x_alu_rr(c, XA_CMP, 0, HR_RDX, HR_RCX);
++    }
++    j[nj++] = x_jcc(c, XC_AE);                         /* denormal, Inf or NaN */
++    x_patch_here(c, j_ok);
++    x_vmovq_xr(c, w, 0, HR_RAX);
++    emit_round_x01(c, sz, mode);
++    if (exact) {
++        x_vex_rr(c, upp, 1, 0, 0, 0x2e, 1, 0, 0);     /* vucomis xmm1, xmm0 */
++        int j_ex = x_jcc(c, XC_E);
++        x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++        x_patch_here(c, j_ex);
++    }
++    x_vmovq_rx(c, w, HR_RAX, 1);
++    fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
++    j_done = x_jmp(c);
++    for (int i = 0; i < nj; i++) {
++        x_patch_here(c, j[i]);
++    }
++    macl_slow_save_lite(c);
++    call_un1_rm_body(c, fn, sz, rn, fl, rmode);
++    fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
++    macl_slow_end_lite(c, -1);
++    x_patch_here(c, j_done);
++    return true;
++}
++
+ static bool tr_fp1(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -1109,6 +1303,13 @@ static bool tr_fp1(MaclCtx *c)
+     if (sz < 0 || !fp16_ok(c, sz)) {
+         return false;
+     }
++    if (op6 >= 0x08 && op6 <= 0x0f) {
++        static const int8_t rint_mode[8] = { 0, 2, 1, 3, 4, -1, 0, 0 };
++        int m = rint_mode[op6 - 8];
++        if (m >= 0 && fp_rint_fast(c, sz, m, op6 >= 0x0e, op6 == 0x0e, fn, rmode, rn, rd)) {
++            return true;
++        }
++    }
+     call_un1_rm(c, fn, sz, rn, fs_fl(sz), rmode);
+     fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
+     macl_slow_end_lite(c, -1);
+-- 
+2.56.1
+

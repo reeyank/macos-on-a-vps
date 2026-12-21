@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:22:56 +0000
+Subject: [PATCH 128/225] macl simd-fp: inline vector
+ FCMEQ/FCMGE/FCMGT/FACGE/FACGT and the compare-with-zero forms (s/d, AH=0; NaN
+ lanes take the helper)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 90 +++++++++++++++++++++++++++----
+ 1 file changed, 80 insertions(+), 10 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index baeac78..7d38273 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -73,6 +73,8 @@ typedef void MFn;
+ static void emit_vminmax_fast(MaclCtx *c, int which, bool pair, int esz, bool q, int rd, int rn,
+                               int rm, MFn *slow, ARMFPStatusFlavour fpst);
+ static void emit_vcvt_len_fast(MaclCtx *c, bool narrow, int esz, bool q, int rd, int rn);
++static void emit_vcmp_fast(MaclCtx *c, int pred, bool absv, bool swap, int esz, bool q, int rd,
++                           int rn, int rm, MFn *slow);
+ /* the slow-path half of every fast path: TCG's helper on env, then reload V[rd] */
+ typedef struct VSlow {
+     MFn *gfn;           /* gvec helper (nvec vector pointers, fp_status, desc) */
+@@ -697,16 +699,38 @@ TRANS(FMLA_v, do_fp3_vector_fast, a, 4, f_vector_fmla, NULL)
+ FN3(f_vector_fmls, gvec_vfms_h, gvec_vfms_s, gvec_vfms_d)
+ FN3(f_vector_fmls_ah, gvec_ah_vfms_h, gvec_ah_vfms_s, gvec_ah_vfms_d)
+ TRANS(FMLS_v, do_fp3_vector_fast, a, 5, f_vector_fmls, f_vector_fmls_ah)
++static bool do_gvec_op2_fpst(DisasContext *s, MemOp esz, bool is_q, int rd, int rn, int data,
++                             MFn * const fns[3]);
++/* FCMxx/FACxx vector and compare with zero: inline for s/d when AH = 0 */
++static bool do_vcmp(DisasContext *s, arg_qrr_e *a2, arg_qrrr_e *a3, int pred, bool absv, bool swap,
++                    MFn * const fns[3])
++{
++    MemOp esz = a3 ? a3->esz : a2->esz;
++    bool q = a3 ? a3->q : a2->q;
++    int rd = a3 ? a3->rd : a2->rd, rn = a3 ? a3->rn : a2->rn, rm = a3 ? a3->rm : -1;
++    int check;
++
++    if (s->fpcr_ah || (esz != MO_32 && esz != MO_64)) {
++        return a3 ? do_fp3_vector(s, a3, 0, fns) : do_gvec_op2_fpst(s, esz, q, rd, rn, 0, fns);
++    }
++    check = fp_access_check_vector_hsd(s, q, esz);
++    if (check <= 0) {
++        return check == 0;
++    }
++    emit_vcmp_fast(mc(s), pred, absv, swap, esz, q, rd, rn, rm, fns[esz - 1]);
++    return true;
++}
++
+ FN3(f_vector_fcmeq, gvec_fceq_h, gvec_fceq_s, gvec_fceq_d)
+-TRANS(FCMEQ_v, do_fp3_vector, a, 0, f_vector_fcmeq)
++TRANS(FCMEQ_v, do_vcmp, NULL, a, 0, false, false, f_vector_fcmeq)
+ FN3(f_vector_fcmge, gvec_fcge_h, gvec_fcge_s, gvec_fcge_d)
+-TRANS(FCMGE_v, do_fp3_vector, a, 0, f_vector_fcmge)
++TRANS(FCMGE_v, do_vcmp, NULL, a, 13, false, false, f_vector_fcmge)
+ FN3(f_vector_fcmgt, gvec_fcgt_h, gvec_fcgt_s, gvec_fcgt_d)
+-TRANS(FCMGT_v, do_fp3_vector, a, 0, f_vector_fcmgt)
++TRANS(FCMGT_v, do_vcmp, NULL, a, 14, false, false, f_vector_fcmgt)
+ FN3(f_vector_facge, gvec_facge_h, gvec_facge_s, gvec_facge_d)
+-TRANS(FACGE_v, do_fp3_vector, a, 0, f_vector_facge)
++TRANS(FACGE_v, do_vcmp, NULL, a, 13, true, false, f_vector_facge)
+ FN3(f_vector_facgt, gvec_facgt_h, gvec_facgt_s, gvec_facgt_d)
+-TRANS(FACGT_v, do_fp3_vector, a, 0, f_vector_facgt)
++TRANS(FACGT_v, do_vcmp, NULL, a, 14, true, false, f_vector_facgt)
+ FN3(f_vector_fabd, gvec_fabd_h, gvec_fabd_s, gvec_fabd_d)
+ FN3(f_vector_ah_fabd, gvec_ah_fabd_h, gvec_ah_fabd_s, gvec_ah_fabd_d)
+ TRANS(FABD_v, do_fp3_vector_fast, a, 6, f_vector_fabd, f_vector_ah_fabd)
+@@ -1387,15 +1411,15 @@ TRANS(FCVTAS_vi, do_fcvt_vi, a, float_round_ties_away, -1, false)
+ TRANS(FCVTAU_vi, do_fcvt_vi, a, float_round_ties_away, -1, true)
+ 
+ FN3(f_fceq0, gvec_fceq0_h, gvec_fceq0_s, gvec_fceq0_d)
+-TRANS(FCMEQ0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fceq0)
++TRANS(FCMEQ0_v, do_vcmp, a, NULL, 0, false, false, f_fceq0)
+ FN3(f_fcgt0, gvec_fcgt0_h, gvec_fcgt0_s, gvec_fcgt0_d)
+-TRANS(FCMGT0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fcgt0)
++TRANS(FCMGT0_v, do_vcmp, a, NULL, 14, false, false, f_fcgt0)
+ FN3(f_fcge0, gvec_fcge0_h, gvec_fcge0_s, gvec_fcge0_d)
+-TRANS(FCMGE0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fcge0)
++TRANS(FCMGE0_v, do_vcmp, a, NULL, 13, false, false, f_fcge0)
+ FN3(f_fclt0, gvec_fclt0_h, gvec_fclt0_s, gvec_fclt0_d)
+-TRANS(FCMLT0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fclt0)
++TRANS(FCMLT0_v, do_vcmp, a, NULL, 14, false, true, f_fclt0)
+ FN3(f_fcle0, gvec_fcle0_h, gvec_fcle0_s, gvec_fcle0_d)
+-TRANS(FCMLE0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fcle0)
++TRANS(FCMLE0_v, do_vcmp, a, NULL, 13, false, true, f_fcle0)
+ 
+ FN3(f_frecpe, gvec_frecpe_h, gvec_frecpe_s, gvec_frecpe_d)
+ FN3(f_frecpe_rpres, gvec_frecpe_h, gvec_frecpe_rpres_s, gvec_frecpe_d)
+@@ -2745,6 +2769,52 @@ static void emit_vreduce_fast(MaclCtx *c, int which, bool across, int esz, int r
+     vf_finish(c, j, nj, xd, rd, false, &sl);
+ }
+ 
++
++/*
++ * FCMEQ/FCMGE/FCMGT/FACGE/FACGT (rm >= 0) and the compare-with-zero forms (rm < 0; swap:
++ * FCMLE0/FCMLT0 compare 0 against vn), s and d.  Without NaN operands no flag is raised and
++ * vcmpp gives Arm's all-ones/zero lanes.  pred: 0 EQ, 13 GE, 14 GT.
++ */
++static void emit_vcmp_fast(MaclCtx *c, int pred, bool absv, bool swap, int esz, bool q, int rd,
++                           int rn, int rm, MFn *slow)
++{
++    const int dbl = esz == MO_64;
++    const int S0 = MACL_VC_S0, S1 = MACL_VC_S1, S2 = MACL_VC_S2;
++    const int32_t fpst_ofs = MOFF_FPST(FPST_A64);
++    int j[4], nj = 0, xn, xm, xd, a, b;
++    VSlow sl = { .gfn = slow, .nvec = rm >= 0 ? 3 : 2, .sv = { rd, rn, rm }, .oprsz = q ? 16 : 8,
++                 .ptr_ofs = fpst_ofs };
++
++    xn = macl_vc_get(c, rn);
++    xm = rm >= 0 ? macl_vc_get(c, rm) : -1;
++    xd = macl_vc_dst(c, rd);
++    macl_slow_prep_lite(c);
++    emit_vfpcr_guard(c, j, &nj);
++    x_vcmp(c, dbl, S1, xn, rm >= 0 ? xm : xn, 3);
++    x_vmsk(c, dbl, HR_RAX, S1);
++    x_test_ri(c, 0, HR_RAX, lanes_mask(dbl, q));
++    j[nj++] = x_jcc(c, XC_NE);
++    a = xn;
++    if (rm >= 0) {
++        b = xm;
++    } else {
++        x_v3(c, 1, 1, 0xef, S2, S2, S2);                /* zero */
++        b = S2;
++    }
++    if (absv) {
++        vk_base(c);
++        x_v3k(c, dbl, 1, 0x54, S1, a, dbl ? VK_ABS_D : VK_ABS_S);
++        x_v3k(c, dbl, 1, 0x54, S2, b, dbl ? VK_ABS_D : VK_ABS_S);
++        a = S1;
++        b = S2;
++    }
++    if (swap) {
++        int t = a; a = b; b = t;
++    }
++    x_vcmp(c, dbl, S0, a, b, pred);
++    vf_finish(c, j, nj, xd, rd, q, &sl);
++}
++
+ /*
+  * FCVTL (h->s, s->d) and FCVTN (s->h, d->s), q = the "2" forms (upper half).  Widening is exact:
+  * only NaN lanes go to the helper.  Narrowing: inputs in a window where the result is a normal
+-- 
+2.56.1
+

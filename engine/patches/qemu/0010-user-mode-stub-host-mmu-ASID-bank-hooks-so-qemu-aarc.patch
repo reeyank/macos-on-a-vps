@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:41:28 +0000
+Subject: [PATCH 010/225] user-mode: stub host-mmu ASID-bank hooks so
+ qemu-aarch64 links
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/user-exec-stub.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/accel/tcg/user-exec-stub.c b/accel/tcg/user-exec-stub.c
+index 28286e1..bee0081 100644
+--- a/accel/tcg/user-exec-stub.c
++++ b/accel/tcg/user-exec-stub.c
+@@ -83,3 +83,12 @@ bool replay_has_interrupt(void)
+ {
+     return false;
+ }
++
++/* host-mmu ASID banks are system-mode only. */
++uint64_t tlbstat_asid;
++bool tlb_banks_flush_jmp_cache(CPUState *cpu);
++bool tlb_banks_flush_jmp_cache(CPUState *cpu) { return false; }
++int tlb_asid_banks(void);
++int tlb_asid_banks(void) { return 0; }
++void tlb_bank_switch(CPUState *cpu, int asid);
++void tlb_bank_switch(CPUState *cpu, int asid) { }
+-- 
+2.56.1
+

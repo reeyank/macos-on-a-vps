@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:10:35 +0000
+Subject: [PATCH 217/225] macl sys: EL0/EL1 timer register writes keep the
+ block going unless they raise an interrupt
+
+CNTP_/CNTV_ TVAL, CTL and CVAL writes (op1=3, CRn=14, CRm=2/3) change no TB
+flags; TCG ends the TB because ARM_CP_IO writes may raise the timer
+interrupt.  Run the writefn through the generic helper (BQL as before) and
+leave only when interrupt_request is set afterwards, as after MSR DAIF.
+XNU reprograms CNTV_TVAL/CTL at every timer deadline (d51be313: 836K null
+exits in the bench track's macOS DSTATS run).  QEMU_MACL_TIMER_CONT=0 restores the
+block end.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index fd46341..a18847f 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -585,6 +585,18 @@ static void tr_nzcv(MaclCtx *c, bool isread, int rt)
+ }
+ 
+ /* emit the generic runtime access for ri.  check: run accessfn/fgt check at runtime. */
++/* QEMU_MACL_TIMER_CONT=0: timer register writes end the block (A/B knob) */
++static bool timer_write_cont_on(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("QEMU_MACL_TIMER_CONT");
++        on = !(e && *e == '0');
++    }
++    return on;
++}
++
+ static void tr_sysreg_generic(MaclCtx *c, const ARMCPRegInfo *ri, bool isread, int rt,
+                               bool check, bool exit_tb)
+ {
+@@ -906,6 +918,21 @@ static bool tr_sysreg(MaclCtx *c)
+         return true;
+     }
+ 
++    /*
++     * EL0/EL1 physical and virtual timer writes (CNTP_/CNTV_ TVAL, CTL, CVAL): XNU reprograms
++     * CNTV_TVAL/CTL on every timer deadline (836K + block exits in the bench track's macOS DSTATS run).
++     * They change no TB flags; the only reason to end the block is a timer interrupt the write
++     * raises, which gt_update_irq delivers to this vCPU's interrupt_request.  So run the
++     * writefn (with the BQL, as the generic path does) and leave only if an interrupt is
++     * pending, as after MSR DAIF.
++     */
++    if (!isread && op0 == 3 && op1 == 3 && crn == 14 && (crm == 2 || crm == 3) && op2 <= 2 &&
++        timer_write_cont_on()) {
++        tr_sysreg_generic(c, ri, false, rt, need_helper, false);
++        exit_if_irq_pending(c, c->pc + 4);
++        return true;
++    }
++
+     /* ---- generic path ---- */
+     exit_tb = (ri->type & ARM_CP_IO) ||
+               (isread ? false : !(ri->type & (ARM_CP_CONST | ARM_CP_SUPPRESS_TB_END)));
+-- 
+2.56.1
+

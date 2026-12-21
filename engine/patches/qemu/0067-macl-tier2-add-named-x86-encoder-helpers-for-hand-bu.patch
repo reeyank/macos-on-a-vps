@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:52:39 +0000
+Subject: [PATCH 067/225] macl tier2: add named x86 encoder helpers for
+ hand-built seam emissions
+
+Add byte-identical named helpers to macl-x86.h for every raw x_e8/x_e32/x_e64/
+x_opc/x_mem sequence and direct code-buffer write the seam files use, plus a
+parameterized x_call_abs_tmp (x_call_abs is unchanged). Owners convert the
+call sites; no behaviour change.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-x86.h | 132 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 130 insertions(+), 2 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-x86.h b/target/arm/tcg/macl/macl-x86.h
+index f04efae..f82c23b 100644
+--- a/target/arm/tcg/macl/macl-x86.h
++++ b/target/arm/tcg/macl/macl-x86.h
+@@ -165,11 +165,15 @@ static inline void x_jmp_abs(MaclCtx *c, const void *target)
+     else { x_mov_ri(c, HR_RAX, (uintptr_t)target); x_e8(c, 0xff); x_e8(c, 0xe0); }
+ }
+ static inline void x_jmp_r(MaclCtx *c, int r) { x_opc(c, 0xff, 0, 0, 0, r); x_e8(c, 0xe0 | (r & 7)); }
+-static inline void x_call_abs(MaclCtx *c, const void *target)
++static inline void x_call_abs_tmp(MaclCtx *c, const void *target, int tmp)
+ {
+     int64_t rel = (const uint8_t *)target - (c->p + 5);
+     if (rel == (int32_t)rel) { x_e8(c, 0xe8); x_e32(c, rel); }
+-    else { x_mov_ri(c, HR_RAX, (uintptr_t)target); x_e8(c, 0xff); x_e8(c, 0xd0); }
++    else { x_mov_ri(c, tmp, (uintptr_t)target); x_opc(c, 0xff, 0, 0, 0, tmp); x_e8(c, 0xd0 | (tmp & 7)); }
++}
++static inline void x_call_abs(MaclCtx *c, const void *target)
++{
++    x_call_abs_tmp(c, target, HR_RAX);
+ }
+ 
+ /*
+@@ -192,4 +196,128 @@ static inline void x_vex_rr(MaclCtx *c, int pp, int map, int w, int l, int opc,
+ static inline void x_vex_rm(MaclCtx *c, int pp, int map, int w, int l, int opc, int reg, int vvvv, int base, int32_t disp)
+ { x_vex(c, pp, map, w, l, reg, vvvv, 0, base); x_e8(c, opc); x_mem(c, reg, base, disp); }
+ 
++/*
++ * Named helpers for every hand-built x86 form the seam files used to emit through raw
++ * x_e8/x_e32/x_e64/x_opc/x_mem bytes or direct c->buf writes (tier2 recorder step 1).
++ * Each is byte-identical to the sequence it replaces.
++ */
++static inline void x_nop(MaclCtx *c) { x_e8(c, 0x90); }
++static inline void x_ud2(MaclCtx *c) { x_e8(c, 0x0f); x_e8(c, 0x0b); }
++static inline void x_lahf(MaclCtx *c) { x_e8(c, 0x9f); }
++static inline void x_sahf(MaclCtx *c) { x_e8(c, 0x9e); }
++static inline void x_add_al_i8(MaclCtx *c, int8_t imm) { x_e8(c, 0x04); x_e8(c, imm); }
++static inline void x_flag_cmc(MaclCtx *c) { x_e8(c, 0xf5); }
++static inline void x_flag_clc(MaclCtx *c) { x_e8(c, 0xf8); }
++static inline void x_flag_stc(MaclCtx *c) { x_e8(c, 0xf9); }
++static inline void x_cdq(MaclCtx *c) { x_e8(c, 0x99); }
++static inline void x_cqo(MaclCtx *c) { x_e8(c, 0x48); x_e8(c, 0x99); }
++static inline void x_push_imm8(MaclCtx *c, int8_t imm) { x_e8(c, 0x6a); x_e8(c, imm); }
++static inline void x_push_imm32(MaclCtx *c, int32_t imm) { x_e8(c, 0x68); x_e32(c, imm); }
++static inline void x_popfq(MaclCtx *c) { x_e8(c, 0x9d); }
++static inline void x_push_reg(MaclCtx *c, int r) { x_opc(c, 0x50 + (r & 7), 0, 0, 0, r); }
++static inline void x_pop_reg(MaclCtx *c, int r) { x_opc(c, 0x58 + (r & 7), 0, 0, 0, r); }
++/* lock or dword [rsp], 0: store-load barrier as TCG's x86 backend emits for TCG_MO_ST_LD */
++static inline void x_mb_lock_or_rsp(MaclCtx *c)
++{ x_e8(c, 0xf0); x_e8(c, 0x83); x_e8(c, 0x0c); x_e8(c, 0x24); x_e8(c, 0x00); }
++static inline void x_mov_r16_imm16(MaclCtx *c, int r, uint16_t imm)
++{ x_opc(c, 0xc7 | X_66, 0, 0, 0, r); x_e8(c, 0xc0 | (r & 7)); x_e8(c, imm); x_e8(c, imm >> 8); }
++static inline void x_shrd_imm(MaclCtx *c, int w, int d, int s, int imm)
++{ x_rr(c, 0xac | X_0F, w, s, d); x_e8(c, imm); }
++static inline void x_bt_reg_imm(MaclCtx *c, int w, int r, int bit)
++{ x_rr(c, 0xba | X_0F, w, 4, r); x_e8(c, bit); }
++static inline void x_btr_imm(MaclCtx *c, int w, int r, int bit)
++{ x_rr(c, 0xba | X_0F, w, 6, r); x_e8(c, bit); }
++static inline void x_bt_mem_imm(MaclCtx *c, int w, int base, int32_t disp, int bit)
++{ x_rm(c, 0xba | X_0F, w, 4, base, disp); x_e8(c, bit); }
++static inline void x_alu_mi8(MaclCtx *c, int op, int base, int32_t disp, int8_t imm)
++{ x_opc(c, 0x80, 0, 0, 0, base); x_mem(c, op, base, disp); x_e8(c, imm); }
++static inline void x_st8_imm(MaclCtx *c, int base, int32_t disp, uint8_t imm)
++{ x_opc(c, 0xc6, 0, 0, 0, base); x_mem(c, 0, base, disp); x_e8(c, imm); }
++static inline void x_test_mem(MaclCtx *c, int w, int base, int32_t disp, int32_t imm)
++{ x_opc(c, 0xf7, w, 0, 0, base); x_mem(c, 0, base, disp); x_e32(c, imm); }
++static inline void x_imul_rri(MaclCtx *c, int w, int d, int s, int32_t imm)
++{ x_rr(c, 0x69, w, d, s); x_e32(c, imm); }
++/* mov dword/qword/word/byte [base + index*(1<<shift) + disp], imm (size 0..3) */
++static inline void x_st_imm_rmx(MaclCtx *c, int size, int base, int index, int shift,
++                                int32_t disp, uint32_t imm)
++{
++    static const int sti[] = { 0xc6, 0xc7 | X_66, 0xc7, 0xc7 };
++    x_rmx(c, sti[size], size == 3, 0, base, index, shift, disp);
++    if (size == 0) {
++        x_e8(c, imm);
++    } else if (size == 1) {
++        x_e8(c, imm); x_e8(c, imm >> 8);
++    } else {
++        x_e32(c, imm);
++    }
++}
++static inline void x_rorx_imm(MaclCtx *c, int w, int d, int s, int n)
++{ x_vex_rr(c, 3, 3, w, 0, 0xf0, d, 0, s); x_e8(c, n); }
++static inline void x_vex_rr_imm8(MaclCtx *c, int pp, int map, int w, int l, int opc,
++                                 int reg, int vvvv, int rm, int imm8)
++{ x_vex_rr(c, pp, map, w, l, opc, reg, vvvv, rm); x_e8(c, imm8); }
++static inline void x_vpsh_imm(MaclCtx *c, int ext, int d, int s, int imm)
++{
++    x_vex(c, 1, 1, 0, 0, ext, d, 0, s);
++    x_e8(c, 0x71);
++    x_e8(c, 0xc0 | ((ext & 7) << 3) | (s & 7));
++    x_e8(c, imm);
++}
++
++/* position/relocation handles: raw byte offsets without a recorder, label ids with one */
++static inline int x_here(MaclCtx *c) { return (int)(c->p - c->buf); }
++/* lea r, [rip + disp32] with a zero placeholder; returns the disp32 field handle */
++static inline int x_lea_rip32(MaclCtx *c, int w, int reg)
++{
++    x_opc(c, 0x8d, w, reg, 0, 0);
++    x_e8(c, ((reg & 7) << 3) | 5);
++    int pos = (int)(c->p - c->buf);
++    x_e32(c, 0);
++    return pos;
++}
++/* load/store/op r/m with [rip + disp32]; returns the disp32 field handle */
++static inline int x_mem_rip32(MaclCtx *c, int opc, int w, int reg, int32_t disp)
++{
++    x_opc(c, opc, w, reg, 0, 0);
++    x_e8(c, ((reg & 7) << 3) | 5);
++    int pos = (int)(c->p - c->buf);
++    x_e32(c, disp);
++    return pos;
++}
++/* jmp qword [rip + disp32] with a zero placeholder; returns the disp32 field handle */
++static inline int x_jmp_rip_ind(MaclCtx *c)
++{
++    x_e8(c, 0xff); x_e8(c, 0x25);
++    int pos = (int)(c->p - c->buf);
++    x_e32(c, 0);
++    return pos;
++}
++/* jmp rel32 with a zero placeholder, patchable by QEMU's TB linking; returns the field handle */
++static inline int x_jmp_placeholder(MaclCtx *c)
++{
++    x_e8(c, 0xe9);
++    int pos = (int)(c->p - c->buf);
++    x_e32(c, 0);
++    return pos;
++}
++/* add at - (field + 4) to the rel32 stored at field (slot-relative displacement fixup) */
++static inline void x_patch_slot_disp(MaclCtx *c, int field, int at)
++{
++    int32_t off;
++    memcpy(&off, c->buf + field, 4);
++    off += at - (field + 4);
++    memcpy(c->buf + field, &off, 4);
++}
++static inline void x_patch_imm32(MaclCtx *c, int off, int32_t imm)
++{
++    memcpy(c->buf + off, &imm, 4);
++}
++/* pad with fill bytes until (c->p + off) is align-aligned (align is a power of two) */
++static inline void x_pad(MaclCtx *c, int align, int off, uint8_t fill)
++{
++    while (((uintptr_t)c->p + off) & (align - 1)) {
++        x_e8(c, fill);
++    }
++}
++
+ #endif
+-- 
+2.56.1
+

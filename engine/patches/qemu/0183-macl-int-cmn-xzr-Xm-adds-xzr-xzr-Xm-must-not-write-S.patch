@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:07:32 +0000
+Subject: [PATCH 183/225] macl/int: cmn xzr, Xm (adds xzr, xzr, Xm) must not
+ write SP
+
+The in-place adds fast path for rn == 31 took the destination with macl_wx(rd),
+which for rd == 31 is SP; for the flag-setting register forms rd 31 is XZR.
+Found by the int difftest (seed 4901, case 1842).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index 35d5778..95cc7b2 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -326,7 +326,8 @@ static bool tr_addsub_reg(MaclCtx *c)
+                 }
+                 return true;
+             }
+-            hd = macl_wx(c, rd);
++            /* adds / cmn: rd 31 is XZR, not SP */
++            hd = rd == 31 ? HR_RDX : macl_wx(c, rd);
+             if (hd != hn) {
+                 x_mov_rr(c, sf, hd, hn);
+             }
+-- 
+2.56.1
+

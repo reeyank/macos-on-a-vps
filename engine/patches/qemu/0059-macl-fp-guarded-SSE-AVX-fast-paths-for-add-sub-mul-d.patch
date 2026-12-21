@@ -1,0 +1,359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:08:41 +0000
+Subject: [PATCH 059/225] macl fp: guarded SSE/AVX fast paths for
+ add/sub/mul/div/fnmul/sqrt without MXCSR
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 290 +++++++++++++++++++++++++++++++----
+ 1 file changed, 263 insertions(+), 27 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 8623ec8..20f83eb 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -31,6 +31,30 @@ static void x_vzero(MaclCtx *c, int xmm)
+ { x_vex_rr(c, 1, 1, 0, 0, 0xef, xmm, xmm, xmm); }
+ static void x_btr(MaclCtx *c, int w, int r, int bit)
+ { x_opc(c, 0xba | X_0F, w, 6, 0, r); x_e8(c, 0xc0 | (6 << 3) | (r & 7)); x_e8(c, bit); }
++static void x_vmovap(MaclCtx *c, int d, int s)
++{ x_vex_rr(c, 0, 1, 0, 0, 0x28, d, 0, s); }
++/* vmovdqu ymm, [mem] and vpxor ymm, ymm, ymm */
++static void x_vst_ymm(MaclCtx *c, int xmm, int base, int32_t disp)
++{ x_vex_rm(c, 2, 1, 0, 1, 0x7f, xmm, 0, base, disp); }
++static void x_vzero_ymm(MaclCtx *c, int xmm)
++{ x_vex_rr(c, 1, 1, 0, 1, 0xef, xmm, 0, xmm); }
++/* vmovsd/ss xmm, [mem] */
++static void x_vmovld(MaclCtx *c, int sz, int xmm, int base, int32_t disp)
++{ x_vex_rm(c, sz == FS_D ? 3 : 2, 1, 0, 0, 0x10, xmm, 0, base, disp); }
++/* vmovq/d [mem], xmm */
++static void x_vmovst_xr(MaclCtx *c, int w, int xmm, int base, int32_t disp)
++{ x_vex_rm(c, 1, 1, w, 0, 0x7e, xmm, 0, base, disp); }
++/* test dword [base+disp], imm32 */
++static void x_test_mi(MaclCtx *c, int base, int32_t disp, int32_t imm)
++{ x_rm(c, 0xf7, 0, 0, base, disp); x_e32(c, imm); }
++/* vmovq/vmovd xmm, r  and  r, xmm */
++static void x_vmovq_xr(MaclCtx *c, int w, int xmm, int r)
++{ x_vex_rr(c, 1, 1, w, 0, 0x6e, xmm, 0, r); }
++static void x_vmovq_rx(MaclCtx *c, int w, int r, int xmm)
++{ x_vex_rr(c, 1, 1, w, 0, 0x7e, xmm, 0, r); }
++/* FMA3 231 form: dest = op(vvvv, rm, dest); opc bb=FMSUB bd=FNMADD */
++static void x_vfma231(MaclCtx *c, int sz, int opc, int d, int vvvv, int rm)
++{ x_vex_rr(c, 1, 2, sz == FS_D, 0, opc, d, vvvv, rm); }
+ 
+ /* -------------------------------------------------------- helpers tables */
+ 
+@@ -119,28 +143,57 @@ static void v_ld(MaclCtx *c, int sz, int v, int r)
+     }
+ }
+ 
+-/* zero [from, to) of V[rd]; uses RCX and XMM0 as scratch, clobbers EFLAGS */
++/* zero [from, to) of V[rd]; uses RCX and XMM0/YMM0 as scratch, clobbers EFLAGS */
+ static void v_zero(MaclCtx *c, int rd, int from, int to)
+ {
+     int32_t base = MOFF_V(rd);
+     int o = from;
+-    x_mov_ri(c, HR_RCX, 0);
+-    while ((o & 1) && o < to) { x_st8(c, HR_RCX, HR_ENV, base + o); o++; }
+-    while ((o & 3) && o + 1 < to) { x_st16(c, HR_RCX, HR_ENV, base + o); o += 2; }
+-    if ((o & 3) && o < to) { x_st8(c, HR_RCX, HR_ENV, base + o); o++; }
+-    if ((o & 7) && o + 3 < to) { x_st(c, 0, HR_RCX, HR_ENV, base + o); o += 4; }
+-    if (o < to && ((o & 15) == 0)) {
+-        x_vzero(c, 0);
++    bool z = false;
++
++    if (o >= to) {
++        return;
++    }
++    if ((o & 7) == 0) {
++        x_vzero_ymm(c, 0);
++        z = true;
++        for (; o < to && (o & 15); o += 8) {
++            x_vmovst_xr(c, 1, 0, HR_ENV, base + o);
++        }
++    }
++    if (o < to && (o & 15)) {
++        x_mov_ri(c, HR_RCX, 0);
++        while (o < to && (o & 15)) {
++            int rem = 16 - (o & 15), n = to - o;
++            if (rem > n) {
++                rem = n;
++            }
++            if ((o & 1) || rem < 2) { x_st8(c, HR_RCX, HR_ENV, base + o); o += 1; }
++            else if ((o & 3) || rem < 4) { x_st16(c, HR_RCX, HR_ENV, base + o); o += 2; }
++            else if ((o & 7) || rem < 8) { x_st(c, 0, HR_RCX, HR_ENV, base + o); o += 4; }
++            else { x_st(c, 1, HR_RCX, HR_ENV, base + o); o += 8; }
++        }
++    }
++    if (o + 16 <= to) {
++        if (!z) { x_vzero_ymm(c, 0); z = true; }
++        for (; o + 32 <= to; o += 32) {
++            x_vst_ymm(c, 0, HR_ENV, base + o);
++        }
+         for (; o + 16 <= to; o += 16) {
+             x_vst(c, 0, HR_ENV, base + o);
+         }
+     }
+-    for (; o + 8 <= to; o += 8) {
+-        x_st(c, 1, HR_RCX, HR_ENV, base + o);
++    if (o < to) {
++        if (!z) { x_vzero_ymm(c, 0); z = true; }
++        for (; o + 8 <= to; o += 8) {
++            x_vmovst_xr(c, 1, 0, HR_ENV, base + o);
++        }
++        if (o + 4 <= to) { x_vmovst_xr(c, 0, 0, HR_ENV, base + o); o += 4; }
++        if (o < to) {
++            x_mov_ri(c, HR_RCX, 0);
++            if (o + 2 <= to) { x_st16(c, HR_RCX, HR_ENV, base + o); o += 2; }
++            if (o < to) { x_st8(c, HR_RCX, HR_ENV, base + o); }
++        }
+     }
+-    if (o + 4 <= to) { x_st(c, 0, HR_RCX, HR_ENV, base + o); o += 4; }
+-    if (o + 2 <= to) { x_st16(c, HR_RCX, HR_ENV, base + o); o += 2; }
+-    if (o < to) { x_st8(c, HR_RCX, HR_ENV, base + o); }
+ }
+ 
+ static void v_store_low(MaclCtx *c, int rd, int w, int r)
+@@ -308,6 +361,168 @@ static void set_nzcv_imm(MaclCtx *c, int nzcv)
+ 
+ /* ---------------------------------------------------------- scalar 3 same */
+ 
++enum { FB_ADD, FB_SUB, FB_MUL, FB_DIV };
++static const void *const h_base[4][3] = {
++    { (const void *)HELPER(vfp_adds), (const void *)HELPER(vfp_addd), (const void *)HELPER(vfp_addh) },
++    { (const void *)HELPER(vfp_subs), (const void *)HELPER(vfp_subd), (const void *)HELPER(vfp_subh) },
++    { (const void *)HELPER(vfp_muls), (const void *)HELPER(vfp_muld), (const void *)HELPER(vfp_mulh) },
++    { (const void *)HELPER(vfp_divs), (const void *)HELPER(vfp_divd), (const void *)HELPER(vfp_divh) },
++};
++
++/* slow path body: macl_slow_begin already ran; rn/rm from env; result to rd */
++static void emit_bin_body(MaclCtx *c, int sz, const void *fn, int rn, int rm, bool neg, int rd)
++{
++    v_ld(c, sz, rn, HR_RDI);
++    v_ld(c, sz, rm, HR_RSI);
++    arg_fpst(c, HR_RDX, fs_fl(sz));
++    x_call_abs(c, fn);
++    if (neg) {
++        fp_neg_rax(c, sz);
++    }
++    fp_put(c, rd, rn, fs_bytes(sz), HR_RAX);
++    macl_slow_end(c, -1);
++}
++
++/*
++ * Guarded SSE/AVX fast path for fadd/fsub/fmul/fdiv/fnmul (s and d).
++ *
++ * Fast when: FPCR is round-to-nearest with FZ=FIZ=0 (runtime check) and AH=0 (TB flag); both
++ * operands and the result are finite normals with exponent fields inside [elo, ehi] (this
++ * excludes NaN, Inf, zero and denormal inputs/results, so the only flag the operation can raise
++ * is Inexact, and there is no tininess/overflow/IDC subtlety); and, for mul/div, the bounds are
++ * chosen so the exact residual tested below is a representable nonzero float whenever the
++ * result is inexact:
++ *   - mul: e = r - a*b via FMA (exact product residual: LSB exponent >= ea+eb-2*1075 >= -1070)
++ *   - div: e = r*b - a via FMA (LSB exponent >= er+eb-2*1075 >= -1070)
++ *   - add/sub: Knuth TwoSum error term e = (a+b)-s exactly (TwoSum is exact in IEEE RN);
++ *     sub uses TwoSum(a, -b): e = (a - (s - bv)) - (b + bv)
++ * The residual is zero exactly when the operation is exact, so the only FPSR effect is
++ * OR-ing float_flag_inexact into the fp_status flags.  No MXCSR is touched at all: stmxcsr
++ * costs ~5.5ns (~17 cycles) per op on this host and made the MXCSR-based guard slower than
++ * the softfloat helper.  On failure everything falls back to the helper body (exact flags
++ * and result).
++ */
++static const int fp_elo[3] = { 76, 540, 0 };      /* FS_S, FS_D, FS_H (unused) */
++static const int fp_ehi[3] = { 203, 1563, 0 };    /* span = 127 / 1023 (2^k - 1) */
++/* sqrt: input guard (normal positive-ish; NaN/neg result caught by result guard) and result guard */
++static const int fp_srlo[3] = { 76, 540, 0 };
++static const int fp_srhi[3] = { 203, 1563, 0 };
++
++/* jump to slow unless exponent field of 'reg' is in [lo, hi] (clobbers RCX and flags) */
++static int emit_exp_jcc(MaclCtx *c, int sz, int reg, int lo, int hi)
++{
++    x_mov_rr(c, sz == FS_D, HR_RCX, reg);
++    if (sz == FS_D) {
++        x_shift_ri(c, XS_SHR, 1, HR_RCX, 52);
++        x_alu_ri(c, XA_AND, 0, HR_RCX, 0x7ff);
++    } else {
++        x_shift_ri(c, XS_SHR, 0, HR_RCX, 23);
++        x_alu_ri(c, XA_AND, 0, HR_RCX, 0xff);
++    }
++    x_alu_ri(c, XA_SUB, 0, HR_RCX, lo);
++    x_alu_ri(c, XA_CMP, 0, HR_RCX, hi - lo);
++    return x_jcc(c, XC_A);
++}
++
++/* load V[reg] low word into RAX and range-check its exponent (clobbers RAX, RCX and flags) */
++static int emit_exp_check_mem(MaclCtx *c, int sz, int32_t disp, int lo, int hi)
++{
++    x_ld(c, sz == FS_D, HR_RAX, HR_ENV, disp);
++    return emit_exp_jcc(c, sz, HR_RAX, lo, hi);
++}
++
++/* emit "if residual reg (xmm) != 0 set FPSR.IOC" assuming slow_begin done; branch skips OR when exact */
++static void emit_inexact_test(MaclCtx *c, int upp, int rxm, int fl)
++{
++    int j_exact;
++    x_vzero(c, 4);
++    x_vex_rr(c, upp, 1, 0, 0, 0x2e, rxm, 0, 4);       /* vucomis xmm(rxm), xmm4 */
++    j_exact = x_jcc(c, XC_E);
++    x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++    x_patch_here(c, j_exact);
++}
++
++static bool fp_bin_fast(MaclCtx *c, int sz, int fop, bool neg, int rn, int rm, int rd)
++{
++    static const int opc[4] = { 0x58, 0x5c, 0x59, 0x5e };   /* add sub mul div */
++    const void *fn = h_base[fop][sz];
++    int w = sz == FS_D, pp = w ? 3 : 2, upp = w ? 1 : 0;
++    int fl = fs_fl(sz);
++    int j[8], nj = 0, j_done, j_exact, slow_off;
++    int rez;
++
++    if (sz == FS_H || c->dc.fpcr_ah) {
++        return false;
++    }
++    macl_slow_begin(c);
++    x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++    j[nj++] = x_jcc(c, XC_NE);
++    /* both operands' exponent fields in [elo, ehi]: (da | db) has no bits above log2(span) */
++    x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
++    x_ld(c, w, HR_RDX, HR_ENV, MOFF_V(rm));
++    if (w) {
++        x_shift_ri(c, XS_SHR, 1, HR_RAX, 52);
++        x_shift_ri(c, XS_SHR, 1, HR_RDX, 52);
++        x_alu_ri(c, XA_AND, 0, HR_RAX, 0x7ff);
++        x_alu_ri(c, XA_AND, 0, HR_RDX, 0x7ff);
++    } else {
++        x_shift_ri(c, XS_SHR, 0, HR_RAX, 23);
++        x_shift_ri(c, XS_SHR, 0, HR_RDX, 23);
++        x_alu_ri(c, XA_AND, 0, HR_RAX, 0xff);
++        x_alu_ri(c, XA_AND, 0, HR_RDX, 0xff);
++    }
++    x_alu_ri(c, XA_SUB, 0, HR_RAX, fp_elo[sz]);
++    x_alu_ri(c, XA_SUB, 0, HR_RDX, fp_elo[sz]);
++    x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RDX);
++    x_test_ri(c, 0, HR_RAX, ~(fp_ehi[sz] - fp_elo[sz]));
++    j[nj++] = x_jcc(c, XC_NE);
++    x_vmovld(c, sz, 0, HR_ENV, MOFF_V(rn));
++    x_vmovld(c, sz, 1, HR_ENV, MOFF_V(rm));
++    x_vex_rr(c, pp, 1, w, 0, opc[fop], 2, 0, 1);      /* xmm2 = op(xmm0, xmm1) */
++    x_vmovq_rx(c, w, HR_RAX, 2);
++    j[nj++] = emit_exp_jcc(c, sz, HR_RAX, fp_elo[sz], fp_ehi[sz]);
++    if (fop == FB_ADD) {
++        x_vex_rr(c, pp, 1, w, 0, 0x5c, 3, 2, 0);      /* bv = s - a */
++        x_vex_rr(c, pp, 1, w, 0, 0x5c, 4, 2, 3);      /* av = s - bv */
++        x_vex_rr(c, pp, 1, w, 0, 0x5c, 5, 1, 3);      /* br = b - bv */
++        x_vex_rr(c, pp, 1, w, 0, 0x5c, 6, 0, 4);      /* ar = a - av */
++        x_vex_rr(c, pp, 1, w, 0, 0x58, 3, 6, 5);      /* err = ar + br */
++        rez = 3;
++    } else if (fop == FB_SUB) {
++        x_vex_rr(c, pp, 1, w, 0, 0x5c, 3, 2, 0);      /* bv = s - a */
++        x_vex_rr(c, pp, 1, w, 0, 0x5c, 4, 2, 3);      /* av = s - bv */
++        x_vex_rr(c, pp, 1, w, 0, 0x5c, 6, 0, 4);      /* ar = a - av */
++        x_vex_rr(c, pp, 1, w, 0, 0x58, 5, 1, 3);      /* t = b + bv */
++        x_vex_rr(c, pp, 1, w, 0, 0x5c, 5, 6, 5);      /* err = ar - t */
++        rez = 5;
++    } else if (fop == FB_MUL) {
++        x_vmovap(c, 3, 2);
++        x_vfma231(c, sz, 0xbd, 3, 0, 1);              /* xmm3 = r - a*b */
++        rez = 3;
++    } else {
++        x_vfma231(c, sz, 0xbb, 0, 2, 1);              /* xmm0 = r*b - a */
++        rez = 0;
++    }
++    x_vzero(c, 4);
++    x_vex_rr(c, upp, 1, 0, 0, 0x2e, rez, 0, 4);       /* vucomis xmm(rez), xmm4 */
++    j_exact = x_jcc(c, XC_E);
++    x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++    x_patch_here(c, j_exact);
++    if (neg) {
++        x_mov_ri(c, HR_RCX, f_sign(sz));
++        x_alu_rr(c, XA_XOR, w, HR_RAX, HR_RCX);
++    }
++    fp_put(c, rd, rn, fs_bytes(sz), HR_RAX);
++    j_done = x_jmp(c);
++    slow_off = c->p - c->buf;
++    for (int i = 0; i < nj; i++) {
++        x_patch_to(c, j[i], slow_off);
++    }
++    emit_bin_body(c, sz, fn, rn, rm, neg, rd);
++    x_patch_here(c, j_done);
++    return true;
++}
++
+ static bool tr_fp3same(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -324,11 +539,11 @@ static bool tr_fp3same(MaclCtx *c)
+         return false;
+     }
+     switch (op) {
+-    case 0x0a: fn = h_add[sz]; break;
+-    case 0x0e: fn = h_sub[sz]; break;
+-    case 0x06: fn = h_div[sz]; break;
+-    case 0x02: fn = h_mul[sz]; break;
+-    case 0x22: fn = h_mul[sz]; neg = true; break;
++    case 0x0a: if (fp_bin_fast(c, sz, FB_ADD, false, rn, rm, rd)) return true; fn = h_add[sz]; break;
++    case 0x0e: if (fp_bin_fast(c, sz, FB_SUB, false, rn, rm, rd)) return true; fn = h_sub[sz]; break;
++    case 0x06: if (fp_bin_fast(c, sz, FB_DIV, false, rn, rm, rd)) return true; fn = h_div[sz]; break;
++    case 0x02: if (fp_bin_fast(c, sz, FB_MUL, false, rn, rm, rd)) return true; fn = h_mul[sz]; break;
++    case 0x22: if (fp_bin_fast(c, sz, FB_MUL, true, rn, rm, rd)) return true; fn = h_mul[sz]; neg = true; break;
+     case 0x12: fn = c->dc.fpcr_ah ? h_max_ah[sz] : h_max[sz]; break;
+     case 0x16: fn = c->dc.fpcr_ah ? h_min_ah[sz] : h_min[sz]; break;
+     case 0x1a: fn = h_maxnm[sz]; break;
+@@ -336,15 +551,7 @@ static bool tr_fp3same(MaclCtx *c)
+     default: return false;
+     }
+     macl_slow_begin(c);
+-    v_ld(c, sz, rn, HR_RDI);
+-    v_ld(c, sz, rm, HR_RSI);
+-    arg_fpst(c, HR_RDX, fs_fl(sz));
+-    x_call_abs(c, fn);
+-    if (neg) {
+-        fp_neg_rax(c, sz);
+-    }
+-    fp_put(c, rd, rn, fs_bytes(sz), HR_RAX);
+-    macl_slow_end(c, -1);
++    emit_bin_body(c, sz, fn, rn, rm, neg, rd);
+     return true;
+ }
+ 
+@@ -570,6 +777,35 @@ static bool tr_fp1(MaclCtx *c)
+         if (sz < 0 || !fp16_ok(c, sz)) {
+             return false;
+         }
++        if (sz != FS_H && !c->dc.fpcr_ah) {
++            int w = sz == FS_D, pp = w ? 3 : 2, upp = w ? 1 : 0;
++            int j[6], nj = 0, j_done, slow_off;
++            fl = fs_fl(sz);
++            macl_slow_begin(c);
++            x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++            j[nj++] = x_jcc(c, XC_NE);
++            /* input: any normal (zero/subnormal/Inf/NaN rejected; negative -> NaN result) */
++            j[nj++] = emit_exp_check_mem(c, sz, MOFF_V(rn), 1, w ? 0x7fe : 0xfe);
++            x_vmovq_xr(c, w, 0, HR_RAX);
++            x_vex_rr(c, pp, 1, w, 0, 0x51, 2, 0, 0);  /* xmm2 = sqrt(xmm0) */
++            x_vmovq_rx(c, w, HR_RAX, 2);
++            j[nj++] = emit_exp_jcc(c, sz, HR_RAX, fp_srlo[sz], fp_srhi[sz]);
++            x_vfma231(c, sz, 0xbb, 0, 2, 2);          /* xmm0 = r*r - a: zero iff exact */
++            emit_inexact_test(c, upp, 0, fl);
++            fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
++            j_done = x_jmp(c);
++            slow_off = c->p - c->buf;
++            for (int i = 0; i < nj; i++) {
++                x_patch_to(c, j[i], slow_off);
++            }
++            v_ld(c, sz, rn, HR_RDI);
++            arg_fpst(c, HR_RSI, fl);
++            x_call_abs(c, h_sqrt[sz]);
++            fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
++            macl_slow_end(c, -1);
++            x_patch_here(c, j_done);
++            return true;
++        }
+         fn = h_sqrt[sz];
+         break;
+     case 0x08: fn = h_rint[sz]; rmode = FPROUNDING_TIEEVEN; break;
+-- 
+2.56.1
+

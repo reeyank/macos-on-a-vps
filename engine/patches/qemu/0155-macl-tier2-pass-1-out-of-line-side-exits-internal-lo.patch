@@ -1,0 +1,692 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:45:28 +0000
+Subject: [PATCH 155/225] macl tier2: pass-1 out-of-line side exits, internal
+ loop head and trace-fixed registers
+
+With QEMU_MACL_T2=1, keep dirty guest registers and lazy NZCV in host registers
+across the trace body:
+- Conditional side exits with a forward target emit a jmp to a deferred stub
+  collected in macl-trace.c and emitted after the trace's final exit; the stub
+  restores the compile-time cache state at the branch and runs the tier-1 exit,
+  which now spills only what the trace left dirty (macl_exit_cc skips its pre-jcc
+  macl_sync_local in trace mode).  Backward non-start side exits stay inline.
+- A back-edge jumps to an internal loop head after the tier-1 entry check and
+  trace prologue, with its own icount/exit-request check (exit request is a
+  deferred cold stub that returns TB_EXIT_REQUESTED with env exact).
+- Trace-fixed guest registers (default x4,x5, QEMU_MACL_T2_TFS overrides, '-'
+  disables) are loaded once at trace entry into fixed host homes when a loop
+  back-edge is predicted, kept out of reg_alloc eviction, and kept in their
+  homes across the back-edge instead of being stored every iteration.
+- Lazy NZCV is materialised at a back-edge only if the loop head reads flags
+  before overwriting them (always with QEMU_MACL_PRECISE_FLAGS=1); otherwise
+  the host flags are dropped before the state is marked MFL_ENV.
+- macl_rec_rollback notifies macl_trace_rollback so a declined tr_insn undoes
+  the stubs/state changes of that instruction.
+
+Unset QEMU_MACL_T2 leaves tier 1 unchanged; QEMU_MACL_REC_TEST mirror round-trip
+covers the new code.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-rec.h   |   3 +
+ target/arm/tcg/macl/macl-trace.c | 484 ++++++++++++++++++++++++++++++-
+ target/arm/tcg/macl/macl-trace.h |  20 +-
+ 3 files changed, 490 insertions(+), 17 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-rec.h b/target/arm/tcg/macl/macl-rec.h
+index 5e279f6..55a3ff6 100644
+--- a/target/arm/tcg/macl/macl-rec.h
++++ b/target/arm/tcg/macl/macl-rec.h
+@@ -126,6 +126,8 @@ static inline void macl_rec_insn_begin(MaclCtx *c)
+     }
+ }
+ 
++void macl_trace_rollback(MaclCtx *c);   /* macl-trace.c: undo trace state of a declined insn */
++
+ static inline void macl_rec_rollback(MaclCtx *c)
+ {
+     MaclRec *r = macl_rec_active;
+@@ -133,6 +135,7 @@ static inline void macl_rec_rollback(MaclCtx *c)
+         r->nops = r->mark_nops;
+         r->nlbl = r->mark_nlbl;
+     }
++    macl_trace_rollback(c);
+ }
+ 
+ /* recording entry points (out of line: only called while recording) */
+diff --git a/target/arm/tcg/macl/macl-trace.c b/target/arm/tcg/macl/macl-trace.c
+index 4d49b11..6563dc6 100644
+--- a/target/arm/tcg/macl/macl-trace.c
++++ b/target/arm/tcg/macl/macl-trace.c
+@@ -1,11 +1,25 @@
+ /*
+- * MACL tier 2, step 3: trace formation at translation time (QEMU_MACL_T2=1).
++ * MACL tier 2, pass 1: trace formation at translation time (QEMU_MACL_T2=1).
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  *
+  * See macl-trace.h.  A trace is still one TranslationBlock: tb->pc is the start pc, every
+  * guest instruction has its own gen_insn_data row (pcs need not be contiguous), and tb->size
+  * covers [start, highest translated end) on the start page, so page invalidation and the
+- * unwinder see every instruction.  Side exits and the final exit are tier-1 exits.
++ * unwinder see every instruction.  The final exit is the tier-1 exit.
++ *
++ * Pass 1 additions (all on top of the step-3 trace finder):
++ *  - Conditional side exits are emitted out of line as a jmp to a deferred stub collected in
++ *    tr.stubs and emitted after the trace body (before the tier-1 exit-request tail).  The
++ *    stub restores the compile-time register state at the branch and runs the tier-1 exit,
++ *    so it spills only what the trace actually left dirty (with the macl_exit_cc pre-jcc sync
++ *    skipped in trace mode) and rejoins the standard tier-1 exit/link path.
++ *  - A back-edge jumps to an internal loop head placed after the tier-1 entry check and after
++ *    the trace prologue, with its own interrupt/exit-request check (the exit-request path is
++ *    a deferred cold stub); trace-fixed guest registers (TFS, default x4,x5, QEMU_MACL_T2_TFS
++ *    overrides, "-" disables) are loaded once at trace entry, protected from eviction and
++ *    kept in their homes across the back-edge, so the back-edge does not store them.
++ *  - Lazy NZCV stays in host EFLAGS across the trace; a back-edge materialises it into env
++ *    only when the loop head reads flags before overwriting them.
+  */
+ #include "macl.h"
+ #include "macl-trace.h"
+@@ -13,23 +27,62 @@
+ #define TRACE_MAX_RUNS   32
+ #define TRACE_CODE_LIMIT 0x6000     /* stop following edges past this much host code */
+ #define TRACE_INSN_SLACK 8
++#define TRACE_MAX_STUBS  32
++#define TRACE_TFS_MAX    3
++#define TRACE_STUB_RESERVE 65536    /* conservative highwater margin for deferred stubs */
++#define TRACE_STUB_EST   1024
++
++typedef struct TrStub {
++    int patch;          /* label handle (jmp or jcc rel32) patched to the stub start */
++    uint64_t dest;      /* guest pc for exit stubs */
++    MaclRegState st;    /* compile-time cache state at the branch/back-edge */
++    bool fl_live;       /* fl_live_after for the tier-1 exit */
++    uint8_t kind;       /* STUB_EXIT (tier-1 exit_goto_tb) or STUB_IRQ (exit request) */
++} TrStub;
++
++enum { STUB_EXIT, STUB_IRQ };
+ 
+ typedef struct MaclTrace {
+     bool on;            /* this translation forms a trace */
+-    bool loop_ok;       /* a branch to the start pc may jump back to the hot entry */
++    bool loop_ok;       /* a branch to the start pc may jump back to the loop head */
+     bool have_next;
+     bool closed;
+     bool back_edge;     /* a back-edge was emitted (counted at close) */
++    bool emitting_stub; /* close/stub emission: bypass the trace exit hooks */
++    bool body_ready;    /* internal loop head label exists */
++    bool tfs_ready;     /* TFS prologue emitted at insn 0 */
++    bool declined;      /* the last instruction rolled back */
+     uint8_t side_pending;
+-    int head;           /* x_here handle of the hot entry */
++    int head;           /* x_here handle of the tier-1 hot entry */
++    int body_head;      /* x_here handle of the internal loop head */
+     int max_insns;
+     int nruns;
+     uint64_t start, next, end;
++    uint64_t insn_pc;   /* pc of the instruction being translated */
+     uint64_t lo[TRACE_MAX_RUNS], hi[TRACE_MAX_RUNS];
++
++    uint32_t pin_gmask; /* guest regs pinned by the core at trace_begin */
++    uint32_t tfs_gmask; /* trace-fixed guest regs beyond the core pins */
++    uint16_t tfs_hmask; /* host homes of the trace-fixed guest regs */
++    uint8_t tfs_n;
++    int8_t tfs_g[TRACE_TFS_MAX], tfs_h[TRACE_TFS_MAX];
++
++    TrStub stubs[TRACE_MAX_STUBS];
++    int nstubs;
++
++    /* snapshot for instruction rollback (a declined tr_insn) */
++    struct {
++        int nstubs, nruns;
++        bool have_next, back_edge, body_ready, tfs_ready;
++        uint8_t side_pending, tfs_n;
++        uint32_t tfs_gmask;
++        int8_t tfs_g[TRACE_TFS_MAX], tfs_h[TRACE_TFS_MAX];
++        uint64_t end, hi_last;
++    } save;
+ } MaclTrace;
+ 
+ static __thread MaclTrace tr;
+-static uint64_t st_tbs, st_traces, st_edges, st_back_edges;
++static uint64_t st_tbs, st_traces, st_edges, st_back_edges, st_stubs, st_tfs;
+ 
+ bool macl_trace_enabled(void)
+ {
+@@ -50,6 +103,171 @@ static bool direct_branch(uint32_t insn)
+            (insn & 0x7e000000) == 0x74000000;       /* CB<cc> */
+ }
+ 
++/*
++ * Trace-fixed guest registers: the homes are chosen from the core's allocation order at
++ * trace_begin (never the core's pinned homes, RAX/RCX/RDX/RSP/RBP, or R12 in user mode, where
++ * TCG TBs may hold guest_base).  Default x4,x5, matching the best static pin sweep in the core-regs track.
++ */
++static int8_t tfs_build(MaclCtx *c, int8_t *g_out, int8_t *h_out, uint32_t used)
++{
++    static const int8_t order[] = {
++        HR_RBX, HR_R13, HR_R14, HR_R15,
++#ifndef CONFIG_USER_ONLY
++        HR_R12,
++#endif
++        HR_RSI, HR_RDI, HR_R8, HR_R9, HR_R10, HR_R11,
++    };
++    static int parsed = -1;
++    static int8_t dflt[TRACE_TFS_MAX];
++    static int n_dflt;
++    const char *e;
++    int n = 0;
++
++    if (parsed < 0) {
++        e = getenv("QEMU_MACL_T2_TFS");
++        if (!e) {
++            e = "4,5";
++        }
++        if (*e == '-' || *e == '0') {
++            n_dflt = 0;
++        } else {
++            while (*e && n_dflt < TRACE_TFS_MAX) {
++                char *end;
++                long g = strtol(e, &end, 0);
++                if (end == e) {
++                    break;
++                }
++                if (g >= 0 && g < 32) {
++                    dflt[n_dflt++] = (int8_t)g;
++                }
++                e = *end ? end + 1 : end;
++            }
++        }
++        parsed = 1;
++    }
++    for (int i = 0; i < n_dflt && n < TRACE_TFS_MAX; i++) {
++        int g = dflt[i];
++        int h = -1;
++
++        if ((tr.pin_gmask & (1u << g)) || !(used & (1u << g))) {
++            continue;
++        }
++        for (int j = 0; j < n; j++) {
++            if (g_out[j] == g) {
++                h = -2;     /* duplicate */
++                break;
++            }
++        }
++        if (h == -2) {
++            continue;
++        }
++        for (size_t k = 0; k < ARRAY_SIZE(order); k++) {
++            int cand = order[k];
++            if (c->st.h2g[cand] >= 0) {
++                continue;   /* occupied by a core pinned register */
++            }
++            bool used = false;
++            for (int j = 0; j < n; j++) {
++                if (h_out[j] == cand) {
++                    used = true;
++                    break;
++                }
++            }
++            if (!used) {
++                h = cand;
++                break;
++            }
++        }
++        if (h >= 0) {
++            g_out[n] = (int8_t)g;
++            h_out[n] = (int8_t)h;
++            tr.tfs_hmask |= 1u << h;
++            n++;
++        }
++    }
++    return (int8_t)n;
++}
++
++/*
++ * Predict whether the trace from start will reach a direct branch back to start (a loop
++ * back-edge) before an instruction that ends the trace (indirect branch, exception, ...).
++ * Walks the guest instructions the same way the trace finder follows them: straight-line
++ * code, unconditional b/bl to forward targets, conditionals along their fall-through.  Used
++ * only to decide whether the trace-fixed-register prologue can pay for itself; a false
++ * negative just leaves TFS off.
++ */
++static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *used)
++{
++    static int min_loop = -1;
++
++    if (min_loop < 0) {
++        const char *e = getenv("QEMU_MACL_T2_TFS_MIN");
++        min_loop = e ? atoi(e) : 16;
++    }
++    *used = 0;
++    uint64_t page_end = (start & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
++    uint64_t pc = start;
++
++    for (int steps = 0; steps < max_insns; steps++) {
++        uint32_t w;
++        int64_t off;
++
++        if (pc < start || pc >= page_end || (pc & 3)) {
++            return false;
++        }
++        w = ldl_le_p(c->code + (pc - start));
++        if ((w >> 16) == 0 || (w & 0xfe1ff000) == 0xd61f0000 ||
++            (w & 0xff000000) == 0xd4000000 || w == 0xd69f03e0 ||
++            (w & 0xfffffbff) == 0xd69f0bff) {
++            return false;       /* udf, indirect branch/ret, exception, eret */
++        }
++        if ((w & 0x7e000000) == 0x34000000 ||               /* cbz / cbnz */
++            (w & 0x7e000000) == 0x36000000) {               /* tbz / tbnz */
++            *used |= 1u << (w & 31);
++        } else if ((w & 0x7c000000) != 0x14000000 && (w & 0xff000000) != 0x54000000 &&
++                   (w & 0x7e000000) != 0x34000000 && (w & 0x7e000000) != 0x36000000) {
++            *used |= (1u << (w & 31)) | (1u << ((w >> 5) & 31)) | (1u << ((w >> 16) & 31));
++        }
++        if ((w & 0x7c000000) == 0x14000000) {               /* b / bl */
++            off = sextract32(w, 0, 26) * 4;
++            if ((int64_t)pc + off == (int64_t)start && pc > start) {
++                return steps + 1 >= min_loop;
++            }
++            if ((int64_t)pc + off <= (int64_t)start) {
++                return false;   /* backward target cannot continue the trace */
++            }
++            pc = (uint64_t)((int64_t)pc + off);
++            continue;
++        }
++        if ((w & 0xff000010) == 0x54000000) {               /* b.cond */
++            off = sextract32(w, 5, 19) * 4;
++            if ((int64_t)pc + off == (int64_t)start && pc > start) {
++                return steps + 1 >= min_loop;
++            }
++            pc += 4;
++            continue;
++        }
++        if ((w & 0x7e000000) == 0x34000000) {               /* cbz / cbnz */
++            off = sextract32(w, 5, 19) * 4;
++            if ((int64_t)pc + off == (int64_t)start && pc > start) {
++                return steps + 1 >= min_loop;
++            }
++            pc += 4;
++            continue;
++        }
++        if ((w & 0x7e000000) == 0x36000000) {               /* tbz / tbnz */
++            off = sextract32(w, 5, 14) * 4;
++            if ((int64_t)pc + off == (int64_t)start && pc > start) {
++                return steps + 1 >= min_loop;
++            }
++            pc += 4;
++            continue;
++        }
++        pc += 4;
++    }
++    return false;
++}
++
+ void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
+ {
+     memset(&tr, 0, sizeof(tr));
+@@ -64,6 +282,40 @@ void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
+     qatomic_inc(&st_tbs);
+     tr.lo[0] = tr.hi[0] = c->pc_first;
+     tr.nruns = 1;
++    /* everything mapped before the first instruction is a core pinned home */
++    for (int g = 0; g < 32; g++) {
++        if (c->st.g2h[g] >= 0) {
++            tr.pin_gmask |= 1u << g;
++        }
++    }
++    tr.tfs_hmask = 0;
++    {
++        uint32_t used = 0;
++
++        if (tr.loop_ok && predict_loop(c, tr.start, MIN(max_insns, 256), &used)) {
++            tr.tfs_n = (uint8_t)tfs_build(c, tr.tfs_g, tr.tfs_h, used);
++        }
++    }
++}
++
++/* Emit the TFS loads once at trace entry; the internal loop head sits after them. */
++static void tfs_prologue(MaclCtx *c)
++{
++    MaclRegState *s = &c->st;
++
++    for (int i = 0; i < tr.tfs_n; i++) {
++        int g = tr.tfs_g[i], h = tr.tfs_h[i];
++
++        x_ld(c, 1, h, HR_ENV, MOFF_X(g));
++        s->g2h[g] = h;
++        s->h2g[h] = g;
++        s->dirty |= 1u << g;
++        s->stamp[h] = ++s->clock;
++        tr.tfs_gmask |= 1u << g;
++    }
++    if (tr.tfs_n) {
++        qatomic_inc(&st_tfs);
++    }
+ }
+ 
+ void macl_trace_insn_begin(MaclCtx *c)
+@@ -71,12 +323,63 @@ void macl_trace_insn_begin(MaclCtx *c)
+     if (!tr.on || tr.closed) {
+         return;
+     }
++    tr.save.nstubs = tr.nstubs;
++    tr.save.nruns = tr.nruns;
++    tr.save.have_next = tr.have_next;
++    tr.save.back_edge = tr.back_edge;
++    tr.save.body_ready = tr.body_ready;
++    tr.save.tfs_ready = tr.tfs_ready;
++    tr.save.side_pending = tr.side_pending;
++    tr.save.tfs_n = tr.tfs_n;
++    tr.save.tfs_gmask = tr.tfs_gmask;
++    memcpy(tr.save.tfs_g, tr.tfs_g, sizeof(tr.tfs_g));
++    memcpy(tr.save.tfs_h, tr.tfs_h, sizeof(tr.tfs_h));
++    tr.save.end = tr.end;
++    tr.save.hi_last = tr.hi[tr.nruns - 1];
++
++    tr.declined = false;
+     tr.have_next = false;
+     tr.side_pending = 0;
++    tr.insn_pc = c->pc;
+     tr.hi[tr.nruns - 1] = c->pc + 4;
+     if (c->pc + 4 > tr.end) {
+         tr.end = c->pc + 4;
+     }
++    if (!tr.tfs_ready) {
++        tr.tfs_ready = true;
++        tfs_prologue(c);
++    }
++    if (!tr.body_ready) {
++        tr.body_head = x_here(c);
++        tr.body_ready = true;
++    }
++    /* keep the trace-fixed homes out of reg_alloc()'s victim choice for this instruction */
++    c->pinned |= tr.tfs_hmask;
++}
++
++void macl_trace_rollback(MaclCtx *c)
++{
++    if (!tr.on) {
++        return;
++    }
++    tr.nstubs = tr.save.nstubs;
++    tr.nruns = tr.save.nruns;
++    tr.have_next = tr.save.have_next;
++    tr.back_edge = tr.save.back_edge;
++    tr.body_ready = tr.save.body_ready;
++    tr.tfs_ready = tr.save.tfs_ready;
++    tr.side_pending = tr.save.side_pending;
++    tr.tfs_n = tr.save.tfs_n;
++    tr.tfs_gmask = tr.save.tfs_gmask;
++    memcpy(tr.tfs_g, tr.save.tfs_g, sizeof(tr.tfs_g));
++    memcpy(tr.tfs_h, tr.save.tfs_h, sizeof(tr.tfs_h));
++    tr.tfs_hmask = 0;
++    for (int i = 0; i < tr.tfs_n; i++) {
++        tr.tfs_hmask |= 1u << tr.tfs_h[i];
++    }
++    tr.end = tr.save.end;
++    tr.hi[tr.nruns - 1] = tr.save.hi_last;
++    tr.declined = true;
+ }
+ 
+ bool macl_trace_next(MaclCtx *c, uint64_t *next)
+@@ -92,6 +395,28 @@ bool macl_trace_next(MaclCtx *c, uint64_t *next)
+     return true;
+ }
+ 
++static void emit_irq_exit(MaclCtx *c)
++{
++    /*
++     * The trace is about to loop to its start pc: return to the main loop with env exact.
++     * Host EFLAGS are already clobbered by the back-edge icount compare, so the stub must
++     * never try to materialise lazy NZCV from them: emit_back_edge either materialised the
++     * flags before the compare or proved them dead at the loop head and marked MFL_ENV.
++     */
++    uint64_t pc = tr.start;
++
++    c->fl_live_after = true;
++    macl_sync(c);
++    if ((int64_t)pc == (int32_t)pc) {
++        x_st_i(c, 1, HR_ENV, MOFF_PC, pc);
++    } else {
++        x_mov_ri(c, HR_RAX, pc);
++        x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
++    }
++    x_mov_ri(c, HR_RAX, (uintptr_t)c->tb + TB_EXIT_REQUESTED);
++    x_jmp_abs(c, tcg_macl_tb_ret_addr);
++}
++
+ void macl_trace_close(MaclCtx *c)
+ {
+     tr.have_next = false;
+@@ -104,6 +429,39 @@ void macl_trace_close(MaclCtx *c)
+             qatomic_inc(&st_back_edges);
+         }
+     }
++    if (tr.on && !tr.closed && !tr.emitting_stub) {
++        /*
++         * The driver emits the trace's final exit only after this call.  Emit it here first
++         * (mirroring macl-core.c's `if (!c->ended)`) so the deferred side-exit stubs sit
++         * after a terminating exit and are reachable only through their jmp labels.
++         */
++        if (!c->ended) {
++            uint64_t dest = tr.declined ? tr.insn_pc : tr.insn_pc + 4;
++
++            c->fl_live_after = true;
++            c->pc = dest;
++            tr.emitting_stub = true;
++            macl_exit_goto_tb(c, dest);
++            c->ended = true;
++        }
++        tr.emitting_stub = true;
++        for (int i = 0; i < tr.nstubs; i++) {
++            TrStub *st = &tr.stubs[i];
++
++            x_patch_here(c, st->patch);
++            c->st = st->st;
++            c->fl_live_after = st->fl_live;
++            c->pinned = 0;
++            if (st->kind == STUB_EXIT) {
++                macl_exit_goto_tb(c, st->dest);
++            } else if (st->kind == STUB_IRQ) {
++                emit_irq_exit(c);
++            }
++            c->ended = true;
++            qatomic_inc(&st_stubs);
++        }
++        tr.emitting_stub = false;
++    }
+     tr.closed = true;
+ }
+ 
+@@ -113,8 +471,9 @@ void macl_trace_summary(void)
+         return;
+     }
+     fprintf(stderr, "MACL-T2 stats: tbs=%" PRIu64 " traces=%" PRIu64 " edges-followed=%" PRIu64
+-            " loops=%" PRIu64 "\n", qatomic_read(&st_tbs), qatomic_read(&st_traces),
+-            qatomic_read(&st_edges), qatomic_read(&st_back_edges));
++            " loops=%" PRIu64 " stubs=%" PRIu64 " tfs=%" PRIu64 "\n",
++            qatomic_read(&st_tbs), qatomic_read(&st_traces), qatomic_read(&st_edges),
++            qatomic_read(&st_back_edges), qatomic_read(&st_stubs), qatomic_read(&st_tfs));
+ }
+ 
+ uint32_t macl_trace_size(MaclCtx *c, uint32_t straight_size)
+@@ -150,12 +509,93 @@ static bool is_back_edge(uint64_t dest)
+     return !tr.closed && tr.loop_ok && dest == tr.start;
+ }
+ 
++static bool stub_room(MaclCtx *c)
++{
++    return tr.nstubs < TRACE_MAX_STUBS &&
++           (uintptr_t)c->p + TRACE_STUB_RESERVE +
++               (uintptr_t)(tr.nstubs + 1) * TRACE_STUB_EST <
++               (uintptr_t)tcg_ctx->code_gen_highwater;
++}
++
+ static void emit_back_edge(MaclCtx *c)
+ {
+-    /* the hot-entry contract, as a linked tier-1 exit to this TB would establish it */
+-    macl_sync_local(c);
++    MaclRegState *s = &c->st;
++    uint32_t keep = tr.pin_gmask | tr.tfs_gmask;
++    bool tfs_ok = true;
++
++    /*
++     * Flags: the loop head was translated with env-resident NZCV; materialise host flags
++     * when the head can read them before overwriting them (always with precise flags).
++     * Otherwise the flags are dead at the head (same accepted imprecision as tier 1), but
++     * the icount compare below destroys host EFLAGS, so mark the state MFL_ENV first: the
++     * deferred exit-request stub must not read the clobbered host flags.
++     */
++    if (s->fl_state == MFL_HOST) {
++        if (macl_precise_flags || macl_flags_live_at(c, tr.start)) {
++            macl_flags_to_env(c);
++            s->fl_env_valid = true;
++        }
++        s->fl_state = MFL_ENV;
++    }
++    if (!tr.body_ready) {
++        /* defensive: no loop head label (should not happen) */
++        macl_sync(c);
++        macl_pin_repair(c);
++        x_patch_to(c, x_jmp(c), tr.head);
++        tr.back_edge = true;
++        c->ended = true;
++        return;
++    }
++    for (int i = 0; i < tr.tfs_n; i++) {
++        if (s->g2h[tr.tfs_g[i]] != tr.tfs_h[i]) {
++            tfs_ok = false;
++        }
++    }
++    if (!tfs_ok) {
++        /* defensive: a TFS home was lost; spill everything and re-enter through the tier-1
++         * hot entry, which reloads the TFS prologue from env */
++        c->fl_live_after = true;
++        if (s->fl_state == MFL_HOST) {
++            macl_flags_to_env(c);
++            s->fl_state = MFL_ENV;
++        }
++        macl_sync(c);
++        macl_pin_repair(c);
++        x_patch_to(c, x_jmp(c), tr.head);
++        tr.back_edge = true;
++        c->ended = true;
++        return;
++    }
++    /* Spill only the dirty registers the loop head does not expect to survive: keep the
++     * pinned homes and the trace-fixed homes in their host registers. */
++    for (int g = 0; g < 32; g++) {
++        if (s->dirty & ~keep & (1u << g)) {
++            int h = s->g2h[g];
++            if (h >= 0) {
++                x_st(c, 1, h, HR_ENV, MOFF_X(g));
++            }
++            s->dirty &= ~(1u << g);
++        }
++    }
+     macl_pin_repair(c);
+-    x_patch_to(c, x_jmp(c), tr.head);
++
++    /* Only the trace entry and back-edges carry the interrupt/exit-request check. */
++    x_alu_mi(c, XA_CMP, 0, HR_ENV,
++             (int32_t)offsetof(CPUState, neg.icount_decr.u32) - (int32_t)sizeof(CPUState), 0);
++    int jl = x_jcc(c, XC_L);
++    x_patch_to(c, x_jmp(c), tr.body_head);
++    if (stub_room(c)) {
++        TrStub *st = &tr.stubs[tr.nstubs++];
++
++        st->patch = jl;
++        st->kind = STUB_IRQ;
++        st->st = c->st;
++        st->fl_live = true;
++        st->dest = tr.start;
++    } else {
++        x_patch_here(c, jl);
++        emit_irq_exit(c);
++    }
+     tr.back_edge = true;
+     c->ended = true;
+ }
+@@ -164,7 +604,7 @@ bool macl_trace_exit_goto(MaclCtx *c, uint64_t dest)
+ {
+     bool side;
+ 
+-    if (!tr.on || !direct_branch(c->insn)) {
++    if (!tr.on || tr.emitting_stub || !direct_branch(c->insn)) {
+         return false;
+     }
+     side = tr.side_pending;
+@@ -173,6 +613,26 @@ bool macl_trace_exit_goto(MaclCtx *c, uint64_t dest)
+         emit_back_edge(c);
+         return true;
+     }
++    if (side) {
++        /*
++         * First exit of a conditional branch: a forward target is the cold direction, so
++         * jump to an out-of-line stub that carries the spill and rejoins the tier-1 exit
++         * path.  A backward target that is not the trace start is usually a loop edge and
++         * hot, so keep the tier-1 exit inline there (no extra jump on its path).
++         */
++        if (dest > c->pc && stub_room(c)) {
++            TrStub *st = &tr.stubs[tr.nstubs++];
++
++            st->patch = x_jmp(c);
++            st->kind = STUB_EXIT;
++            st->dest = dest;
++            st->st = c->st;
++            st->fl_live = c->fl_live_after;
++            c->ended = true;
++            return true;
++        }
++        return false;
++    }
+     if (!side && can_continue(c, dest)) {
+         tr.next = dest;
+         tr.have_next = true;
+@@ -190,7 +650,7 @@ bool macl_trace_exit_goto(MaclCtx *c, uint64_t dest)
+  */
+ void macl_trace_exit_cc(MaclCtx *c, int *xcc, uint64_t *taken, uint64_t *not_taken)
+ {
+-    if (!tr.on || *xcc >= XC_ALWAYS || !direct_branch(c->insn)) {
++    if (!tr.on || tr.emitting_stub || *xcc >= XC_ALWAYS || !direct_branch(c->insn)) {
+         return;
+     }
+     if (can_continue(c, *not_taken)) {          /* prefer the fall-through as the main path */
+diff --git a/target/arm/tcg/macl/macl-trace.h b/target/arm/tcg/macl/macl-trace.h
+index cfe74bb..d658058 100644
+--- a/target/arm/tcg/macl/macl-trace.h
++++ b/target/arm/tcg/macl/macl-trace.h
+@@ -1,14 +1,24 @@
+ /*
+- * MACL tier 2, step 3: trace formation at translation time (QEMU_MACL_T2=1).
++ * MACL tier 2, pass 1: trace formation at translation time (QEMU_MACL_T2=1).
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  *
+  * With QEMU_MACL_T2=1 a MACL TB keeps translating across direct branches (b, bl, b.cond,
+  * cbz/cbnz, tbz/tbnz, CB<cc>) whose target lies on the start page at or after the start pc
+  * and has not been translated into this TB yet.  The register cache and lazy NZCV carry over
+- * the edge exactly as for straight-line code.  The other direction of a conditional branch is
+- * a side exit through the normal tier-1 exit (macl_exit_goto_tb).  A direct branch back to the
+- * start pc becomes a back-edge: the hot-edge spill (macl_sync_local + macl_pin_repair) and a
+- * jmp to the TB's hot entry, which re-runs the interrupt check.  Unset, nothing changes.
++ * the edge exactly as for straight-line code.
++ *
++ * Pass 1 (side exits + trace-fixed registers):
++ *  - The non-continued direction of a conditional branch becomes a jmp to an out-of-line stub
++ *    emitted after the trace body.  The stub restores the compile-time cache state at the
++ *    branch and runs the tier-1 exit (with macl_exit_cc's pre-jcc macl_sync_local skipped in
++ *    trace mode), so the hot path keeps dirty registers and lazy NZCV in host registers and
++ *    only the taken side path spills itself.
++ *  - A branch back to the start pc is a back-edge to an internal loop head after the tier-1
++ *    entry check and the trace prologue.  The back-edge carries its own interrupt/exit-request
++ *    check (exit request is a deferred cold stub), materialises NZCV only when the loop head
++ *    reads flags first, and keeps trace-fixed guest registers (default x4,x5; QEMU_MACL_T2_TFS
++ *    overrides, "-" disables) in fixed host homes without storing them.
++ *  - Unset, nothing changes.
+  */
+ #ifndef MACL_TRACE_H
+ #define MACL_TRACE_H
+-- 
+2.56.1
+

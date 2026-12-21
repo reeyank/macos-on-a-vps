@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:39:25 +0000
+Subject: [PATCH 084/225] macl tier2: add x_btc_imm (bt-complement r, imm8)
+ named encoder helper
+
+Requested by the fp seam for the double sign flip in fp_fma_fast; recorded as XK_BTC_IMM
+with a re-emit case, like x_btr_imm.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-rec.c | 3 ++-
+ target/arm/tcg/macl/macl-rec.h | 2 +-
+ target/arm/tcg/macl/macl-x86.h | 5 +++++
+ 3 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-rec.c b/target/arm/tcg/macl/macl-rec.c
+index 28b5891..ba572a8 100644
+--- a/target/arm/tcg/macl/macl-rec.c
++++ b/target/arm/tcg/macl/macl-rec.c
+@@ -54,7 +54,7 @@ static const char *const xk_names[XK_MAX] = {
+     [XK_POPFQ] = "popfq", [XK_PUSH_REG] = "push_reg", [XK_POP_REG] = "pop_reg",
+     [XK_MB_LOCK_OR_RSP] = "mb_lock_or_rsp", [XK_MOV_R16_IMM16] = "mov_r16_imm16",
+     [XK_SHRD_IMM] = "shrd_imm", [XK_BT_REG_IMM] = "bt_reg_imm",
+-    [XK_BTR_IMM] = "btr_imm", [XK_BT_MEM_IMM] = "bt_mem_imm",
++    [XK_BTR_IMM] = "btr_imm", [XK_BTC_IMM] = "btc_imm", [XK_BT_MEM_IMM] = "bt_mem_imm",
+     [XK_ALU_MI8] = "alu_mi8", [XK_ST8_IMM] = "st8_imm", [XK_TEST_MEM] = "test_mem",
+     [XK_IMUL_RRI] = "imul_rri", [XK_ST_IMM_RMX] = "st_imm_rmx",
+     [XK_RORX_IMM] = "rorx_imm", [XK_VEX_RR_IMM8] = "vex_rr_imm8",
+@@ -288,6 +288,7 @@ static void reemit_op(MaclCtx *ec, const MaclXOp *op, int32_t *ef, int32_t *et)
+     case XK_SHRD_IMM: x_shrd_imm(ec, oi(op, 0), oreg(op, 1), oreg(op, 2), oi(op, 3)); break;
+     case XK_BT_REG_IMM: x_bt_reg_imm(ec, oi(op, 0), oreg(op, 1), oi(op, 2)); break;
+     case XK_BTR_IMM: x_btr_imm(ec, oi(op, 0), oreg(op, 1), oi(op, 2)); break;
++    case XK_BTC_IMM: x_btc_imm(ec, oi(op, 0), oreg(op, 1), oi(op, 2)); break;
+     case XK_BT_MEM_IMM: x_bt_mem_imm(ec, oi(op, 0), obase(op, 1), odisp(op, 1), oi(op, 2)); break;
+     case XK_ALU_MI8: x_alu_mi8(ec, oi(op, 0), obase(op, 1), odisp(op, 1), (int8_t)oi(op, 2)); break;
+     case XK_ST8_IMM: x_st8_imm(ec, obase(op, 0), odisp(op, 0), (uint8_t)oi(op, 1)); break;
+diff --git a/target/arm/tcg/macl/macl-rec.h b/target/arm/tcg/macl/macl-rec.h
+index cecd04f..5e279f6 100644
+--- a/target/arm/tcg/macl/macl-rec.h
++++ b/target/arm/tcg/macl/macl-rec.h
+@@ -89,7 +89,7 @@ enum MaclXKind {
+     XK_FLAG_CMC, XK_FLAG_CLC, XK_FLAG_STC, XK_CDQ, XK_CQO,
+     XK_PUSH_IMM8, XK_PUSH_IMM32, XK_POPFQ, XK_PUSH_REG, XK_POP_REG,
+     XK_MB_LOCK_OR_RSP, XK_MOV_R16_IMM16, XK_SHRD_IMM, XK_BT_REG_IMM,
+-    XK_BTR_IMM, XK_BT_MEM_IMM, XK_ALU_MI8, XK_ST8_IMM, XK_TEST_MEM,
++    XK_BTR_IMM, XK_BTC_IMM, XK_BT_MEM_IMM, XK_ALU_MI8, XK_ST8_IMM, XK_TEST_MEM,
+     XK_IMUL_RRI, XK_ST_IMM_RMX, XK_RORX_IMM, XK_VEX_RR_IMM8, XK_VPSH_IMM,
+     XK_LDQU, XK_STQU, XK_MOVDQA, XK_PSHUFD, XK_PUNPCKLQDQ, XK_PUNPCKHQDQ,
+     XK_SHA256RNDS2,
+diff --git a/target/arm/tcg/macl/macl-x86.h b/target/arm/tcg/macl/macl-x86.h
+index e8439bd..3d2a453 100644
+--- a/target/arm/tcg/macl/macl-x86.h
++++ b/target/arm/tcg/macl/macl-x86.h
+@@ -522,6 +522,11 @@ static inline void x_btr_imm(MaclCtx *c, int w, int r, int bit)
+     XREC(c, XK_BTR_IMM, XO_I(w), XO_R(r), XO_I(bit));
+     x_rr(c, 0xba | X_0F, w, 6, r); x_e8(c, bit);
+ }
++static inline void x_btc_imm(MaclCtx *c, int w, int r, int bit)
++{
++    XREC(c, XK_BTC_IMM, XO_I(w), XO_R(r), XO_I(bit));
++    x_rr(c, 0xba | X_0F, w, 7, r); x_e8(c, bit);
++}
+ static inline void x_bt_mem_imm(MaclCtx *c, int w, int base, int32_t disp, int bit)
+ {
+     XREC(c, XK_BT_MEM_IMM, XO_I(w), XO_M(base, -1, 0, disp), XO_I(bit));
+-- 
+2.56.1
+

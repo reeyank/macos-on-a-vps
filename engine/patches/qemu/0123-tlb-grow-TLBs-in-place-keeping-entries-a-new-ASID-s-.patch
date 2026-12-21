@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:16:55 +0000
+Subject: [PATCH 123/225] tlb: grow TLBs in place keeping entries; a new ASID's
+ bank starts at the default size; TLBSTAT counters cost nothing when off
+
+tlb_grow_work flushed the table it grew, so a process outgrowing its TLB
+refilled everything at each doubling.  It now rehashes into the doubled table
+(old slot i maps to a distinct new slot).  A bank reused for a new ASID kept
+the evicted address space's size (up to 64K entries, 2 MB of memset per
+mmu_idx on switch-in); it now gets default-size tables and grows as needed.
+TLBSTAT() was an unconditional lock-prefixed increment of shared counters on
+every fill, miss and flush; it now only counts with QEMU_TLBSTAT set.
+tlbprof also splits bank-switch cost into the jump-cache clear part.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 83 ++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 73 insertions(+), 10 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 7ed845a..eed3dc4 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -147,7 +147,7 @@ static inline CPUTLBEntry *tlb_entry(CPUState *cpu, uintptr_t mmu_idx,
+ typedef struct TLBProf {
+     uint64_t fill, cyc_walk, cyc_set, miss, cyc_miss;
+     uint64_t pflush, cyc_pflush, rflush, cyc_rflush, rpages, cyc_bflush;
+-    uint64_t aflush, cyc_aflush, bsw, cyc_bsw, grow, shrink, fast;
++    uint64_t aflush, cyc_aflush, bsw, cyc_bsw, grow, shrink, fast, cyc_bsw_jc, bsw_kjc;
+     uint64_t lg[64];
+ } QEMU_ALIGNED(64) TLBProf;
+ static TLBProf tlbprof[256];
+@@ -336,12 +336,12 @@ static void tlbprof_print(int secs)
+     }
+ #define PER(c, k) ((k) ? (unsigned long)((c) / (k)) : 0ul)
+     n += snprintf(buf + n, sizeof(buf) - n,
+-                  "tlbprof/%ds miss %lu (%lu cyc) fill %lu fast %lu decl %lu walk %lu cyc set %lu cyc | pflush %lu (%lu cyc) rflush %lu pages %lu (%lu cyc) banks %lu cyc | asid %lu (%lu cyc) bsw %lu (%lu cyc) | grow %lu shrink %lu | lg",
++                  "tlbprof/%ds miss %lu (%lu cyc) fill %lu fast %lu decl %lu walk %lu cyc set %lu cyc | pflush %lu (%lu cyc) rflush %lu pages %lu (%lu cyc) banks %lu cyc | asid %lu (%lu cyc) bsw %lu (%lu cyc, jc %lu, kjc %lu) | grow %lu shrink %lu | lg",
+                   secs, (unsigned long)d.miss, PER(d.cyc_miss, d.miss), (unsigned long)d.fill, (unsigned long)d.fast, (unsigned long)fast_decl,
+                   PER(d.cyc_walk, d.fill), PER(d.cyc_set, d.fill),
+                   (unsigned long)d.pflush, PER(d.cyc_pflush, d.pflush), (unsigned long)d.rflush, (unsigned long)d.rpages,
+                   PER(d.cyc_rflush, d.rflush), PER(d.cyc_bflush, d.pflush + d.rflush),
+-                  (unsigned long)d.aflush, PER(d.cyc_aflush, d.aflush), (unsigned long)d.bsw, PER(d.cyc_bsw, d.bsw),
++                  (unsigned long)d.aflush, PER(d.cyc_aflush, d.aflush), (unsigned long)d.bsw, PER(d.cyc_bsw, d.bsw), PER(d.cyc_bsw_jc, d.bsw), (unsigned long)d.bsw_kjc,
+                   (unsigned long)d.grow, (unsigned long)d.shrink);
+     for (int i = 0; i < 64; i++) {
+         if (d.lg[i]) {
+@@ -405,7 +405,7 @@ static void tlbstat_start(void)
+         qemu_thread_create(&t, "tlbstat", tlbstat_thread, (void *)(intptr_t)atoi(e), QEMU_THREAD_DETACHED);
+     }
+ }
+-#define TLBSTAT(x) qatomic_inc(&(x))
++#define TLBSTAT(x) do { if (unlikely(tlbprof_on)) { qatomic_inc(&(x)); } } while (0)
+ 
+ 
+ /*
+@@ -699,7 +699,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+         tlbbanks[cpu->cpu_index] = B;
+         qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+     }
+-    qatomic_inc(&tlbstat_bswitch);
++    TLBSTAT(tlbstat_bswitch);
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+     c = &B->b[B->cur];
+     memcpy(c->d, cpu->neg.tlb.d, sizeof(c->d));
+@@ -712,7 +712,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+     for (int i = 0; i < B->n; i++) {
+         if (B->b[i].asid == asid) {
+             nb = &B->b[i];
+-            qatomic_inc(&tlbstat_bhit);
++            TLBSTAT(tlbstat_bhit);
+             break;
+         }
+     }
+@@ -738,16 +738,30 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+         }
+         nb->asid = asid;
+         nb->tlb_stale = nb->jc_stale = true;
++        /*
++         * A new address space starts with an empty TLB: give it the default
++         * size instead of clearing (and keeping) whatever size the evicted
++         * address space had grown to.  It grows again, keeping its entries,
++         * if it needs to.
++         */
++        for (int k = 0; k < BANK_NIDX; k++) {
++            if (tlb_n_entries(&nb->f[k]) > (1u << CPU_TLB_DYN_DEFAULT_BITS)) {
++                g_free(nb->f[k].table);
++                g_free(nb->d[k].fulltlb);
++                tlb_mmu_init(&nb->d[k], &nb->f[k], now);
++            }
++        }
+     }
+     memcpy(cpu->neg.tlb.d, nb->d, sizeof(nb->d));
+     for (int k = 0; k < BANK_NIDX; k++) {
+         *cpu_tlb_fast(cpu, k) = nb->f[k];
++        cpu->neg.tlb.d[k].grow_pending = false;
+     }
+     cpu->tb_jmp_cache = nb->jc;
+     B->cur = nb - B->b;
+     if (nb->tlb_stale) {
+         nb->notdirty_pending = false;
+-        qatomic_inc(&tlbstat_bstale);
++        TLBSTAT(tlbstat_bstale);
+         for (int k = 0; k < BANK_NIDX; k++) {
+             tlb_mmu_resize_locked(&cpu->neg.tlb.d[k], cpu_tlb_fast(cpu, k), now);
+             tlb_mmu_flush_locked(&cpu->neg.tlb.d[k], cpu_tlb_fast(cpu, k));
+@@ -772,6 +786,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+         }
+     }
+     nb->notdirty_pending = false;
++    uint64_t tj = tlbprof_t();
+     if (nb->jc_stale) {
+         tb_jmp_cache_clear(nb->jc);
+         nb->jc_stale = false;
+@@ -783,6 +798,12 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+      */
+     if (tlb_kernel_ng[cpu->cpu_index & 255]) {
+         tb_jmp_cache_clear(nb->jc->kjc);
++        if (tlbprof_on) {
++            TLBPROF(cpu)->bsw_kjc++;
++        }
++    }
++    if (tlbprof_on) {
++        TLBPROF(cpu)->cyc_bsw_jc += tlbprof_t() - tj;
+     }
+     cpu->neg.tlb.c.dirty |= BANK_MASK;
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+@@ -1933,15 +1954,57 @@ static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
+ 
+ /* host-mmu: grow a TLB that fills up between flushes (QEMU only resizes on flush). */
+ #define TLBFIX_GROW_MAX_BITS 16
++static vaddr tlb_entry_page(const CPUTLBEntry *te);
++
++/*
++ * Double a live table in place, keeping its entries: each slot of the old
++ * table maps to a distinct slot of the new one (index bits only grow).  The
++ * old growth path flushed the table, so a process that outgrew its TLB paid
++ * a refill of everything at every doubling.
++ */
++static void tlb_mmu_grow_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
++{
++    size_t n = tlb_n_entries(fast), nn = n * 2;
++    CPUTLBEntry *ot = fast->table, *nt = g_try_new(CPUTLBEntry, nn);
++    CPUTLBEntryFull *of = desc->fulltlb, *nf = g_try_new(CPUTLBEntryFull, nn);
++
++    if (!nt || !nf) {
++        g_free(nt);
++        g_free(nf);
++        return;
++    }
++    memset(nt, -1, nn * sizeof(*nt));
++    for (size_t i = 0; i < n; i++) {
++        size_t j;
++        if (tlb_entry_is_empty(&ot[i])) {
++            continue;
++        }
++        j = (tlb_entry_page(&ot[i]) >> TARGET_PAGE_BITS) & (nn - 1);
++        nt[j] = ot[i];
++        nf[j] = of[i];
++    }
++    fast->table = nt;
++    fast->mask = (nn - 1) << CPU_TLB_ENTRY_BITS;
++    desc->fulltlb = nf;
++    g_free(ot);
++    g_free(of);
++    tlb_window_reset(desc, now, desc->n_used_entries);
++    if (tlbprof_on) {
++        qatomic_inc(&tlbprof[255].grow);
++    }
++}
++
+ static void tlb_grow_work(CPUState *cpu, run_on_cpu_data d)
+ {
+     int mmu_idx = d.host_int;
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
++    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+ 
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+-    desc->window_max_entries = tlb_n_entries(cpu_tlb_fast(cpu, mmu_idx));
+-    tlb_mmu_resize_locked(desc, cpu_tlb_fast(cpu, mmu_idx), get_clock_realtime());
+-    tlb_mmu_flush_locked(desc, cpu_tlb_fast(cpu, mmu_idx));
++    if (tlb_n_entries(fast) < (1u << TLBFIX_GROW_MAX_BITS) &&
++        desc->n_used_entries * 10 >= tlb_n_entries(fast) * 7) {
++        tlb_mmu_grow_locked(desc, fast, get_clock_realtime());
++    }
+     desc->grow_pending = false;
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ }
+-- 
+2.56.1
+

@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:25:34 +0000
+Subject: [PATCH 133/225] macl simd: set QC behind a vptest instead of
+ load/OR/store of env->vfp.qc
+
+Only zero vs nonzero of vfp.qc[] is architectural, so saturating ops now vptest their mask and
+store qc[0] = 1 on the (rare) saturated path.  Removes the store-to-load dependency chain
+through vfp.qc that serialised back-to-back saturating instructions: famb sqshrn 2.66 -> 1.06
+ns/insn, sqadd d 5.83 -> 1.52, sqdmulh by element 2.68 -> 1.31.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 24 ++++++++++++++++--------
+ 1 file changed, 16 insertions(+), 8 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 3cd572e..feede61 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -2322,18 +2322,26 @@ static void e_mul8(MaclCtx *c, int a, int b)
+     x_vpor(c, SC_S0, SC_S0, SC_S1);
+ }
+ 
+-/* OR a QC mask (nonzero lanes = saturated) into env->vfp.qc; only the low 8 bytes when !q */
++/*
++ * QC from a mask (nonzero lanes = saturated; only the low 8 bytes count when !q).  Only zero vs
++ * nonzero of env->vfp.qc[] is architectural (vfp_get_fpsr ORs the four words), so set qc[0]
++ * behind a vptest instead of a load/OR/store: no store-to-load chain between saturating ops,
++ * and the store almost never executes.  tmp is clobbered when !q.
++ */
+ static void e_qc_or(MaclCtx *c, int mask, int tmp, bool q)
+ {
+     int32_t off = (int32_t)offsetof(CPUARMState, vfp.qc);
++    int j;
+ 
+-    x_vld(c, tmp, HR_ENV, off);
+-    x_vpor(c, tmp, tmp, mask);
+-    if (q) {
+-        x_vst(c, tmp, HR_ENV, off);
+-    } else {
+-        x_vex_rm(c, 1, 1, 1, 0, 0x7e, tmp, 0, HR_ENV, off);   /* vmovq m64, xmm */
+-    }
++    if (!q) {
++        x_vex_rr(c, 2, 1, 0, 0, 0x7e, tmp, 0, mask);           /* vmovq: low 64 bits */
++        mask = tmp;
++    }
++    macl_flags_clobber(c);
++    x_vex_rr(c, 1, 2, 0, 0, 0x17, mask, 0, mask);              /* vptest */
++    j = x_jcc(c, XC_E);
++    x_st_i(c, 0, HR_ENV, off, 1);
++    x_patch_here(c, j);
+ }
+ 
+ static uint64_t simd_rep_const(int esz, uint64_t v)
+-- 
+2.56.1
+

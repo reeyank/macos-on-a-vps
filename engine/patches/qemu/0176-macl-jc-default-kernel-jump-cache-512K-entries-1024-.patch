@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:29:43 +0000
+Subject: [PATCH 176/225] macl jc: default kernel jump cache 512K entries, 1024
+ per page (cfgC on macOS)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index e2b5cde..0e51911 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -1386,8 +1386,10 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+ int macl_jc_bits = TB_JMP_CACHE_BITS;
+ int macl_jc_page_bits = -1;         /* < 0: bits / 2 */
+ int macl_kjc_mode = 1;
+-int macl_kjc_bits = TB_JMP_KCACHE_BITS;
+-int macl_kjc_page_bits = -1;        /* < 0: bits - 8 when bits >= TCACHE_BITS, else bits / 2 */
++/* macOS (XNU) measurement: a 512K-entry kernel cache with 1024 slots per page group cuts
++ * kernel jc-pc misses 64% and kernel helper lookups 7% against 128K/512. */
++int macl_kjc_bits = 19;
++int macl_kjc_page_bits = 10;
+ int macl_ujc_bits = 17;             /* 0 disables the cross-address-space user cache */
+ int macl_ujc_page_bits = -1;        /* < 0: bits - 10 when bits >= 17, else bits / 2 */
+ 
+-- 
+2.56.1
+

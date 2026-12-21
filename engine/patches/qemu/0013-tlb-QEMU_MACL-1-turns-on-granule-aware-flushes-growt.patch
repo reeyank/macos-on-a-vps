@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:15:24 +0000
+Subject: [PATCH 013/225] tlb: QEMU_MACL=1 turns on granule-aware flushes,
+ growth, sibling prefill and 8 ASID banks by default
+
+QEMU_TLB_FIX and QEMU_ASID_BANKS still override the defaults.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 8d01dc8..c7fb153 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -323,13 +323,28 @@ static void tlbstat_start(void)
+ }
+ #define TLBSTAT(x) qatomic_inc(&(x))
+ 
++/*
++ * MACL engine: QEMU_MACL=1 turns on the whole TLB architecture by default
++ * (granule-aware flushes, growth, sibling prefill, ASID banks).  The
++ * individual QEMU_TLB_FIX / QEMU_ASID_BANKS variables still override it.
++ */
++static bool tlb_macl(void)
++{
++    static int on = -1;
++    if (unlikely(on < 0)) {
++        const char *e = getenv("QEMU_MACL");
++        on = e && *e == '1';
++    }
++    return on;
++}
++
+ /* host-mmu QEMU_TLB_FIX: granule-aware flushes for 16K guests, sane range heuristic */
+ static int tlbfix = -1;
+ static inline bool tlb_fix(void)
+ {
+     if (unlikely(tlbfix < 0)) {
+         const char *e = getenv("QEMU_TLB_FIX");
+-        tlbfix = e ? atoi(e) : 0;
++        tlbfix = e ? atoi(e) : (tlb_macl() ? 3 : 0);
+     }
+     return tlbfix;
+ }
+@@ -379,7 +394,7 @@ int tlb_asid_banks(void)
+ {
+     if (unlikely(asid_banks < 0)) {
+         const char *e = getenv("QEMU_ASID_BANKS");
+-        asid_banks = e ? MIN(atoi(e), BANK_MAX) : 0;
++        asid_banks = e ? MIN(atoi(e), BANK_MAX) : (tlb_macl() ? 8 : 0);
+         if (asid_banks == 1) {
+             asid_banks = 0;
+         }
+-- 
+2.56.1
+

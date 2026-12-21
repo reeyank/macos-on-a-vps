@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:38:11 +0000
+Subject: [PATCH 152/225] macl jc: page and range clears empty only entries
+ whose pc is on the page; count clear sources
+
+tb_jmp_cache_clear_page and the per-page clears in tlb_banks_flush_range_locked
+used to empty a whole jump-cache page group (2^page_bits entries: 512 for the
+kernel cache), evicting the entries of every other page that hashes to the
+same group.  A TTBI by VA on a kernel data page therefore dropped unrelated
+hot kernel code TBs.  Now:
+
+  - tb_jmp_cache_clear_page_exact scans the page's group but nulls only the
+    entries whose recorded pc is on that page (entries of a pc on page P always
+    live in P's group); other pages keep their entries.
+  - the range-flush loops in tlb_banks_flush_range_locked use it per page.
+
+DSTATS-only diagnostics: clear counters now split full (clear_one), group
+(clear_range), exact calls/entries, and the sources of full clears.
+Linux guest, one exec run (1200 execs): entries emptied by clears 1.71M ->
+14K with the same 1545 full clears (901 bank switch, 600 live TLBI-by-ASID,
+44 tcg_flush); kernel jc-null 101K -> 92K, kernel helper-lookups 460.6K ->
+456.4K.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c      | 12 ++++++--
+ accel/tcg/cputlb.c        | 65 +++++++++++++++++++++++++++++++++------
+ accel/tcg/tb-jmp-cache.h  |  9 +-----
+ accel/tcg/translate-all.c |  5 +++
+ 4 files changed, 70 insertions(+), 21 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 08e754d..45651ee 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -246,7 +246,7 @@ static int macl_dstats_on = -1;
+ uint64_t macl_ds_kind[4];           /* dispatch_miss calls by kind (macl-dispatch.c) */
+ bool macl_ds_kind_on;
+ bool macl_jcstat_on;
+-uint64_t macl_jcstat[4];
++uint64_t macl_jcstat[12];
+ 
+ static void macl_ds_insn_print(void);
+ static uint64_t macl_ds_irqbit[32];
+@@ -281,8 +281,14 @@ static void macl_dstats_print(void)
+             " %12" PRIu64 " (direct,br/blr,ret,other)\n",
+             macl_ds_kind[0], macl_ds_kind[1], macl_ds_kind[2], macl_ds_kind[3]);
+     fprintf(stderr, "MACL dstats: jc clears: one %" PRIu64 " range %" PRIu64 " regions %" PRIu64
+-            " entries %" PRIu64 "\n",
+-            macl_jcstat[0], macl_jcstat[1], macl_jcstat[2], macl_jcstat[3]);
++            " entries %" PRIu64 " exact-calls %" PRIu64 " exact-entries %" PRIu64 "\n",
++            macl_jcstat[0], macl_jcstat[1], macl_jcstat[2], macl_jcstat[3],
++            macl_jcstat[4], macl_jcstat[5]);
++    fprintf(stderr, "MACL dstats: jc clear sources: tcg_flush %" PRIu64 " bank-switch %" PRIu64
++            " flush-mmuidx %" PRIu64 " flush-all %" PRIu64 " live-clear %" PRIu64
++            " tb-flush %" PRIu64 "\n",
++            macl_jcstat[6], macl_jcstat[7], macl_jcstat[8], macl_jcstat[9],
++            macl_jcstat[10], macl_jcstat[11]);
+     macl_ds_insn_print();
+     for (int b = 0; b < 32; b++) {
+         if (macl_ds_irqbit[b]) {
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 3df1d14..eaaa032 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -164,18 +164,50 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
+     desc->window_max_entries = max_entries;
+ }
+ 
++/*
++ * Empty the entries of @jc whose pc is on @page (page aligned).  Every entry for a pc on
++ * @page lives in that page's own group (the index's high part), so scanning the group finds
++ * them all; entries of other pages that hash to the same group are kept.  Clearing the whole
++ * group instead (tb_jmp_cache_clear_range) lost hot kernel TBs on every TTBR1 data-page TLBI
++ * range flush: one 4K page's unmap evicted 512 kernel code entries.
++ */
++static void tb_jmp_cache_clear_page_exact(CPUJumpCache *jc, vaddr page)
++{
++    uint32_t i0 = tb_jmp_cache_page_index(jc, page);
++    uint32_t end0 = i0 + tb_jmp_cache_page_size(jc);
++    int r0 = i0 >> jc->region_shift, r1 = (end0 - 1) >> jc->region_shift;
++
++    if (unlikely(macl_jcstat_on)) {
++        macl_jcstat[4]++;
++    }
++    for (int r = r0; r <= r1; r++) {
++        uint32_t lo, hi;
++
++        if (!(qatomic_read(&jc->dirty[r / 64]) & (1ull << (r % 64)))) {
++            continue;
++        }
++        lo = MAX(i0, (uint32_t)r << jc->region_shift);
++        hi = MIN(end0, ((uint32_t)r + 1) << jc->region_shift);
++        for (uint32_t k = lo; k < hi; k++) {
++            if ((qatomic_read(&jc->array[k].pc) & TARGET_PAGE_MASK) == page) {
++                qatomic_set(&jc->array[k].tb, NULL);
++                if (unlikely(macl_jcstat_on)) {
++                    macl_jcstat[5]++;
++                }
++            }
++        }
++    }
++}
++
+ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+ {
+     CPUJumpCache *jc = cpu->tb_jmp_cache;
+-    int i, i0;
+ 
+     if (unlikely(!jc)) {
+         return;
+     }
+     jc = tb_jmp_cache_for(jc, page_addr);
+-
+-    i0 = tb_jmp_cache_page_index(jc, page_addr);
+-    tb_jmp_cache_clear_range(jc, i0, tb_jmp_cache_page_size(jc));
++    tb_jmp_cache_clear_page_exact(jc, page_addr & TARGET_PAGE_MASK);
+ }
+ 
+ /**
+@@ -609,14 +641,12 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+             vaddr end = (a0 + l0 + ((vaddr)1 << jsb) - 1) & -((vaddr)1 << jsb);
+             for (vaddr pg = a - TARGET_PAGE_SIZE; pg != end; pg += TARGET_PAGE_SIZE) {
+                 CPUJumpCache *bjc = tb_jmp_cache_for(b->jc, pg);
+-                unsigned i0;
+ 
+                 if (bjc != b->jc && !b->jc->kjc_own) {
+                     ksb = MAX(ksb, jsb);
+                     continue;
+                 }
+-                i0 = tb_jmp_cache_page_index(bjc, pg);
+-                tb_jmp_cache_clear_range(bjc, i0, tb_jmp_cache_page_size(bjc));
++                tb_jmp_cache_clear_page_exact(bjc, pg);
+             }
+         }
+     }
+@@ -626,13 +656,11 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+         vaddr end = (addr + len + ((vaddr)1 << ksb) - 1) & -((vaddr)1 << ksb);
+         for (vaddr pg = a - TARGET_PAGE_SIZE; pg != end; pg += TARGET_PAGE_SIZE) {
+             CPUJumpCache *bjc = tb_jmp_cache_for(cpu->tb_jmp_cache, pg);
+-            unsigned i0;
+ 
+             if (bjc != kjc) {
+                 continue;
+             }
+-            i0 = tb_jmp_cache_page_index(bjc, pg);
+-            tb_jmp_cache_clear_range(bjc, i0, tb_jmp_cache_page_size(bjc));
++            tb_jmp_cache_clear_page_exact(bjc, pg);
+         }
+     }
+ }
+@@ -645,6 +673,9 @@ bool tlb_banks_flush_jmp_cache(CPUState *cpu)
+     if (!B) {
+         return false;
+     }
++    if (unlikely(macl_jcstat_on)) {
++        macl_jcstat[6]++;
++    }
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+     for (int i = 0; i < B->n; i++) {
+         if (i != B->cur && B->b[i].asid >= 0) {
+@@ -791,6 +822,9 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+     nb->notdirty_pending = false;
+     uint64_t tj = tlbprof_t();
+     if (nb->jc_stale) {
++        if (unlikely(macl_jcstat_on)) {
++            macl_jcstat[7]++;
++        }
+         tb_jmp_cache_clear(nb->jc);
+         nb->jc_stale = false;
+     }
+@@ -1091,6 +1125,14 @@ static void tlb_ramcache_clear(CPUState *cpu);
+ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ {
+     MMUIdxMap asked = data.host_int;
++    extern uint64_t macl_jcstat[12];
++
++    if (unlikely(macl_jcstat_on)) {
++        macl_jcstat[8]++;
++        if (asked == ALL_MMUIDX_BITS) {
++            macl_jcstat[9]++;
++        }
++    }
+     MMUIdxMap all_dirty, work, to_clean;
+     int64_t now = get_clock_realtime();
+ 
+@@ -1674,6 +1716,9 @@ static void tlb_jmp_cache_clear_live(CPUState *cpu, bool user_only)
+     if (!jc) {
+         return;
+     }
++    if (unlikely(macl_jcstat_on)) {
++        macl_jcstat[10]++;
++    }
+     if (!user_only || jc->kjc != jc) {
+         tb_jmp_cache_clear_one(jc);
+     } else {
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index 579f3ff..a35d81c 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -134,7 +134,7 @@ static inline void tb_jmp_cache_set(CPUJumpCache *jc, uint32_t h, vaddr pc,
+  * calls, regions visited, entries emptied.
+  */
+ extern bool macl_jcstat_on;
+-extern uint64_t macl_jcstat[4];
++extern uint64_t macl_jcstat[12];    /* see cpu-exec.c macl_dstats_print */
+ 
+ static inline void tb_jmp_cache_clear_one(CPUJumpCache *jc)
+ {
+@@ -180,13 +180,6 @@ static inline void tb_jmp_cache_clear_range(CPUJumpCache *jc, uint32_t i0, uint3
+     }
+ }
+ 
+-/*
+- * DSTATS-only clear statistics: calls of each clear, regions visited, entries emptied.
+- * Set by cpu-exec.c when QEMU_MACL_DSTATS=1; counters live there.
+- */
+-extern bool macl_jcstat_on;
+-extern uint64_t macl_jcstat[4];     /* clear_one, clear_range, regions, entries */
+-
+ /* Clear @jc, and its kernel cache if that is @jc's own. */
+ static inline void tb_jmp_cache_clear(CPUJumpCache *jc)
+ {
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index cbf278b..016de18 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -637,7 +637,12 @@ bool tlb_banks_flush_jmp_cache(CPUState *cpu);
+ void tcg_flush_jmp_cache(CPUState *cpu)
+ {
+     CPUJumpCache *jc = cpu->tb_jmp_cache;
++    extern bool macl_jcstat_on;
++    extern uint64_t macl_jcstat[12];
+ 
++    if (unlikely(macl_jcstat_on)) {
++        macl_jcstat[11]++;
++    }
+     if (jc && tlb_banks_flush_jmp_cache(cpu)) {
+         return;
+     }
+-- 
+2.56.1
+

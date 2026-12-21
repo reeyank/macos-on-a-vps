@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:00:46 +0000
+Subject: [PATCH 182/225] macl/mem: no TBI clean in system mode, as TCG's
+ clean_data_tbi
+
+TCG passes the tagged address to the softmmu TLB and helpers in system mode
+(clean_data_tbi is a plain move there): TLB entries are per tagged VA and TLBI
+by VA flushes them with the top byte ignored.  The tier cleaned the address
+before the probe, which cost 2 (TBI 3) or 4 (TBI 1/2) host instructions per
+access and reported the untagged address on faults and watchpoints.  Pass it
+through unchanged; user mode keeps the clean.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 53 ++++++++++++++++++----------------
+ 1 file changed, 28 insertions(+), 25 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index 359e947..e0feded 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -45,29 +45,6 @@ typedef struct MemAcc {
+     bool sign, ext64;
+ } MemAcc;
+ 
+-/* Clean the address in RAX as gen_top_byte_ignore does.  EFLAGS are dead here. */
+-static void clean_tbi(MaclCtx *c)
+-{
+-    int tbi = c->dc.tbid;
+-
+-    if (tbi == 0) {
+-        return;
+-    }
+-    if (tbi == 3 && regime_has_2_ranges(c->dc.mmu_idx)) {
+-        x_shift_ri(c, XS_SHL, 1, HR_RAX, 8);
+-        x_shift_ri(c, XS_SAR, 1, HR_RAX, 8);
+-        return;
+-    }
+-    x_mov_rr(c, 1, HR_RCX, HR_RAX);
+-    x_shift_ri(c, XS_SHL, 1, HR_RCX, 8);
+-    x_shift_ri(c, XS_SAR, 1, HR_RCX, 8);
+-    if (tbi == 3) {
+-        x_mov_rr(c, 1, HR_RAX, HR_RCX);
+-    } else {
+-        x_alu_rr(c, tbi == 1 ? XA_AND : XA_OR, 1, HR_RAX, HR_RCX);
+-    }
+-}
+-
+ #ifndef CONFIG_USER_ONLY
+ int macl_mem_index(MaclCtx *c, bool unpriv)
+ {
+@@ -368,7 +345,11 @@ bool macl_mem_block_end(MaclCtx *c, int n_insns)
+ 
+ /* ---- the inline part ---- */
+ 
+-/* Common entry: flags out of EFLAGS, TBI, default mmu index. */
++/*
++ * Common entry: flags out of EFLAGS, default mmu index.  No TBI clean: as TCG's clean_data_tbi in
++ * system mode, the tagged address goes to the TLB (entries are per tagged VA; TLBI by VA flushes them
++ * with the top byte ignored) and to the helpers, so fault and watchpoint addresses keep the tag.
++ */
+ static void acc_begin(MaclCtx *c, MemAcc *a, int kind, MemOp mop, int memidx)
+ {
+     memset(a, 0, sizeof(*a));
+@@ -377,7 +358,6 @@ static void acc_begin(MaclCtx *c, MemAcc *a, int kind, MemOp mop, int memidx)
+     a->memidx = memidx < 0 ? macl_mem_index(c, false) : memidx;
+     a->r1 = a->r2 = -1;
+     macl_flags_clobber(c);
+-    clean_tbi(c);
+ }
+ 
+ static bool use_stub(MaclCtx *c)
+@@ -734,6 +714,29 @@ static void user_spill(MaclCtx *c)
+     c->st.dirty = 0;
+ }
+ 
++/* Clean the address in RAX as gen_top_byte_ignore does (user mode only, as clean_data_tbi).  EFLAGS are dead here. */
++static void clean_tbi(MaclCtx *c)
++{
++    int tbi = c->dc.tbid;
++
++    if (tbi == 0) {
++        return;
++    }
++    if (tbi == 3 && regime_has_2_ranges(c->dc.mmu_idx)) {
++        x_shift_ri(c, XS_SHL, 1, HR_RAX, 8);
++        x_shift_ri(c, XS_SAR, 1, HR_RAX, 8);
++        return;
++    }
++    x_mov_rr(c, 1, HR_RCX, HR_RAX);
++    x_shift_ri(c, XS_SHL, 1, HR_RCX, 8);
++    x_shift_ri(c, XS_SAR, 1, HR_RCX, 8);
++    if (tbi == 3) {
++        x_mov_rr(c, 1, HR_RAX, HR_RCX);
++    } else {
++        x_alu_rr(c, tbi == 1 ? XA_AND : XA_OR, 1, HR_RAX, HR_RCX);
++    }
++}
++
+ static void macl_user_unaligned(CPUARMState *env, uint64_t addr, uint32_t type, uintptr_t ra)
+ {
+     cpu_loop_exit_sigbus(env_cpu(env), addr, type, ra);
+-- 
+2.56.1
+

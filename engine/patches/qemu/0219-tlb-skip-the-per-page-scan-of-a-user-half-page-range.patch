@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:06:55 +0000
+Subject: [PATCH 219/225] tlb: skip the per-page scan of a user-half page/range
+ invalidation when the non-global summary has no bit in its slots
+
+A user-half (TTBR0) page or range invalidation on a table without a
+TTBR0-half global entry can only match non-global entries, and the
+non-global summary already records which slots hold one; when none of
+the bits of the slots the pages hash to is set, the per-page scan of
+the table finds nothing.  The skip is checked against the loop with
+QEMU_TLB_NGZERO=2 (runs both and aborts on a difference); QEMU_TLB_NGZERO=0
+turns it off.  Range flush live scan 2380 -> 1634 cyc per range;
+16K Linux smp4: churn 757/886 -> 605/827 ms, exec 947/1116 -> 921/1075.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 132 +++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 117 insertions(+), 15 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 559be75..281d69c 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -410,7 +410,7 @@ uint64_t tlbstat_fill[16], tlbstat_fullflush[16], tlbstat_lpflush, tlbstat_range
+ extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+ extern uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_nosync, tlbstat_syncwait;
+-extern uint64_t tlbstat_ngrange, tlbstat_rskip, tlbstat_bkeep;
++extern uint64_t tlbstat_ngrange, tlbstat_rskip, tlbstat_bkeep, tlbstat_ngzero;
+ /*
+  * Filled in by the arm page-table walker (strong definitions in target/arm/ptw.c); zero for
+  * other targets, so generic cputlb.c links into every softmmu target.
+@@ -475,7 +475,7 @@ static void tlb_fsrc_print(int secs);
+ static void *tlbstat_thread(void *arg)
+ {
+     int secs = (intptr_t)arg;
+-    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0, pns = 0, psw = 0, pbnd = 0, pngr = 0, prsk = 0, pbk = 0;
++    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0, pns = 0, psw = 0, pbnd = 0, pngr = 0, prsk = 0, pbk = 0, pngz = 0;
+     for (;;) {
+         char buf[1024]; int n = 0;
+         sleep(secs);
+@@ -494,13 +494,13 @@ static void *tlbstat_thread(void *arg)
+ #define D(x, p) ({ uint64_t _v = qatomic_read(&x); uint64_t _d = _v - p; p = _v; (unsigned long)_d; })
+         n += snprintf(buf + n, sizeof(buf) - n,
+                       " | lp %lu range %lu page %lu victim %lu synced %lu asid %lu rdirty %lu bank sw %lu hit %lu stale %lu"
+-                       " skip %lu notdirty %lu | asidflush %lu ngdrop %lu gshare %lu | nosync %lu wait %lu | ngrange %lu rskip %lu bkeep %lu\n",
++                       " skip %lu notdirty %lu | asidflush %lu ngdrop %lu gshare %lu | nosync %lu wait %lu | ngrange %lu rskip %lu bkeep %lu ngzero %lu\n",
+                       D(tlbstat_lpflush, plp), D(tlbstat_rangeflush, prf), D(tlbstat_pageflush, ppg),
+                       D(tlbstat_victim, pv), D(tlbstat_synced, ps), D(tlbstat_asid, pa), D(tlbstat_resetdirty, prd),
+                       D(tlbstat_bswitch, pbs), D(tlbstat_bhit, pbh), D(tlbstat_bstale, pbst),
+                       D(tlbstat_bskip, pbsk), D(tlbstat_bnotdirty, pbnd), D(tlbstat_asidflush, paf), D(tlbstat_ngdrop, png), D(tlbstat_gshare, pgs),
+                       D(tlbstat_nosync, pns), D(tlbstat_syncwait, psw),
+-                      D(tlbstat_ngrange, pngr), D(tlbstat_rskip, prsk), D(tlbstat_bkeep, pbk));
++                      D(tlbstat_ngrange, pngr), D(tlbstat_rskip, prsk), D(tlbstat_bkeep, pbk), D(tlbstat_ngzero, pngz));
+         fputs(buf, stderr);
+         tlbprof_print(secs);
+         tlb_fsrc_print(secs);
+@@ -644,7 +644,7 @@ static int asid_banks = -1;
+ uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+ uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_kjc_split;
+-uint64_t tlbstat_ngrange, tlbstat_rskip, tlbstat_bkeep;
++uint64_t tlbstat_ngrange, tlbstat_rskip, tlbstat_bkeep, tlbstat_ngzero;
+ 
+ int tlb_asid_banks(void)
+ {
+@@ -1726,6 +1726,90 @@ static bool tlb_range_is_user(vaddr addr, vaddr len)
+            addr + len > addr;
+ }
+ 
++/*
++ * QEMU_TLB_NGZERO=0 turns off the non-global summary skip in the per-page
++ * range and page invalidation paths; 2 runs the skipped page loop too and
++ * aborts if it would have cleared an entry (a check for the invariant).
++ */
++static int tlb_ngzero_on(void)
++{
++    static int on = -1;
++
++    if (unlikely(on < 0)) {
++        const char *e = getenv("QEMU_TLB_NGZERO");
++
++        on = e ? atoi(e) : 1;
++    }
++    return on;
++}
++
++/* True when no bit of the non-global summary is set in [i, i + cnt). */
++static bool tlb_ng_window_empty(const uint64_t *bits, size_t i, size_t cnt)
++{
++    while (cnt) {
++        size_t off = i & 63, take = MIN(cnt, (size_t)64 - off), w = i >> 6;
++        uint64_t m = (take == 64 ? ~(uint64_t)0 : ((uint64_t)1 << take) - 1) << off;
++
++        if (bits[w] & m) {
++            return false;
++        }
++        i += take;
++        cnt -= take;
++    }
++    return true;
++}
++
++/*
++ * A user-half (TTBR0) page or range invalidation on a table that holds no
++ * TTBR0-half global entry can only match non-global entries, and the
++ * non-global summary says which slots hold one.  When none of the bits of
++ * the slots the pages of [addr, addr + len) hash to is set, the per-page
++ * scan of the table would find nothing.
++ */
++static bool tlb_range_ng_empty(CPUTLBDesc *d, CPUTLBDescFast *f,
++                               vaddr addr, vaddr len)
++{
++    const uint64_t *bits = tlb_ng_bits(f);
++    size_t n = tlb_n_entries(f), np, i0;
++
++    if (d->user_global || !tlb_range_is_user(addr, len) || len == 0 ||
++        (len & (TARGET_PAGE_SIZE - 1)) || n < 64 || (n & (n - 1))) {
++        return false;
++    }
++    np = len >> TARGET_PAGE_BITS;
++    if (np >= n) {
++        for (size_t w = 0; w < n / 64; w++) {
++            if (bits[w]) {
++                return false;
++            }
++        }
++        return true;
++    }
++    i0 = (addr >> TARGET_PAGE_BITS) & (n - 1);
++    if (i0 + np <= n) {
++        return tlb_ng_window_empty(bits, i0, np);
++    }
++    return tlb_ng_window_empty(bits, i0, n - i0) &&
++           tlb_ng_window_empty(bits, 0, i0 + np - n);
++}
++
++/* The per-page table scan of tlb_flush_range_locked; returns cleared. */
++static int tlb_flush_range_pages_locked(CPUState *cpu, int midx, vaddr addr,
++                                        vaddr len, vaddr mask)
++{
++    int c = 0;
++
++    for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
++        vaddr page = addr + i;
++
++        if (tlb_flush_entry_mask_locked(tlb_entry(cpu, midx, page), page, mask)) {
++            tlb_n_used_entries_dec(cpu, midx);
++            c++;
++        }
++    }
++    return c;
++}
++
+ static int tlb_table_range_clear_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
+                                         vaddr addr, vaddr len, vaddr mask)
+ {
+@@ -1833,15 +1917,30 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+             base = page & -((vaddr)1 << sb);
+             end = base + ((vaddr)1 << sb);
+         }
++        for (int n = tlb_vtlb_range_clear_mask_locked(&cpu->neg.tlb.d[midx], base,
++                                                      end - base, -1); n--; ) {
++            tlb_n_used_entries_dec(cpu, midx);
++        }
++        if (tlb_fix() && tlb_ngzero_on() && tlb_range_ng_empty(&cpu->neg.tlb.d[midx],
++                                            cpu_tlb_fast(cpu, midx),
++                                            base, end - base)) {
++            if (tlb_ngzero_on() == 2) {
++                for (page = base; page < end; page += TARGET_PAGE_SIZE) {
++                    if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
++                        fprintf(stderr, "ngzero page mismatch: %lx midx %d\n",
++                                (unsigned long)page, midx);
++                        abort();
++                    }
++                }
++            }
++            TLBSTAT(tlbstat_ngzero);
++            return;
++        }
+         for (page = base; page < end; page += TARGET_PAGE_SIZE) {
+             if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
+                 tlb_n_used_entries_dec(cpu, midx);
+             }
+         }
+-        for (int n = tlb_vtlb_range_clear_mask_locked(&cpu->neg.tlb.d[midx], base,
+-                                                      end - base, -1); n--; ) {
+-            tlb_n_used_entries_dec(cpu, midx);
+-        }
+     }
+ }
+ 
+@@ -2060,14 +2159,17 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+                                                   len, mask); n--; ) {
+         tlb_n_used_entries_dec(cpu, midx);
+     }
+-    for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
+-        vaddr page = addr + i;
+-        CPUTLBEntry *entry = tlb_entry(cpu, midx, page);
+-
+-        if (tlb_flush_entry_mask_locked(entry, page, mask)) {
+-            tlb_n_used_entries_dec(cpu, midx);
++    if (tlb_fix() && tlb_ngzero_on() && tlb_range_ng_empty(d, f, addr, len)) {
++        if (tlb_ngzero_on() == 2 &&
++            tlb_flush_range_pages_locked(cpu, midx, addr, len, mask)) {
++            fprintf(stderr, "ngzero range mismatch: %lx+%lx midx %d\n",
++                    (unsigned long)addr, (unsigned long)len, midx);
++            abort();
+         }
++        TLBSTAT(tlbstat_ngzero);
++        return;
+     }
++    tlb_flush_range_pages_locked(cpu, midx, addr, len, mask);
+ }
+ 
+ typedef struct {
+-- 
+2.56.1
+

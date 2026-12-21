@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:26:42 +0000
+Subject: [PATCH 201/225] tlb: ranges larger than a table are cleared by one
+ pass over it instead of a full flush
+
+A page/range invalidation whose range has more pages than the table has
+slots (any VA half, any table with TTBR0-half globals) used to flush the
+whole live table, dropping every kernel entry with it, and to retire an
+inactive bank outright.  It now tests every slot once against the range
+(the same predicate as the victim range clear), keeping everything
+outside it; the non-global-summary walk still serves TTBR0-half ranges of
+tables without TTBR0-half globals.  'ngrange' counts both.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 72 +++++++++++++++++++++++++++++++---------------
+ 1 file changed, 49 insertions(+), 23 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 2d7dc98..8ff767c 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -594,9 +594,10 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+ 
+ static bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry, vaddr page, vaddr mask);
+ static bool tlb_range_is_user(vaddr addr, vaddr len);
++static bool tlb_range_scan_wins(CPUTLBDesc *d, CPUTLBDescFast *f, vaddr addr, vaddr len);
+ static vaddr tlb_entry_page(const CPUTLBEntry *te);
+-static int tlb_table_range_clear_ng_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
+-                                           vaddr addr, vaddr len, vaddr mask);
++static int tlb_table_range_clear_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
++                                        vaddr addr, vaddr len, vaddr mask);
+ static int tlb_vtlb_range_clear_mask_locked(CPUTLBDesc *d, vaddr addr, vaddr len, vaddr mask);
+ /*
+  * host-mmu QEMU_ASID_BANKS=<n>: ASID-tagged softmmu TLB.  Instead of flushing
+@@ -739,10 +740,8 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+                 end = (end + ((vaddr)1 << d->small_bits) - 1) & -((vaddr)1 << d->small_bits);
+                 l = end - a;
+             }
+-            if (!d->user_global && tlb_range_is_user(a, l) &&
+-                (l >> TARGET_PAGE_BITS) > (tlb_n_entries(f) >> 4) &&
+-                ((a + l - 1) & d->large_page_mask) != d->large_page_addr) {
+-                int n = tlb_table_range_clear_ng_locked(d, f, a, l, mask);
++            if (tlb_range_scan_wins(d, f, a, l)) {
++                int n = tlb_table_range_clear_locked(d, f, a, l, mask);
+ 
+                 if (n >= 0) {
+                     TLBSTAT(tlbstat_ngrange);
+@@ -1614,14 +1613,17 @@ static int tlb_vtlb_range_clear_mask_locked(CPUTLBDesc *d, vaddr addr,
+ 
+ 
+ /*
+- * Range invalidation of a whole table through its non-global summary.
+- * Valid only when every entry that can match is non-global: the range lies
+- * in the TTBR0 half and the table holds no TTBR0-half global entry
+- * (!user_global), so the candidates are exactly the slots the ng bitmap
+- * marks.  A munmap/exec teardown range of thousands of pages then costs
+- * O(user entries) instead of a per-page loop or a full flush (which also
+- * dropped the kernel entries of the table).  Returns the number of main
+- * entries cleared, or -1 (nothing done) when @mask is not a low-bit window.
++ * Range invalidation of a whole table in one pass over its slots, for
++ * ranges with more pages than a per-page loop would want to visit.  When
++ * every entry that can match is non-global (the range lies in the TTBR0
++ * half and the table holds no TTBR0-half global entry, !user_global), the
++ * candidates are exactly the slots the ng summary marks: a munmap/exec
++ * teardown range then costs O(user entries).  Otherwise every slot is
++ * tested, which is still cheaper than a full flush of a table holding a
++ * working set (the old path for ranges larger than the table dropped the
++ * kernel entries too, and refilled them by walks).  Returns the number of
++ * main entries cleared, or -1 (nothing done) when @mask is not a low-bit
++ * window.
+  */
+ static bool tlb_range_is_user(vaddr addr, vaddr len)
+ {
+@@ -1629,11 +1631,12 @@ static bool tlb_range_is_user(vaddr addr, vaddr len)
+            addr + len > addr;
+ }
+ 
+-static int tlb_table_range_clear_ng_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
+-                                           vaddr addr, vaddr len, vaddr mask)
++static int tlb_table_range_clear_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
++                                        vaddr addr, vaddr len, vaddr mask)
+ {
+     size_t n = tlb_n_entries(f), nw = tlb_wr_words(n);
+     uint64_t *bits = tlb_ng_bits(f);
++    bool ng = !d->user_global && tlb_range_is_user(addr, len);
+     vaddr base, em;
+     int r = 0;
+ 
+@@ -1649,7 +1652,7 @@ static int tlb_table_range_clear_ng_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
+     } else {
+         return -1;
+     }
+-    if (unlikely(ng_check_on)) {
++    if (unlikely(ng_check_on) && ng) {
+         for (size_t i = 0; i < n; i++) {
+             if (!tlb_entry_is_empty(&f->table[i]) && !d->fulltlb[i].global &&
+                 !(bits[i >> 6] & (1ull << (i & 63)))) {
+@@ -1664,7 +1667,7 @@ static int tlb_table_range_clear_ng_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
+         }
+     }
+     for (size_t w = 0; w < nw; w++) {
+-        uint64_t m = bits[w];
++        uint64_t m = ng ? bits[w] : (n - w * 64 >= 64 ? ~0ull : (1ull << (n - w * 64)) - 1);
+ 
+         while (m) {
+             size_t i = w * 64 + ctz64(m);
+@@ -1672,6 +1675,9 @@ static int tlb_table_range_clear_ng_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
+             uint64_t q;
+ 
+             m &= m - 1;
++            if (!ng && tlb_entry_is_empty(te)) {
++                continue;
++            }
+             q = te->addr_read & em;
+             if ((vaddr)(q - base) < len && !(q & (TARGET_PAGE_SIZE - 1))) {
+                 goto hit;
+@@ -1686,13 +1692,35 @@ static int tlb_table_range_clear_ng_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
+             }
+         hit:
+             memset(te, -1, sizeof(*te));
+-            bits[w] &= ~(1ull << (i & 63));
++            if (ng) {
++                bits[w] &= ~(1ull << (i & 63));
++            }
+             r++;
+         }
+     }
+     return r;
+ }
+ 
++/*
++ * Should a range of @len bytes go through tlb_table_range_clear_locked?
++ * The bitmap walk costs about n/64 words plus the user entries, the full
++ * walk n slots; the per-page loop costs one slot per page.
++ */
++static bool tlb_range_scan_wins(CPUTLBDesc *d, CPUTLBDescFast *f,
++                                vaddr addr, vaddr len)
++{
++    size_t n = tlb_n_entries(f);
++    uint64_t pages = len >> TARGET_PAGE_BITS;
++
++    if (((addr + len - 1) & d->large_page_mask) == d->large_page_addr) {
++        return false;
++    }
++    if (!d->user_global && tlb_range_is_user(addr, len)) {
++        return pages > (n >> 4);
++    }
++    return pages > n;
++}
++
+ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+ {
+     vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
+@@ -1895,10 +1923,8 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+             len = end - addr;
+         }
+     }
+-    if (tlb_fix() && !d->user_global && tlb_range_is_user(addr, len) &&
+-        (len >> TARGET_PAGE_BITS) > (tlb_n_entries(f) >> 4) &&
+-        ((addr + len - 1) & d->large_page_mask) != d->large_page_addr) {
+-        int n = tlb_table_range_clear_ng_locked(d, f, addr, len, mask);
++    if (tlb_fix() && tlb_range_scan_wins(d, f, addr, len)) {
++        int n = tlb_table_range_clear_locked(d, f, addr, len, mask);
+ 
+         if (n >= 0) {
+             TLBSTAT(tlbstat_ngrange);
+-- 
+2.56.1
+

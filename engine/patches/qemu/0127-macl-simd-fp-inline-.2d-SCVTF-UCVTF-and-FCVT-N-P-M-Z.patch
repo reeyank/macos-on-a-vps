@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:21:20 +0000
+Subject: [PATCH 127/225] macl simd-fp: inline .2d SCVTF/UCVTF and
+ FCVT{N,P,M,Z,A}{S,U} through per-lane GPR conversions
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 78 ++++++++++++++++++++++++++++---
+ 1 file changed, 71 insertions(+), 7 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index 88b4080..baeac78 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -1326,10 +1326,10 @@ static bool do_gvec_op2_ah_fpst(DisasContext *s, MemOp esz, bool is_q, int rd, i
+ FN3(f_scvtf_v, gvec_vcvt_sh, gvec_vcvt_sf, gvec_vcvt_sd)
+ static bool do_scvtf_vi(DisasContext *s, arg_qrr_e *a)
+ {
+-    if (a->esz == MO_32 && !s->fpcr_ah) {
++    if ((a->esz == MO_32 || (a->esz == MO_64 && a->q)) && !s->fpcr_ah) {
+         if (fp_access_check(s)) {
+             emit_vun_fast(mc(s), VU_SCVTF, 0, a->esz, a->q, a->rd, a->rn, NULL, 0, NULL,
+-                          f_scvtf_v[MO_32 - 1], 0);
++                          f_scvtf_v[a->esz - 1], 0);
+         }
+         return true;
+     }
+@@ -1340,10 +1340,10 @@ TRANS(SCVTF_vf, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, a->shift, f_scvtf_
+ FN3(f_ucvtf_v, gvec_vcvt_uh, gvec_vcvt_uf, gvec_vcvt_ud)
+ static bool do_ucvtf_vi(DisasContext *s, arg_qrr_e *a)
+ {
+-    if (a->esz == MO_32 && !s->fpcr_ah) {
++    if ((a->esz == MO_32 || (a->esz == MO_64 && a->q)) && !s->fpcr_ah) {
+         if (fp_access_check(s)) {
+             emit_vun_fast(mc(s), VU_UCVTF, 0, a->esz, a->q, a->rd, a->rn, NULL, 0, NULL,
+-                          f_ucvtf_v[MO_32 - 1], 0);
++                          f_ucvtf_v[a->esz - 1], 0);
+         }
+         return true;
+     }
+@@ -1365,11 +1365,11 @@ static bool do_fcvt_vi(DisasContext *s, arg_qrr_e *a, int frm, int imm, bool uns
+ {
+     MFn * const *fns = uns ? f_fcvt_u_vi : f_fcvt_s_vi;
+ 
+-    if (a->esz == MO_32 && !s->fpcr_ah) {
++    if ((a->esz == MO_32 || (a->esz == MO_64 && a->q)) && !s->fpcr_ah) {
+         if (fp_access_check(s)) {
+             int op = imm < 0 ? (uns ? VU_FCVTAU : VU_FCVTAS) : (uns ? VU_FCVTU : VU_FCVTS);
+             emit_vun_fast(mc(s), op, imm < 0 ? 0 : imm, a->esz, a->q, a->rd, a->rn, NULL, 0, NULL,
+-                          fns[MO_32 - 1], frm);
++                          fns[a->esz - 1], frm);
+         }
+         return true;
+     }
+@@ -2448,6 +2448,63 @@ static void emit_frinta(MaclCtx *c, int dbl, int xs)
+  *  Inexact when the rounded value differs from the input;  SCVTF/UCVTF (s): Inexact when the
+  *  conversion does not round-trip.
+  */
++
++/*
++ * .2d conversions through GPRs (AVX2 has no 64-bit int <-> double vector forms).
++ * SCVTF/UCVTF: vcvtsi2sd per lane, Inexact when the value does not round-trip (UCVTF with the
++ * top bit set takes the helper).  FCVT*S/U: round (exact), cvttsd2si per lane; the invalid
++ * sentinel INT64_MIN and, unsigned, negative results take the helper; Inexact when rounded != x.
++ * Result in S0, Inexact lanes in ECX.
++ */
++static void emit_vcvt_d(MaclCtx *c, int op, int imm, int xn, int *j, int *nj)
++{
++    const int S0 = MACL_VC_S0, S1 = MACL_VC_S1;
++
++    if (op == VU_SCVTF || op == VU_UCVTF) {
++        x_vex_rr(c, 1, 1, 1, 0, 0x7e, xn, 0, HR_RAX);                 /* vmovq rax, xn */
++        x_vex_rr_imm8(c, 1, 3, 1, 0, 0x16, xn, 0, HR_RCX, 1);         /* vpextrq rcx, xn, 1 */
++        if (op == VU_UCVTF) {
++            x_mov_rr(c, 1, HR_RDX, HR_RAX);
++            x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RCX);
++            j[(*nj)++] = x_jcc(c, XC_S);
++        }
++        x_vex_rr(c, 3, 1, 1, 0, 0x2a, S0, S0, HR_RAX);                /* vcvtsi2sd */
++        x_vex_rr(c, 3, 1, 1, 0, 0x2a, S1, S1, HR_RCX);
++        x_vex_rr(c, 3, 1, 1, 0, 0x2c, HR_RDX, 0, S0);                 /* back */
++        x_alu_rr(c, XA_SUB, 1, HR_RAX, HR_RDX);
++        x_vex_rr(c, 3, 1, 1, 0, 0x2c, HR_RDX, 0, S1);
++        x_alu_rr(c, XA_SUB, 1, HR_RCX, HR_RDX);
++        x_alu_rr(c, XA_OR, 1, HR_RCX, HR_RAX);                        /* nonzero: inexact */
++        x_grp3(c, 3, 1, HR_RCX);                                      /* neg: CF = nonzero */
++        x_alu_rr(c, XA_SBB, 0, HR_RCX, HR_RCX);
++        x_v3(c, 1, 1, 0x14, S0, S0, S1);                              /* vunpcklpd */
++        return;
++    }
++    if (op == VU_FCVTAS || op == VU_FCVTAU) {
++        emit_frinta(c, 1, xn);
++    } else {
++        x_vex_rr_imm8(c, 1, 3, 0, 0, 0x09, S0, 0, xn, imm | 8);
++    }
++    x_v3(c, 1, 1, 0x15, S1, S0, S0);                                  /* upper lane */
++    x_vex_rr(c, 3, 1, 1, 0, 0x2c, HR_RAX, 0, S0);
++    x_vex_rr(c, 3, 1, 1, 0, 0x2c, HR_RCX, 0, S1);
++    x_mov_rr(c, 1, HR_RDX, HR_RAX);
++    x_alu_ri(c, XA_SUB, 1, HR_RDX, 1);
++    j[(*nj)++] = x_jcc(c, XC_O);                                      /* INT64_MIN: invalid */
++    x_mov_rr(c, 1, HR_RDX, HR_RCX);
++    x_alu_ri(c, XA_SUB, 1, HR_RDX, 1);
++    j[(*nj)++] = x_jcc(c, XC_O);
++    if (op == VU_FCVTU || op == VU_FCVTAU) {
++        x_mov_rr(c, 1, HR_RDX, HR_RAX);
++        x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RCX);
++        j[(*nj)++] = x_jcc(c, XC_S);                                  /* negative: saturates */
++    }
++    x_vcmp(c, 1, S1, S0, xn, 4);                                      /* Inexact lanes */
++    x_vex_rr(c, 1, 1, 1, 0, 0x6e, S0, 0, HR_RAX);                     /* vmovq S0, rax */
++    x_vex_rr_imm8(c, 1, 3, 1, 0, 0x22, S0, S0, HR_RCX, 1);            /* vpinsrq */
++    x_vmsk(c, 1, HR_RCX, S1);
++}
++
+ static void emit_vun_fast(MaclCtx *c, int op, int imm, int esz, bool q, int rd, int rn,
+                           void *rtfn, uint64_t pk, void *rthelper, MFn *gfn, int gdata)
+ {
+@@ -2455,7 +2512,7 @@ static void emit_vun_fast(MaclCtx *c, int op, int imm, int esz, bool q, int rd,
+     const int S0 = MACL_VC_S0, S1 = MACL_VC_S1, S2 = MACL_VC_S2;
+     const int32_t fpst_ofs = MOFF_FPST(FPST_A64);
+     const int lm = lanes_mask(dbl, q);
+-    int j[5], nj = 0, xn, xd;
++    int j[8], nj = 0, xn, xd;
+     bool inexact = false;
+     VSlow sl = { .gfn = gfn, .nvec = 2, .sv = { rd, rn }, .data = gdata, .oprsz = q ? 16 : 8,
+                  .ptr_ofs = fpst_ofs, .rtfn = rtfn, .pk = pk, .rth = rthelper };
+@@ -2465,7 +2522,14 @@ static void emit_vun_fast(MaclCtx *c, int op, int imm, int esz, bool q, int rd,
+     macl_slow_prep_lite(c);
+     emit_vfpcr_guard(c, j, &nj);
+     vk_base(c);
++    if (dbl && op >= VU_FCVTS) {
++        emit_vcvt_d(c, op, imm, xn, j, &nj);
++        inexact = true;
++        op = -1;
++    }
+     switch (op) {
++    case -1:
++        break;
+     case VU_FRINT:
+     case VU_FRINTX:
+     case VU_FRINTA:
+-- 
+2.56.1
+

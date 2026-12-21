@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:23:14 +0000
+Subject: [PATCH 161/225] macl/ldst: tighten LSE2 alignment check and hoist
+ exclusive spill
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-ldst.c | 37 ++++++++++++++++++++++++++++------
+ 1 file changed, 31 insertions(+), 6 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-ldst.c b/target/arm/tcg/macl/a64-ldst.c
+index 15d790c..5a2e5c4 100644
+--- a/target/arm/tcg/macl/a64-ldst.c
++++ b/target/arm/tcg/macl/a64-ldst.c
+@@ -107,13 +107,27 @@ static void emit_lse2_check(MaclCtx *c, int hn, int imm, bool is_write, MemOp mo
+     ColdSave s;
+     int j;
+ 
++    int size = memop_size(mop);
++
+     macl_flags_clobber(c);
+-    x_mov_rr(c, 0, HR_RCX, hn);
+-    x_alu_ri(c, XA_ADD, 0, HR_RCX, imm & 15);
+-    x_alu_ri(c, XA_AND, 0, HR_RCX, 15);
+-    x_alu_ri(c, XA_ADD, 0, HR_RCX, memop_size(mop));
+-    x_alu_ri(c, XA_CMP, 0, HR_RCX, 16);
+-    j = x_jcc(c, XC_BE);
++    if (size >= 16) {
++        if (imm & 15) {
++            x_mov_rr(c, 0, HR_RCX, hn);
++            x_alu_ri(c, XA_ADD, 0, HR_RCX, imm & 15);
++            x_test_ri(c, 0, HR_RCX, 15);
++        } else {
++            x_test_ri(c, 0, hn, 15);
++        }
++        j = x_jcc(c, XC_E);          /* aligned: jump over the cold fault helper */
++    } else {
++        x_mov_rr(c, 0, HR_RCX, hn);
++        if (imm & 15) {
++            x_alu_ri(c, XA_ADD, 0, HR_RCX, imm & 15);
++        }
++        x_alu_ri(c, XA_AND, 0, HR_RCX, 15);
++        x_alu_ri(c, XA_CMP, 0, HR_RCX, 16 - size);
++        j = x_jcc(c, XC_BE);         /* within 16 bytes: jump over the cold helper */
++    }
+     cold_begin(c, &s);
+     x_lea(c, 1, HR_RSI, hn, imm);
+     x_mov_rr(c, 1, HR_RDI, HR_ENV);
+@@ -646,6 +660,17 @@ static bool tr_store_exclusive(MaclCtx *c, int rs, int rt, int rt2, int rn, int
+     }
+     /* everything conditional below must leave the cache state as it is now */
+     macl_flags_clobber(c);
++#ifdef CONFIG_USER_ONLY
++    /* user-mode faults are precise SIGSEGV on the host access, so dirty guest registers must
++     * be in env before any access.  Spill unconditionally now (both the fail and success paths
++     * have env current, so the loop does not re-spill all four pinned registers per stxr). */
++    for (int g = 0; g < 32; g++) {
++        if (c->st.dirty & (1u << g)) {
++            x_st(c, 1, c->st.g2h[g], HR_ENV, MOFF_X(g));
++        }
++    }
++    c->st.dirty = 0;
++#endif
+     save = c->st;
+     mop = sz + pair;
+     if (mop == MO_128 || !c->dc.lse2) {
+-- 
+2.56.1
+

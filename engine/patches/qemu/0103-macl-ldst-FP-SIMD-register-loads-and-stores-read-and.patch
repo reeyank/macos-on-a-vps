@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:12:02 +0000
+Subject: [PATCH 103/225] macl ldst: FP/SIMD register loads and stores read and
+ write through the V-register cache
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-ldst.c | 73 +++++++++++++++++++++-------------
+ 1 file changed, 46 insertions(+), 27 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-ldst.c b/target/arm/tcg/macl/a64-ldst.c
+index 344853c..15d790c 100644
+--- a/target/arm/tcg/macl/a64-ldst.c
++++ b/target/arm/tcg/macl/a64-ldst.c
+@@ -16,6 +16,7 @@
+ #include "macl.h"
+ #include "helper.h"
+ #include "helper-a64.h"
++#include "macl-vcache.h"
+ 
+ #define MOFF_EXCL_ADDR ((int32_t)offsetof(CPUARMState, exclusive_addr))
+ #define MOFF_EXCL_VAL  ((int32_t)offsetof(CPUARMState, exclusive_val))
+@@ -56,10 +57,6 @@ static void x_sext32(MaclCtx *c, int size, int d, int s)
+     }
+ }
+ 
+-/* VEX.128 vmovdqu xmm <-> [base+disp], vpxor */
+-static void x_vld(MaclCtx *c, int xmm, int base, int32_t disp) { x_vex_rm(c, 2, 1, 0, 0, 0x6f, xmm, 0, base, disp); }
+-static void x_vst(MaclCtx *c, int xmm, int base, int32_t disp) { x_vex_rm(c, 2, 1, 0, 0, 0x7f, xmm, 0, base, disp); }
+-static void x_vzero(MaclCtx *c, int xmm) { x_vex_rr(c, 1, 1, 0, 0, 0xef, xmm, xmm, xmm); }
+ static void x_movq_rx(MaclCtx *c, int r, int xmm) { x_vex_rr(c, 1, 1, 1, 0, 0x7e, xmm, 0, r); }   /* vmovq r64, xmm */
+ static void x_movq_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 1, 0, 0x6e, xmm, 0, r); }   /* vmovq xmm, r64 */
+ static void x_vmov_xx(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 1, 0, 0, 0x6f, d, 0, s); }
+@@ -186,16 +183,24 @@ static void clean_tbi_rax(MaclCtx *c)
+ #endif
+ }
+ 
+-/* store XMM0 as the new value of V[rt] (load result already zero-extended to 128) */
+-static void write_vreg(MaclCtx *c, int rt)
++/*
++ * FP/SIMD register loads and stores go through the V-register cache (macl-vcache.h): a load lands
++ * in the XMM that caches V[rt] and is written through to env after the access completes (a fault
++ * leaves env untouched, exactly as TCG); a store reads the cached XMM.  macl_tr_ldst brackets every
++ * vector-register form with macl_vc_begin/end.
++ */
++static void vec_ld(MaclCtx *c, int rt, MemOp mop, int memidx)
+ {
+-    x_vst(c, 0, HR_ENV, MOFF_V(rt));
+-    if (c->dc.vl > 16) {
+-        x_vzero(c, 1);
+-        for (int o = 16; o < c->dc.vl; o += 16) {
+-            x_vst(c, 1, HR_ENV, MOFF_V(rt) + o);
+-        }
+-    }
++    int x = macl_vc_dst(c, rt);
++
++    macl_mem_ldv(c, x, mop, memidx);                /* zero-extended to 128 bits */
++    macl_vc_put(c, rt, x, true);
++}
++
++static void vec_st(MaclCtx *c, int rt, MemOp mop, int memidx)
++{
++    macl_mem_stv(c, macl_vc_get(c, rt), mop, memidx);
++    macl_vc_keep();
+ }
+ 
+ static void writeback(MaclCtx *c, int rn, int64_t off)
+@@ -228,11 +233,9 @@ static bool do_ldst_imm(MaclCtx *c, int rt, int rn, int64_t imm, int sz, bool is
+     if (vec) {
+         mop = finalize_memop_asimd(&c->dc, sz);
+         if (is_load) {
+-            macl_mem_ldv(c, 0, mop, memidx);
+-            write_vreg(c, rt);
++            vec_ld(c, rt, mop, memidx);
+         } else {
+-            x_vld(c, 0, HR_ENV, MOFF_V(rt));
+-            macl_mem_stv(c, 0, mop, memidx);
++            vec_st(c, rt, mop, memidx);
+         }
+     } else {
+         mop = finalize_memop(&c->dc, sz | (sign ? MO_SIGN : 0));
+@@ -283,11 +286,9 @@ static bool do_ldst_reg(MaclCtx *c, int rt, int rn, int rm, int opt, int shift,
+     if (vec) {
+         mop = finalize_memop_asimd(&c->dc, sz);
+         if (is_load) {
+-            macl_mem_ldv(c, 0, mop, -1);
+-            write_vreg(c, rt);
++            vec_ld(c, rt, mop, -1);
+         } else {
+-            x_vld(c, 0, HR_ENV, MOFF_V(rt));
+-            macl_mem_stv(c, 0, mop, -1);
++            vec_st(c, rt, mop, -1);
+         }
+         return true;
+     }
+@@ -381,8 +382,7 @@ static bool tr_ld_lit(MaclCtx *c)
+             return false;
+         }
+         x_mov_ri(c, HR_RAX, addr);
+-        macl_mem_ldv(c, 0, finalize_memop_asimd(&c->dc, opc + 2), -1);
+-        write_vreg(c, rt);
++        vec_ld(c, rt, finalize_memop_asimd(&c->dc, opc + 2), -1);
+         return true;
+     }
+     if (opc == 3) {
+@@ -439,11 +439,9 @@ static bool tr_ldst_pair(MaclCtx *c)
+             int r = i ? rt2 : rt;
+             x_lea(c, 1, HR_RAX, hn, (post ? 0 : off) + (i << sz));
+             if (is_load) {
+-                macl_mem_ldv(c, 0, mop, -1);
+-                write_vreg(c, r);
++                vec_ld(c, r, mop, -1);
+             } else {
+-                x_vld(c, 0, HR_ENV, MOFF_V(r));
+-                macl_mem_stv(c, 0, mop, -1);
++                vec_st(c, r, mop, -1);
+             }
+             hn = macl_rx(c, rn);
+         }
+@@ -1201,7 +1199,28 @@ static bool tr_mops(MaclCtx *c)
+ 
+ /* ----------------------------------------------------------------- entry */
+ 
++static bool tr_ldst_dispatch(MaclCtx *c);
++
++/*
++ * FP/SIMD register forms (bit 26 set in the literal, pair and single-register classes) take part
++ * in the V-register cache; every other form leaves it to a64-simd.c's gap rules.
++ */
+ bool macl_tr_ldst(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int cls = extract32(insn, 27, 3);
++    bool ok;
++
++    if (!extract32(insn, 26, 1) || cls == 1) {
++        return tr_ldst_dispatch(c);
++    }
++    macl_vc_begin(c);
++    ok = tr_ldst_dispatch(c);
++    macl_vc_end(c, ok);
++    return ok;
++}
++
++static bool tr_ldst_dispatch(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+ 
+-- 
+2.56.1
+

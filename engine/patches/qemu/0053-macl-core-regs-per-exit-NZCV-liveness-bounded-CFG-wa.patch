@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:55:05 +0000
+Subject: [PATCH 053/225] macl core-regs: per-exit NZCV liveness (bounded CFG
+ walk, taken/not-taken exits)
+
+flags_live_at follows direct branches within the page and proves NZCV dead when every path
+writes it before reading it; macl_exit_cc evaluates taken and not-taken separately and
+materialises env NZCV only on the path whose target needs it.  cmp/b.ne loops no longer
+write NZCV to env on the back-edge.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c     | 75 ++++++++++++++++++++++++-----
+ target/arm/tcg/macl/macl-dispatch.c | 30 +++++++++---
+ target/arm/tcg/macl/macl.h          |  1 +
+ 3 files changed, 88 insertions(+), 18 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 4df06c8..ed3af77 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -416,25 +416,78 @@ int macl_flags_effect(uint32_t insn)
+     return MFE_READ;                                /* unallocated / SVE / SME: conservative */
+ }
+ 
+-static bool flags_live_at(MaclCtx *c, uint64_t pc)
++/*
++ * Is guest NZCV live at pc, i.e. does some path read it before overwriting it?  A bounded
++ * depth-first walk over the instructions of this page: a straight run until a reader (live) or
++ * a writer (dead); at a direct branch both successors are followed; ret, indirect branches,
++ * exceptions and system instructions have unknown successors and count as live, as does
++ * anything outside the page.  The walk gives up (live) after FL_DFS_BUDGET instructions.
++ * Returning false is a proof that every path writes NZCV before reading it.
++ */
++#define FL_DFS_MAX 64
++#define FL_DFS_BUDGET 64
++
++static bool flags_live_dfs(MaclCtx *c, uint64_t pc, uint64_t *visited, int *nv, int *budget)
+ {
+-    if (macl_precise_flags || ((pc ^ c->pc_first) & TARGET_PAGE_MASK)) {
+-        return true;
+-    }
+-    for (int i = 0; i < 16; i++, pc += 4) {
++    for (;;) {
++        uint32_t insn;
+         int fe;
+-        if ((pc ^ c->pc_first) & TARGET_PAGE_MASK) {
++
++        if (macl_precise_flags || ((pc ^ c->pc_first) & TARGET_PAGE_MASK) ||
++            --*budget < 0 || *nv >= FL_DFS_MAX) {
+             return true;
+         }
+-        fe = macl_flags_effect(ldl_le_p(c->code + (pc - c->pc_first)));
+-        if (fe & (MFE_READ | MFE_END)) {
++        for (int i = 0; i < *nv; i++) {
++            if (visited[i] == pc) {
++                return false;                               /* already explored: no new path */
++            }
++        }
++        visited[(*nv)++] = pc;
++        insn = ldl_le_p(c->code + (pc - c->pc_first));
++        fe = macl_flags_effect(insn);
++        if (fe & MFE_READ) {
+             return true;
+         }
+-        if (fe & MFE_WRITE) {
+-            return false;
++        if (!(fe & MFE_END)) {
++            if (fe & MFE_WRITE) {
++                return false;
++            }
++            pc += 4;
++            continue;
++        }
++        if ((insn & 0x7c000000) == 0x14000000) {            /* b / bl */
++            pc = pc + sextract32(insn, 0, 26) * 4;
++            continue;
++        }
++        if ((insn & 0x7e000000) == 0x34000000) {            /* cbz / cbnz */
++            if (flags_live_dfs(c, pc + sextract32(insn, 5, 19) * 4, visited, nv, budget)) {
++                return true;
++            }
++            pc += 4;
++            continue;
+         }
++        if ((insn & 0x7e000000) == 0x36000000) {            /* tbz / tbnz */
++            if (flags_live_dfs(c, pc + sextract32(insn, 5, 14) * 4, visited, nv, budget)) {
++                return true;
++            }
++            pc += 4;
++            continue;
++        }
++        return true;        /* ret, indirect branch, exception, system: unknown successor */
+     }
+-    return true;
++}
++
++bool macl_flags_live_at(MaclCtx *c, uint64_t pc)
++{
++    uint64_t visited[FL_DFS_MAX];
++    int nv = 0, budget = FL_DFS_BUDGET;
++
++    return flags_live_dfs(c, pc, visited, &nv, &budget);
++}
++
++static bool flags_live_at(MaclCtx *c, uint64_t pc)
++{
++    return macl_flags_live_at(c, pc);
+ }
+ 
+ static bool exit_flags_live(MaclCtx *c, uint64_t pc, uint32_t insn)
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 61fbdbf..25bd84e 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -455,25 +455,41 @@ void macl_exit_indirect(MaclCtx *c, int hr_pc)
+ /* Host EFLAGS currently hold the condition xcc.  Nothing emitted here disturbs them. */
+ void macl_exit_cc(MaclCtx *c, int xcc, uint64_t taken, uint64_t not_taken)
+ {
++    bool saved_live = c->fl_live_after;
++    bool need_taken, need_not;
+     int j;
++    MaclRegState st0;
+ 
+     macl_dispatch_btype_reset(c);     /* mov to memory: EFLAGS survive */
++    need_taken = macl_precise_flags || macl_flags_live_at(c, taken);
++    need_not = macl_precise_flags || macl_flags_live_at(c, not_taken);
+     if (xcc == XC_ALWAYS) {
++        c->fl_live_after = need_taken;
+         macl_exit_goto_tb(c, taken);
++        c->fl_live_after = saved_live;
+         return;
+     }
+     if (xcc == XC_NEVER) {
++        c->fl_live_after = need_not;
+         macl_exit_goto_tb(c, not_taken);
++        c->fl_live_after = saved_live;
+         return;
+     }
++    /*
++     * Lazy NZCV: each exit materialises the flags into env only if its own target reads them
++     * (macl_sync_local inside macl_exit_goto_tb checks fl_live_after; flag materialisation is
++     * flag-neutral, so it can be emitted after the jcc on one path only).  A loop back-edge whose
++     * head overwrites NZCV before any read therefore costs nothing for the flags.
++     */
++    c->fl_live_after = need_taken && need_not;
+     macl_sync_local(c);
+     j = x_jcc(c, xcc);
+-    {
+-        /* the jcc skips the not-taken exit's code: emit the taken exit from the pre-jcc state */
+-        MaclRegState st0 = c->st;
+-        macl_exit_goto_tb(c, not_taken);
+-        x_patch_here(c, j);
+-        c->st = st0;
+-    }
++    st0 = c->st;
++    c->fl_live_after = need_not;
++    macl_exit_goto_tb(c, not_taken);
++    x_patch_here(c, j);
++    c->st = st0;
++    c->fl_live_after = need_taken;
+     macl_exit_goto_tb(c, taken);
++    c->fl_live_after = saved_live;
+ }
+diff --git a/target/arm/tcg/macl/macl.h b/target/arm/tcg/macl/macl.h
+index 6a23a6b..120e7d7 100644
+--- a/target/arm/tcg/macl/macl.h
++++ b/target/arm/tcg/macl/macl.h
+@@ -87,6 +87,7 @@ void macl_flags_set(MaclCtx *c, int kind);  /* the x86 op just emitted produced
+ void macl_flags_clobber(MaclCtx *c);        /* call BEFORE emitting x86 code that trashes EFLAGS */
+ void macl_flags_to_env(MaclCtx *c);         /* force materialisation into env (keeps EFLAGS) */
+ int macl_cond(MaclCtx *c, int a64cond);     /* x86 cc (or XC_ALWAYS/XC_NEVER) testing an A64 cond */
++bool macl_flags_live_at(MaclCtx *c, uint64_t pc);  /* boundedly: is NZCV read before overwritten at pc? */
+ 
+ /* helper calls that keep the register cache intact; see spec/01-core-abi.md */
+ void macl_slow_begin(MaclCtx *c);           /* flags+dirty regs -> env; EFLAGS dead afterwards */
+-- 
+2.56.1
+

@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:43:59 +0000
+Subject: [PATCH 091/225] macl simd: emit imm8 VEX forms through named encoder
+ helpers (x_vpsh_imm, x_vex_rr_imm8)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 26 +++++++-------------------
+ 1 file changed, 7 insertions(+), 19 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index d5ac8b0..a9f69c2 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -22,17 +22,11 @@ static void x_vpand(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0
+ static void x_vpandn(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xdf, d, a, b); }
+ static void x_vpshufb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x00, d, a, b); }
+ /* packed shift by immediate: ext 2 = psrlw, 4 = psraw, 6 = psllw (word) */
+-static void x_vpsh_i(MaclCtx *c, int ext, int d, int s, int imm)
+-{
+-    x_vex(c, 1, 1, 0, 0, ext, d, 0, s);
+-    x_e8(c, 0x71);
+-    x_e8(c, 0xc0 | ((ext & 7) << 3) | (s & 7));
+-    x_e8(c, imm);
+-}
++static void x_vpsh_i(MaclCtx *c, int ext, int d, int s, int imm) { x_vpsh_imm(c, ext, d, s, imm); }
+ static void x_vpunpcklqdq(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x6c, d, a, b); }
+ static void x_vmovq_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 1, 0, 0x6e, xmm, 0, r); }
+ static void x_vmovd_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 0, 0, 0x6e, xmm, 0, r); }
+-static void x_vpinsrq1(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 3, 1, 0, 0x22, xmm, xmm, r); x_e8(c, 1); }
++static void x_vpinsrq1(MaclCtx *c, int xmm, int r) { x_vex_rr_imm8(c, 1, 3, 1, 0, 0x22, xmm, xmm, r, 1); }
+ static void x_vpcmpeqb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x74, d, a, b); }
+ static void x_vpcmpeqd(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x76, d, a, b); }
+ static void x_vpsubusb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xd8, d, a, b); }
+@@ -1634,19 +1628,17 @@ static bool decode_esz_idx(int imm, int *pesz, int *pidx)
+ static void x_vpextr(MaclCtx *c, int esz, int r, int xmm, int idx)
+ {
+     static const uint8_t opc[4] = { 0x14, 0x15, 0x16, 0x16 };
+-    x_vex_rr(c, 1, 3, esz == 3, 0, opc[esz], xmm, 0, r);
+-    x_e8(c, idx);
++    x_vex_rr_imm8(c, 1, 3, esz == 3, 0, opc[esz], xmm, 0, r, idx);
+ }
+ 
+ /* vpinsr{b,w,d,q} d, s, gpr, idx */
+ static void x_vpinsr(MaclCtx *c, int esz, int d, int s, int r, int idx)
+ {
+     if (esz == 1) {
+-        x_vex_rr(c, 1, 1, 0, 0, 0xc4, d, s, r);
++        x_vex_rr_imm8(c, 1, 1, 0, 0, 0xc4, d, s, r, idx);
+     } else {
+-        x_vex_rr(c, 1, 3, esz == 3, 0, esz == 0 ? 0x20 : 0x22, d, s, r);
++        x_vex_rr_imm8(c, 1, 3, esz == 3, 0, esz == 0 ? 0x20 : 0x22, d, s, r, idx);
+     }
+-    x_e8(c, idx);
+ }
+ 
+ static bool simd_copy(MaclCtx *c, int id)
+@@ -2075,8 +2067,7 @@ static void x_vphaddw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0,
+ static void x_vphaddd(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x02, d, a, b); }
+ static void x_vpshufd(MaclCtx *c, int d, int s, int imm)
+ {
+-    x_vex_rr(c, 1, 1, 0, 0, 0x70, d, 0, s);
+-    x_e8(c, imm);
++    x_vex_rr_imm8(c, 1, 1, 0, 0, 0x70, d, 0, s, imm);
+ }
+ static void x_vpsadbw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xf6, d, a, b); }
+ static void x_vpunpcklbw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x60, d, a, b); }
+@@ -2088,10 +2079,7 @@ static void x_vpunpckhdq(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0,
+ /* shift by immediate: opc 0x71 word, 0x72 dword, 0x73 qword; ext 2=right 4=sra 6=left (0x73: 3=psrldq 7=pslldq) */
+ static void x_vpshifb(MaclCtx *c, int opc, int ext, int d, int s, int imm)
+ {
+-    x_vex(c, 1, 1, 0, 0, ext, d, 0, s);
+-    x_e8(c, opc);
+-    x_e8(c, 0xc0 | ((ext & 7) << 3) | (s & 7));
+-    x_e8(c, imm);
++    x_vex_rr_imm8(c, 1, 1, 0, 0, opc, ext, d, s, imm);   /* VEX.vvvv = dest, ModRM.reg = /ext */
+ }
+ static void x_vpsrlw_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x71, 2, d, s, imm); }
+ static void x_vpsraw_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x71, 4, d, s, imm); }
+-- 
+2.56.1
+

@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:32:47 +0000
+Subject: [PATCH 169/225] macl mem: clear LDP destination dirtiness when its
+ old host is evicted before the access
+
+A trace that merges a prologue of guest-register loads into the same TB enters a
+faulting LDP with both destinations already cached dirty.  macl_mem_ldp captures
+their dirty bits before macl_wx(), and allocating the first destination can evict
+the second destination's host (spilling its old value to env) before the second
+macl_wx() allocates a fresh host.  The slow-path snapshot then kept the second
+destination dirty on that fresh, not-yet-written host, so a fault's slow stub
+spilled stale host contents over the correct env value (difftest ldst 545/2522:
+x24=0x80 became 0x2 on a faulting LDPSW).  Clear the destination's snapshot
+dirty bit when its host mapping changed during allocation.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index bbf3d26..cdc5f12 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -553,6 +553,7 @@ void macl_mem_ldp(MaclCtx *c, int rt, int rt2, MemOp mop, int memidx, bool sign)
+     MemStub *t;
+     uint32_t db = 0, kc = 0;
+     int size = mop & MO_SIZE;
++    int old_h1 = -1, old_h2 = -1;
+ 
+     g_assert(size == MO_64 || size == MO_128);
+     if (rt >= 0 && rt == rt2) {
+@@ -566,10 +567,12 @@ void macl_mem_ldp(MaclCtx *c, int rt, int rt2, MemOp mop, int memidx, bool sign)
+     acc_begin(c, &a, MK_LDP, mop, memidx);
+     a.sign = sign;
+     if (rt >= 0) {
++        old_h1 = c->st.g2h[rt];
+         db |= c->st.dirty & (1u << rt);
+         kc |= 1u << rt;
+     }
+     if (rt2 >= 0) {
++        old_h2 = c->st.g2h[rt2];
+         db |= c->st.dirty & (1u << rt2);
+         kc |= 1u << rt2;
+     }
+@@ -579,6 +582,15 @@ void macl_mem_ldp(MaclCtx *c, int rt, int rt2, MemOp mop, int memidx, bool sign)
+     if (rt2 >= 0) {
+         a.r2 = macl_wx(c, rt2);
+     }
++    /* If allocating one destination evicted the other's dirty host, the eviction already
++     * wrote the old value to env; the freshly allocated host is not written yet and must
++     * stay clean in the slow-path snapshot so a fault does not spill stale host contents. */
++    if (rt >= 0 && c->st.g2h[rt] != old_h1) {
++        db &= ~(1u << rt);
++    }
++    if (rt2 >= 0 && c->st.g2h[rt2] != old_h2) {
++        db &= ~(1u << rt2);
++    }
+     t = acc_probe(c, &a, kc, db, false, false, 0);
+     if (t) {
+         if (size == MO_64) {
+-- 
+2.56.1
+

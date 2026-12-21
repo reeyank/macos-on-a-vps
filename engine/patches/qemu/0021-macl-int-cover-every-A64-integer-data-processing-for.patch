@@ -1,0 +1,1544 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:22:42 +0000
+Subject: [PATCH 021/225] macl int: cover every A64 integer data-processing
+ form, flag-neutral emission
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 1432 +++++++++++++++++++++++++++++++--
+ 1 file changed, 1347 insertions(+), 85 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index 7b2711b..1da9305 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -1,8 +1,21 @@
+ /*
+- * MACL engine: integer data processing (seam: int). Skeleton coverage only; see spec/10-seam-int.md.
++ * MACL engine: integer data processing (seam: int).
+  * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Every A64 integer data-processing form, emitted straight to x86-64 on the guest register cache.
++ * Rules this file follows (see spec/01-core-abi.md):
++ *  - an instruction that does not set NZCV never clobbers live lazy flags: it uses flag-neutral x86
++ *    (mov, lea, movzx/movsx, not, bswap, cmov, setcc, BMI2 shlx/shrx/sarx/rorx/mulx) while the flags are
++ *    live in EFLAGS, and the cheaper flag-clobbering forms only when they are dead or already in env;
++ *  - an instruction that sets NZCV overwrites all four, so the previous flags are dropped up front;
++ *  - every corner (register 31, 32-bit forms, shift 0, divide by zero, INT_MIN / -1) matches
++ *    translate-a64.c; unallocated or feature-gated encodings decline so TCG raises the UNDEF.
+  */
+ #include "macl.h"
++#include "helper.h"
++#include "helper-a64.h"
++
++/* ------------------------------------------------------------- encoders */
+ 
+ /* flag-neutral rotate right (BMI2 rorx) */
+ static void x_rorx(MaclCtx *c, int w, int d, int s, int n)
+@@ -11,39 +24,549 @@ static void x_rorx(MaclCtx *c, int w, int d, int s, int n)
+     x_e8(c, n);
+ }
+ 
++/* flag-neutral d = s <op> cnt (BMI2 shlx/shrx/sarx; count masked to 5/6 bits like A64 LSLV etc.) */
++static void x_shx(MaclCtx *c, int op, int w, int d, int s, int cnt)
++{
++    int pp = op == XS_SHL ? 1 : op == XS_SAR ? 2 : 3;
++    x_vex_rr(c, pp, 2, w, 0, 0xf7, d, cnt, s);
++}
++
++/* d = ~s1 & s2 (BMI1 andn): SF/ZF from the result, CF = OF = 0, i.e. MFK_LOGIC */
++static void x_andn(MaclCtx *c, int w, int d, int s1, int s2)
++{
++    x_vex_rr(c, 0, 2, w, 0, 0xf2, d, s1, s2);
++}
++
++/* flag-neutral hi:lo = RDX * s (BMI2 mulx) */
++static void x_mulx(MaclCtx *c, int w, int hi, int lo, int s)
++{
++    x_vex_rr(c, 3, 2, w, 0, 0xf6, hi, lo, s);
++}
++
++/* d = crc32c(d, s) over 1 << size bytes (SSE4.2; does not touch EFLAGS) */
++static void x_crc32c(MaclCtx *c, int size, int d, int s)
++{
++    switch (size) {
++    case 0:
++        x_rr(c, 0xf0 | X_F2 | X_0F38 | X_B8, 0, d, s);
++        break;
++    case 1:
++        x_rr(c, 0xf1 | X_F2 | X_0F38 | X_66, 0, d, s);
++        break;
++    default:
++        x_rr(c, 0xf1 | X_F2 | X_0F38, size == 3, d, s);
++        break;
++    }
++}
++
++static void x_not(MaclCtx *c, int w, int r)
++{
++    x_grp3(c, 2, w, r);
++}
++
++/* ----------------------------------------------------------- flag state */
++
++/* the lazy flags are in EFLAGS and somebody reads them later: only flag-neutral code may be emitted */
++static bool fl_busy(MaclCtx *c)
++{
++    return c->st.fl_state == MFL_HOST && c->fl_live_after;
++}
++
++/* this instruction overwrites all of NZCV (and cannot fault), so the old value is dead */
++static void fl_drop(MaclCtx *c)
++{
++    c->st.fl_state = MFL_ENV;
++}
++
++/* ------------------------------------------------------------- operands */
++
++static int zero_in(MaclCtx *c, int scratch)
++{
++    x_mov_ri(c, scratch, 0);
++    return scratch;
++}
++
++/* host reg holding guest r, with r == 31 meaning XZR (materialised as 0 in scratch) */
++static int src_zr(MaclCtx *c, int r, int scratch)
++{
++    return r == 31 ? zero_in(c, scratch) : macl_rx(c, r);
++}
++
++/*
++ * hd = (hs << l) >> r, logical or arithmetic, in a w-bit register.  Flag-neutral (shlx/shrx/sarx with
++ * the count in RCX) while the flags are busy, plain shifts otherwise.  Clobbers RCX.
++ */
++static void sh2(MaclCtx *c, int w, int hd, int hs, int l, int r, bool arith)
++{
++    if (!l && !r) {
++        x_mov_rr(c, w, hd, hs);
++        return;
++    }
++    if (!fl_busy(c)) {
++        macl_flags_clobber(c);
++        if (hd != hs) {
++            x_mov_rr(c, w, hd, hs);
++        }
++        if (l) {
++            x_shift_ri(c, XS_SHL, w, hd, l);
++        }
++        if (r) {
++            x_shift_ri(c, arith ? XS_SAR : XS_SHR, w, hd, r);
++        }
++        return;
++    }
++    if (l) {
++        x_mov_ri(c, HR_RCX, l);
++        x_shx(c, XS_SHL, w, hd, hs, HR_RCX);
++        hs = hd;
++    }
++    if (r) {
++        x_mov_ri(c, HR_RCX, r);
++        x_shx(c, arith ? XS_SAR : XS_SHR, w, hd, hs, HR_RCX);
++    }
++}
++
++/* hd = hs shifted by A64 shift type (LSL/LSR/ASR/ROR) and amount n < datasize.  Clobbers RCX. */
++static void sh_type(MaclCtx *c, int w, int hd, int hs, int type, int n)
++{
++    switch (type) {
++    case 0:
++        sh2(c, w, hd, hs, n, 0, false);
++        break;
++    case 1:
++        sh2(c, w, hd, hs, 0, n, false);
++        break;
++    case 2:
++        sh2(c, w, hd, hs, 0, n, true);
++        break;
++    default:
++        if (n) {
++            x_rorx(c, w, hd, hs, n);
++        } else {
++            x_mov_rr(c, w, hd, hs);
++        }
++        break;
++    }
++}
++
++/* operand 2 of the shifted-register forms: a cache reg when unshifted, else RAX.  Clobbers RCX. */
++static int op2_shifted(MaclCtx *c, int w, int rm, int type, int amount)
++{
++    int hm;
++
++    if (rm == 31) {
++        return zero_in(c, HR_RAX);
++    }
++    hm = macl_rx(c, rm);
++    if (!amount) {
++        return hm;
++    }
++    sh_type(c, w, HR_RAX, hm, type, amount);
++    return HR_RAX;
++}
++
++/* --------------------------------------------------------------- add/sub */
++
++/*
++ * rd = hn +/- (hm << msh), or hn +/- imm when hm < 0.  msh <= 3.  rd: guest destination (31 = SP),
++ * -1 to discard.  hn may be a zero scratch in RDX; hm may be RAX.
++ */
++static void addsub(MaclCtx *c, int sf, bool sub, bool S, int rd, int hn, int hm, int msh, int32_t imm)
++{
++    int hd;
++
++    if (!S) {
++        if (rd < 0) {
++            return;
++        }
++        if (hm < 0) {
++            hd = macl_wx(c, rd);
++            x_lea(c, sf, hd, hn, sub ? -imm : imm);
++            return;
++        }
++        if (!sub) {
++            hd = macl_wx(c, rd);
++            x_leax(c, sf, hd, hn, hm, msh, 0);
++            return;
++        }
++        if (!fl_busy(c)) {
++            macl_flags_clobber(c);
++            if (msh) {
++                sh2(c, sf, HR_RAX, hm, msh, 0, false);
++                hm = HR_RAX;
++            }
++            hd = macl_wx(c, rd);
++            if (hd == hn) {
++                x_alu_rr(c, XA_SUB, sf, hd, hm);
++            } else if (hd == hm) {
++                x_grp3(c, 3, sf, hd);
++                x_alu_rr(c, XA_ADD, sf, hd, hn);
++            } else {
++                x_mov_rr(c, sf, hd, hn);
++                x_alu_rr(c, XA_SUB, sf, hd, hm);
++            }
++            return;
++        }
++        /* flag-neutral: hn - x = hn + ~x + 1 */
++        sh2(c, 1, HR_RAX, hm, msh, 0, false);
++        x_not(c, 1, HR_RAX);
++        hd = macl_wx(c, rd);
++        x_leax(c, sf, hd, hn, HR_RAX, 0, 1);
++        return;
++    }
++
++    fl_drop(c);
++    if (msh) {
++        sh2(c, sf, HR_RAX, hm, msh, 0, false);
++        hm = HR_RAX;
++    }
++    if (rd < 0) {
++        if (sub) {
++            if (hm < 0) {
++                x_alu_ri(c, XA_CMP, sf, hn, imm);
++            } else {
++                x_alu_rr(c, XA_CMP, sf, hn, hm);
++            }
++        } else {
++            x_mov_rr(c, sf, HR_RDX, hn);
++            if (hm < 0) {
++                x_alu_ri(c, XA_ADD, sf, HR_RDX, imm);
++            } else {
++                x_alu_rr(c, XA_ADD, sf, HR_RDX, hm);
++            }
++        }
++    } else {
++        hd = macl_wx(c, rd);
++        if (hm >= 0 && hd == hm && hd != hn) {
++            if (!sub) {
++                x_alu_rr(c, XA_ADD, sf, hd, hn);
++            } else {
++                x_mov_rr(c, sf, HR_RDX, hn);
++                x_alu_rr(c, XA_SUB, sf, HR_RDX, hm);
++                x_mov_rr(c, sf, hd, HR_RDX);
++            }
++        } else {
++            if (hd != hn) {
++                x_mov_rr(c, sf, hd, hn);
++            }
++            if (hm < 0) {
++                x_alu_ri(c, sub ? XA_SUB : XA_ADD, sf, hd, imm);
++            } else {
++                x_alu_rr(c, sub ? XA_SUB : XA_ADD, sf, hd, hm);
++            }
++        }
++    }
++    macl_flags_set(c, sub ? MFK_SUB : MFK_ADD);
++}
++
+ static bool tr_addsub_imm(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+     int sf = extract32(insn, 31, 1), sub = extract32(insn, 30, 1), S = extract32(insn, 29, 1);
+     int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
+     int32_t imm = extract32(insn, 10, 12) << (extract32(insn, 22, 1) ? 12 : 0);
+-    int hn, hd;
+ 
+-    if (extract32(insn, 23, 1)) {
+-        return false;                    /* addg/subg */
++    if (S) {
++        fl_drop(c);
+     }
+-    hn = macl_rx(c, rn);
+-    if (!S) {
+-        hd = macl_wx(c, rd);
+-        x_lea(c, sf, hd, hn, sub ? -imm : imm);
++    addsub(c, sf, sub, S, (S && rd == 31) ? -1 : rd, macl_rx(c, rn), -1, 0, imm);
++    return true;
++}
++
++static bool tr_addsub_reg(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), sub = extract32(insn, 30, 1), S = extract32(insn, 29, 1);
++    int type = extract32(insn, 22, 2), rm = extract32(insn, 16, 5), amount = extract32(insn, 10, 6);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int hn, hm, msh = 0;
++
++    if (type == 3 || (!sf && amount >= 32)) {
++        return false;
++    }
++    if (!S && rd == 31) {
+         return true;
+     }
+-    if (rd == 31) {
+-        if (sub) {
+-            x_alu_ri(c, XA_CMP, sf, hn, imm);
++    if (S) {
++        fl_drop(c);
++    }
++    if (rm != 31 && type == 0 && amount <= 3) {
++        hm = macl_rx(c, rm);
++        msh = amount;
++    } else {
++        hm = op2_shifted(c, sf, rm, type, amount);
++    }
++    hn = src_zr(c, rn, HR_RDX);
++    addsub(c, sf, sub, S, rd == 31 ? -1 : rd, hn, hm, msh, 0);
++    return true;
++}
++
++static bool tr_addsub_ext(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), sub = extract32(insn, 30, 1), S = extract32(insn, 29, 1);
++    int rm = extract32(insn, 16, 5), option = extract32(insn, 13, 3), sh = extract32(insn, 10, 3);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int hn, hm;
++
++    if (sh > 4 || extract32(insn, 22, 2) != 0) {
++        return false;
++    }
++    if (S) {
++        fl_drop(c);
++    }
++    if (rm == 31) {
++        hm = zero_in(c, HR_RAX);
++        sh = 0;
++    } else {
++        int size = option & 3, sign = option & 4;
++        hm = macl_rx(c, rm);
++        if (size == 3 || (size == 2 && !sf)) {
++            /* the operation width already ignores the bits the extension would change */
++        } else if (size == 0) {
++            if (sign) {
++                x_movsx8(c, 1, HR_RAX, hm);
++            } else {
++                x_movzx8(c, HR_RAX, hm);
++            }
++            hm = HR_RAX;
++        } else if (size == 1) {
++            if (sign) {
++                x_movsx16(c, 1, HR_RAX, hm);
++            } else {
++                x_movzx16(c, HR_RAX, hm);
++            }
++            hm = HR_RAX;
+         } else {
+-            x_mov_rr(c, sf, HR_RAX, hn);
+-            x_alu_ri(c, XA_ADD, sf, HR_RAX, imm);
++            if (sign) {
++                x_movsx32(c, HR_RAX, hm);
++            } else {
++                x_mov_rr(c, 0, HR_RAX, hm);
++            }
++            hm = HR_RAX;
+         }
++        if (sh > 3) {
++            sh2(c, 1, HR_RAX, hm, sh, 0, false);
++            hm = HR_RAX;
++            sh = 0;
++        }
++    }
++    hn = macl_rx(c, rn);
++    addsub(c, sf, sub, S, rd == 31 ? (S ? -1 : 31) : rd, hn, hm, sh, 0);
++    return true;
++}
++
++/* ---------------------------------------------------------------- logic */
++
++/*
++ * rd = hn op (N ? ~op2 : op2), op2 = hm or imm (hm < 0; then imm fits the x86 immediate for w).
++ * opc: 0 and, 1 orr, 2 eor, 3 ands.  rd: guest (31 = SP for the immediate forms), -1 discard.
++ */
++static void logic(MaclCtx *c, int sf, int opc, bool N, int rd, int hn, int hm, int32_t imm)
++{
++    static const int xa[] = { XA_AND, XA_OR, XA_XOR, XA_AND };
++    int hd;
++
++    if (opc == 3) {
++        fl_drop(c);
++    } else {
++        macl_flags_clobber(c);
++    }
++    if (N) {
++        if (opc == 0 || opc == 3) {             /* bic / bics */
++            hd = rd < 0 ? HR_RAX : macl_wx(c, rd);
++            x_andn(c, sf, hd, hm, hn);
++            if (opc == 3) {
++                macl_flags_set(c, MFK_LOGIC);
++            }
++            return;
++        }
++        if (hm != HR_RAX) {                      /* orn / eon */
++            x_mov_rr(c, 1, HR_RAX, hm);
++        }
++        x_not(c, sf, HR_RAX);
++        hm = HR_RAX;
++    }
++    if (rd < 0) {
++        if (opc == 3) {
++            if (hm < 0) {
++                x_test_ri(c, sf, hn, imm);
++            } else {
++                x_test_rr(c, sf, hn, hm);
++            }
++            macl_flags_set(c, MFK_LOGIC);
++        }
++        return;
++    }
++    hd = macl_wx(c, rd);
++    if (hm < 0) {
++        if (hd != hn) {
++            x_mov_rr(c, sf, hd, hn);
++        }
++        x_alu_ri(c, xa[opc], sf, hd, imm);
++    } else if (hd == hn) {
++        x_alu_rr(c, xa[opc], sf, hd, hm);
++    } else if (hd == hm) {
++        x_alu_rr(c, xa[opc], sf, hd, hn);
+     } else {
+-        hd = macl_wx(c, rd);
+         x_mov_rr(c, sf, hd, hn);
+-        x_alu_ri(c, sub ? XA_SUB : XA_ADD, sf, hd, imm);
++        x_alu_rr(c, xa[opc], sf, hd, hm);
+     }
+-    macl_flags_set(c, sub ? MFK_SUB : MFK_ADD);
++    if (opc == 3) {
++        macl_flags_set(c, MFK_LOGIC);
++    }
++}
++
++static bool tr_logic_reg(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), opc = extract32(insn, 29, 2);
++    int type = extract32(insn, 22, 2), N = extract32(insn, 21, 1);
++    int rm = extract32(insn, 16, 5), amount = extract32(insn, 10, 6);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int hn, hm, hd;
++
++    if (!sf && amount >= 32) {
++        return false;
++    }
++    if (opc != 3 && rd == 31) {
++        return true;
++    }
++    if (opc != 3 && rn == 31) {
++        /* mov / mvn / zero: flag-neutral */
++        if (opc == 0) {
++            x_mov_ri(c, macl_wx(c, rd), 0);
++            return true;
++        }
++        if (rm == 31) {
++            x_mov_ri(c, macl_wx(c, rd), N ? (sf ? ~0ull : 0xffffffffull) : 0);
++            return true;
++        }
++        hm = macl_rx(c, rm);
++        hd = macl_wx(c, rd);
++        sh_type(c, sf, hd, hm, type, amount);
++        if (N) {
++            x_not(c, sf, hd);
++        }
++        return true;
++    }
++    if (opc == 3) {
++        fl_drop(c);
++    } else {
++        macl_flags_clobber(c);
++    }
++    hm = op2_shifted(c, sf, rm, type, amount);
++    hn = src_zr(c, rn, HR_RDX);
++    logic(c, sf, opc, N, rd == 31 ? -1 : rd, hn, hm, 0);
++    return true;
++}
++
++static uint64_t replicate(uint64_t mask, unsigned e)
++{
++    while (e < 64) {
++        mask |= mask << e;
++        e *= 2;
++    }
++    return mask;
++}
++
++/* A64 DecodeBitMasks for the logical immediates, as logic_imm_decode_wmask */
++static bool decode_wmask(uint64_t *result, unsigned immn, unsigned imms, unsigned immr)
++{
++    uint64_t mask;
++    unsigned e, levels, s, r;
++    int len = 31 - clz32((immn << 6) | (~imms & 0x3f));
++
++    if (len < 1) {
++        return false;
++    }
++    e = 1 << len;
++    levels = e - 1;
++    s = imms & levels;
++    r = immr & levels;
++    if (s == levels) {
++        return false;
++    }
++    mask = MAKE_64BIT_MASK(0, s + 1);
++    if (r) {
++        mask = (mask >> r) | (mask << (e - r));
++        mask &= MAKE_64BIT_MASK(0, e);
++    }
++    *result = replicate(mask, e);
+     return true;
+ }
+ 
++static bool tr_logic_imm(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), opc = extract32(insn, 29, 2), N = extract32(insn, 22, 1);
++    int immr = extract32(insn, 16, 6), imms = extract32(insn, 10, 6);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int W = sf ? 64 : 32, hn, hd, hm = -1;
++    uint64_t imm;
++
++    if (!sf && N) {
++        return false;
++    }
++    if (!decode_wmask(&imm, N, imms, immr)) {
++        return false;
++    }
++    if (!sf) {
++        imm = (uint32_t)imm;
++    }
++    if (opc == 3 && rd == 31) {
++        rd = -1;
++    }
++    if (opc != 3) {
++        if (rn == 31) {                          /* and: 0; orr/eor: mov rd, #imm */
++            x_mov_ri(c, macl_wx(c, rd), opc == 0 ? 0 : imm);
++            return true;
++        }
++        if (opc == 0) {
++            if (imm == 0xff || imm == 0xffff || (sf && imm == 0xffffffffull)) {
++                hn = macl_rx(c, rn);
++                hd = macl_wx(c, rd);
++                if (imm == 0xff) {
++                    x_movzx8(c, hd, hn);
++                } else if (imm == 0xffff) {
++                    x_movzx16(c, hd, hn);
++                } else {
++                    x_mov_rr(c, 0, hd, hn);
++                }
++                return true;
++            }
++            if (fl_busy(c)) {
++                /* contiguous masks at either end: two flag-neutral shifts */
++                uint64_t full = sf ? ~0ull : 0xffffffffull;
++                if ((imm & (imm + 1)) == 0) {
++                    int k = ctpop64(imm);
++                    hn = macl_rx(c, rn);
++                    hd = macl_wx(c, rd);
++                    sh2(c, sf, hd, hn, W - k, W - k, false);
++                    return true;
++                }
++                if (((~imm & full) & ((~imm & full) + 1)) == 0) {
++                    int k = ctz64(imm);
++                    hn = macl_rx(c, rn);
++                    hd = macl_wx(c, rd);
++                    sh2(c, sf, hd, hn, 0, k, false);
++                    sh2(c, sf, hd, hd, k, 0, false);
++                    return true;
++                }
++            }
++        }
++    }
++    if (sf && (int64_t)imm != (int32_t)imm) {
++        x_mov_ri(c, HR_RDX, imm);
++        hm = HR_RDX;
++    }
++    hn = src_zr(c, rn, HR_RAX);
++    logic(c, sf, opc, false, rd, hn, hm, (int32_t)imm);
++    return true;
++}
++
++/* ---------------------------------------------------------- move wide, adr */
++
+ static bool tr_movw(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -58,7 +581,7 @@ static bool tr_movw(MaclCtx *c)
+     if (rd == 31) {
+         return true;
+     }
+-    if (opc == 3) {                      /* movk: flag-neutral insert */
++    if (opc == 3) {                      /* movk: flag-neutral 16-bit insert */
+         hd = macl_rwx(c, rd);
+         if (hw) {
+             x_rorx(c, sf, hd, hd, hw * 16);
+@@ -99,121 +622,860 @@ static bool tr_adr(MaclCtx *c)
+     return true;
+ }
+ 
+-/* RAX = Rm shifted (ZR aware).  Caller has dealt with EFLAGS. */
+-static void shifted_rm_to_rax(MaclCtx *c, int sf, int rm, int type, int amount)
++/* ------------------------------------------------------ bitfield, extract */
++
++static bool tr_bitfield(MaclCtx *c)
+ {
+-    static const int xs[] = { XS_SHL, XS_SHR, XS_SAR, XS_ROR };
+-    if (rm == 31) {
+-        x_mov_ri(c, HR_RAX, 0);
+-        return;
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), opc = extract32(insn, 29, 2), N = extract32(insn, 22, 1);
++    int ri = extract32(insn, 16, 6), si = extract32(insn, 10, 6);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int W = sf ? 64 : 32, len, pos, hn, hd;
++
++    if (opc == 3 || N != sf || (!sf && (ri >= 32 || si >= 32))) {
++        return false;
++    }
++    if (rd == 31) {
++        return true;
++    }
++    if (si >= ri) {
++        len = si - ri + 1;
++        pos = 0;
++    } else {
++        len = si + 1;
++        pos = W - ri;
++    }
++
++    if (opc == 1) {                              /* BFM: bfi / bfxil */
++        uint64_t keep = ~(MAKE_64BIT_MASK(0, len) << pos);
++        hn = src_zr(c, rn, HR_RAX);
++        if (pos == 0 && len == W) {
++            x_mov_rr(c, sf, macl_wx(c, rd), hn);
++            return true;
++        }
++        hd = macl_rwx(c, rd);
++        macl_flags_clobber(c);
++        if (si >= ri) {
++            sh2(c, sf, HR_RAX, hn, W - 1 - si, W - len, false);
++        } else {
++            sh2(c, sf, HR_RAX, hn, W - len, W - len - pos, false);
++        }
++        if (!sf) {
++            x_alu_ri(c, XA_AND, 0, hd, (int32_t)(uint32_t)keep);
++        } else if ((int64_t)keep == (int32_t)keep) {
++            x_alu_ri(c, XA_AND, 1, hd, (int32_t)keep);
++        } else {
++            x_mov_ri(c, HR_RDX, keep);
++            x_alu_rr(c, XA_AND, 1, hd, HR_RDX);
++        }
++        x_alu_rr(c, XA_OR, sf, hd, HR_RAX);
++        return true;
+     }
+-    x_mov_rr(c, sf, HR_RAX, macl_rx(c, rm));
+-    if (amount) {
+-        x_shift_ri(c, xs[type], sf, HR_RAX, amount);
++
++    if (rn == 31) {
++        x_mov_ri(c, macl_wx(c, rd), 0);
++        return true;
++    }
++    hn = macl_rx(c, rn);
++    hd = macl_wx(c, rd);
++    if (opc == 2) {                              /* UBFM: lsl / lsr / ubfx / ubfiz / uxtb / uxth */
++        if (pos == 0 && ri == 0 && len == 8) {
++            x_movzx8(c, hd, hn);
++        } else if (pos == 0 && ri == 0 && len == 16) {
++            x_movzx16(c, hd, hn);
++        } else if (pos == 0 && ri == 0 && len == 32) {
++            x_mov_rr(c, 0, hd, hn);
++        } else if (si >= ri) {
++            sh2(c, sf, hd, hn, W - 1 - si, W - len, false);
++        } else if (len == 8 || len == 16 || (len == 32 && sf)) {
++            if (len == 8) {
++                x_movzx8(c, hd, hn);
++            } else if (len == 16) {
++                x_movzx16(c, hd, hn);
++            } else {
++                x_mov_rr(c, 0, hd, hn);
++            }
++            sh2(c, sf, hd, hd, pos, 0, false);
++        } else {
++            sh2(c, sf, hd, hn, W - len, W - len - pos, false);
++        }
++        return true;
+     }
++    /* SBFM: asr / sbfx / sbfiz / sxtb / sxth / sxtw */
++    if (pos == 0 && ri == 0 && len == 8) {
++        x_movsx8(c, sf, hd, hn);
++    } else if (pos == 0 && ri == 0 && len == 16) {
++        x_movsx16(c, sf, hd, hn);
++    } else if (pos == 0 && ri == 0 && len == 32 && sf) {
++        x_movsx32(c, hd, hn);
++    } else if (si >= ri) {
++        sh2(c, sf, hd, hn, W - 1 - si, W - len, true);
++    } else {
++        sh2(c, sf, hd, hn, W - len, W - len - pos, true);
++    }
++    return true;
+ }
+ 
+-static bool tr_logic_reg(MaclCtx *c)
++static bool tr_extr(MaclCtx *c)
+ {
+-    static const int xa[] = { XA_AND, XA_OR, XA_XOR, XA_AND };
+     uint32_t insn = c->insn;
+-    int sf = extract32(insn, 31, 1), opc = extract32(insn, 29, 2);
+-    int type = extract32(insn, 22, 2), N = extract32(insn, 21, 1);
+-    int rm = extract32(insn, 16, 5), amount = extract32(insn, 10, 6);
++    int sf = extract32(insn, 31, 1), N = extract32(insn, 22, 1);
++    int rm = extract32(insn, 16, 5), lsb = extract32(insn, 10, 6);
+     int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int W = sf ? 64 : 32, hn, hm, hd;
+ 
+-    if (!sf && amount >= 32) {
++    if (extract32(insn, 29, 2) || N != sf || extract32(insn, 21, 1) || (!sf && lsb >= 32)) {
+         return false;
+     }
+-    if (opc == 1 && rn == 31 && !amount && !N && rm != 31) {    /* mov rd, rm */
+-        if (rd != 31) {
+-            int hm = macl_rx(c, rm);
+-            x_mov_rr(c, sf, macl_wx(c, rd), hm);
+-        }
++    if (rd == 31) {
+         return true;
+     }
+-    if (opc != 3) {
++    if (lsb == 0) {
++        hm = src_zr(c, rm, HR_RAX);
++        x_mov_rr(c, sf, macl_wx(c, rd), hm);
++        return true;
++    }
++    hm = src_zr(c, rm, HR_RDX);
++    hn = rn == rm ? hm : src_zr(c, rn, HR_RDX);
++    if (rn == rm) {
++        x_rorx(c, sf, macl_wx(c, rd), hn, lsb);
++        return true;
++    }
++    if (!fl_busy(c)) {
+         macl_flags_clobber(c);
++        x_mov_rr(c, sf, HR_RAX, hm);
++        x_rr(c, 0xac | X_0F, sf, hn, HR_RAX);        /* shrd rax, hn, lsb */
++        x_e8(c, lsb);
++        x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
++        return true;
+     }
+-    shifted_rm_to_rax(c, sf, rm, type, amount);
+-    if (N) {
+-        x_grp3(c, 2, sf, HR_RAX);
++    x_mov_ri(c, HR_RCX, lsb);
++    x_shx(c, XS_SHR, sf, HR_RAX, hm, HR_RCX);
++    x_mov_ri(c, HR_RCX, W - lsb);
++    x_shx(c, XS_SHL, sf, HR_RDX, hn, HR_RCX);
++    hd = macl_wx(c, rd);
++    x_leax(c, sf, hd, HR_RAX, HR_RDX, 0, 0);          /* disjoint bits: add == or */
++    return true;
++}
++
++/* ---------------------------------------------------- CSSC min/max imm */
++
++static void minmax(MaclCtx *c, int sf, int op, int rd, int hn, int hm, int64_t imm)
++{
++    /* op: 0 smax, 1 umax, 2 smin, 3 umin */
++    static const int cc[] = { XC_GE, XC_AE, XC_LE, XC_BE };
++
++    macl_flags_clobber(c);
++    if (hm < 0) {
++        x_mov_ri(c, HR_RAX, sf ? (uint64_t)imm : (uint32_t)imm);
++    } else {
++        x_mov_rr(c, sf, HR_RAX, hm);
+     }
+-    if (rn == 31) {
+-        x_mov_ri(c, HR_RCX, 0);
+-        x_alu_rr(c, xa[opc], sf, HR_RAX, HR_RCX);
++    x_alu_rr(c, XA_CMP, sf, hn, HR_RAX);
++    x_cmov(c, cc[op], sf, HR_RAX, hn);
++    x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
++}
++
++static bool tr_minmax_imm(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), op = extract32(insn, 18, 4);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int64_t imm = (op & 1) ? extract32(insn, 10, 8) : sextract32(insn, 10, 8);
++
++    if (extract32(insn, 29, 2) || op > 3 || !dc_isar_feature(aa64_cssc, &c->dc)) {
++        return false;
++    }
++    if (rd == 31) {
++        return true;
++    }
++    minmax(c, sf, op, rd, src_zr(c, rn, HR_RDX), -1, imm);
++    return true;
++}
++
++/* ------------------------------------------------------- carry, flags */
++
++static void x_cmc(MaclCtx *c) { x_e8(c, 0xf5); }
++static void x_clc(MaclCtx *c) { x_e8(c, 0xf8); }
++static void x_stc(MaclCtx *c) { x_e8(c, 0xf9); }
++
++/* x86 CF = guest C (inv: !C), from wherever NZCV lives now */
++static void carry_to_cf(MaclCtx *c, bool inv)
++{
++    if (c->st.fl_state == MFL_HOST) {
++        switch (c->st.fl_kind) {
++        case MFK_ADD:
++            if (inv) {
++                x_cmc(c);
++            }
++            break;
++        case MFK_SUB:
++            if (!inv) {
++                x_cmc(c);
++            }
++            break;
++        default:
++            if (inv) {
++                x_stc(c);
++            } else {
++                x_clc(c);
++            }
++            break;
++        }
++        return;
++    }
++    x_rm(c, 0xba | X_0F, 0, 4, HR_ENV, MOFF_CF);    /* bt dword [env+CF], 0 */
++    x_e8(c, 0);
++    if (inv) {
++        x_cmc(c);
++    }
++}
++
++static bool tr_adc(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), sbc = extract32(insn, 30, 1), S = extract32(insn, 29, 1);
++    int rm = extract32(insn, 16, 5), rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int hn = rn == 31 ? -1 : macl_rx(c, rn);
++    int hm = rm == 31 ? -1 : macl_rx(c, rm);
++    int hd = rd == 31 ? -1 : macl_wx(c, rd);
++
++    if (!S && c->fl_live_after) {
++        macl_flags_to_env(c);
++    }
++    if (hm < 0) {
++        hm = zero_in(c, HR_RDX);
++    }
++    if (hn < 0) {
++        zero_in(c, HR_RAX);
+     } else {
+-        x_alu_rr(c, xa[opc], sf, HR_RAX, macl_rx(c, rn));
++        x_mov_rr(c, 1, HR_RAX, hn);
+     }
+-    if (opc == 3) {
+-        macl_flags_set(c, MFK_LOGIC);
++    carry_to_cf(c, sbc);
++    x_alu_rr(c, sbc ? XA_SBB : XA_ADC, sf, HR_RAX, hm);
++    if (hd >= 0) {
++        x_mov_rr(c, sf, hd, HR_RAX);
+     }
+-    if (rd != 31) {
+-        x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
++    if (S) {
++        macl_flags_set(c, sbc ? MFK_SUB : MFK_ADD);
++    } else {
++        fl_drop(c);
+     }
+     return true;
+ }
+ 
+-static bool tr_addsub_reg(MaclCtx *c)
++static bool tr_rmif_setf(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+-    int sf = extract32(insn, 31, 1), sub = extract32(insn, 30, 1), S = extract32(insn, 29, 1);
+-    int type = extract32(insn, 22, 2), rm = extract32(insn, 16, 5), amount = extract32(insn, 10, 6);
+-    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int rn = extract32(insn, 5, 5), hn;
+ 
+-    if (extract32(insn, 21, 1) || type == 3 || (!sf && amount >= 32)) {
+-        return false;                    /* extended-register form: not in the skeleton */
++    if (!dc_isar_feature(aa64_condm_4, &c->dc)) {
++        return false;
+     }
+-    if (!S && !sub && !amount && rm != 31 && rn != 31) {
+-        if (rd != 31) {
+-            int hn = macl_rx(c, rn), hm = macl_rx(c, rm);
+-            x_leax(c, sf, macl_wx(c, rd), hn, hm, 0, 0);
++    if ((insn & 0xffe07c10) == 0xba000400) {     /* RMIF */
++        int imm = extract32(insn, 15, 6), mask = extract32(insn, 0, 4);
++        hn = src_zr(c, rn, HR_RDX);
++        macl_flags_to_env(c);
++        fl_drop(c);
++        x_rorx(c, 1, HR_RAX, hn, imm);
++        if (mask & 8) {
++            x_mov_rr(c, 0, HR_RCX, HR_RAX);
++            x_shift_ri(c, XS_SHL, 0, HR_RCX, 28);
++            x_st(c, 0, HR_RCX, HR_ENV, MOFF_NF);
++        }
++        if (mask & 4) {
++            x_mov_rr(c, 0, HR_RCX, HR_RAX);
++            x_not(c, 0, HR_RCX);
++            x_alu_ri(c, XA_AND, 0, HR_RCX, 4);
++            x_st(c, 0, HR_RCX, HR_ENV, MOFF_ZF);
++        }
++        if (mask & 2) {
++            x_mov_rr(c, 0, HR_RCX, HR_RAX);
++            x_shift_ri(c, XS_SHR, 0, HR_RCX, 1);
++            x_alu_ri(c, XA_AND, 0, HR_RCX, 1);
++            x_st(c, 0, HR_RCX, HR_ENV, MOFF_CF);
++        }
++        if (mask & 1) {
++            x_mov_rr(c, 0, HR_RCX, HR_RAX);
++            x_shift_ri(c, XS_SHL, 0, HR_RCX, 31);
++            x_st(c, 0, HR_RCX, HR_ENV, MOFF_VF);
+         }
+         return true;
+     }
+-    if (S && sub && rd == 31 && !amount && rm != 31 && rn != 31) {
+-        int hn = macl_rx(c, rn), hm = macl_rx(c, rm);
+-        x_alu_rr(c, XA_CMP, sf, hn, hm);
+-        macl_flags_set(c, MFK_SUB);
++    if ((insn & 0xffffbc1f) == 0x3a00080d) {     /* SETF8 / SETF16 */
++        int shift = extract32(insn, 14, 1) ? 16 : 24;
++        hn = src_zr(c, rn, HR_RDX);
++        macl_flags_to_env(c);
++        fl_drop(c);
++        x_mov_rr(c, 0, HR_RAX, hn);
++        x_shift_ri(c, XS_SHL, 0, HR_RAX, shift - 1);
++        x_mov_rr(c, 0, HR_RCX, HR_RAX);
++        x_shift_ri(c, XS_SHL, 0, HR_RCX, 1);
++        x_st(c, 0, HR_RCX, HR_ENV, MOFF_NF);
++        x_st(c, 0, HR_RCX, HR_ENV, MOFF_ZF);
++        x_alu_rr(c, XA_XOR, 0, HR_RAX, HR_RCX);
++        x_st(c, 0, HR_RAX, HR_ENV, MOFF_VF);
+         return true;
+     }
+-    if (!S) {
+-        macl_flags_clobber(c);
++    return false;
++}
++
++/* (a, b) whose x86 cmp (sub) or add yields guest flags nzcv; false if no such pair exists */
++static bool flag_pair(bool sub, int sf, int nzcv, uint64_t *pa, uint64_t *pb)
++{
++    uint64_t W = sf ? 64 : 32, top = 1ull << (W - 1), full = sf ? ~0ull : 0xffffffffull;
++    uint64_t cand[] = { 0, 1, 2, full, top, top + 1, top - 1 };
++
++    for (int i = 0; i < ARRAY_SIZE(cand); i++) {
++        for (int j = 0; j < ARRAY_SIZE(cand); j++) {
++            uint64_t a = cand[i], b = cand[j], r;
++            int n, z, cf, v;
++            if (sub) {
++                r = (a - b) & full;
++                cf = a >= b;
++                v = !!(((a ^ b) & (a ^ r)) & top);
++            } else {
++                r = (a + b) & full;
++                cf = r < a;
++                v = !!((~(a ^ b) & (a ^ r)) & top);
++            }
++            n = !!(r & top);
++            z = r == 0;
++            if (((n << 3) | (z << 2) | (cf << 1) | v) == nzcv) {
++                *pa = a;
++                *pb = b;
++                return true;
++            }
++        }
+     }
+-    shifted_rm_to_rax(c, sf, rm, type, amount);
+-    if (rn == 31) {
+-        x_mov_ri(c, HR_RCX, 0);
++    return false;
++}
++
++static bool tr_ccmp(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), sub = extract32(insn, 30, 1);
++    int y = extract32(insn, 16, 5), cond = extract32(insn, 12, 4), imm = extract32(insn, 11, 1);
++    int rn = extract32(insn, 5, 5), nzcv = extract32(insn, 0, 4);
++    int hn, hm, xcc, xa = sub ? XA_SUB : XA_ADD;
++    uint64_t A, B;
++
++    if (!extract32(insn, 29, 1) || extract32(insn, 10, 1) || extract32(insn, 4, 1)) {
++        return false;
++    }
++    hn = rn == 31 ? -1 : macl_rx(c, rn);
++    hm = (imm || y == 31) ? -1 : macl_rx(c, y);
++    if (imm == 0) {
++        y = 0;
++    }
++    xcc = macl_cond(c, cond);
++
++    if (xcc != XC_ALWAYS && flag_pair(sub, sf, nzcv, &A, &B)) {
++        /* branch-free: compare (cond ? rn : A) with (cond ? op2 : B) */
++        x_mov_ri(c, HR_RAX, A);
++        x_mov_ri(c, HR_RDX, B);
++        if (xcc != XC_NEVER) {
++            if (hn < 0) {
++                x_mov_ri(c, HR_RCX, 0);
++            }
++            x_cmov(c, xcc, sf, HR_RAX, hn < 0 ? HR_RCX : hn);
++            if (hm < 0) {
++                x_mov_ri(c, HR_RCX, y);
++            }
++            x_cmov(c, xcc, sf, HR_RDX, hm < 0 ? HR_RCX : hm);
++        }
++        x_alu_rr(c, xa, sf, HR_RAX, HR_RDX);
+     } else {
+-        x_mov_rr(c, sf, HR_RCX, macl_rx(c, rn));
++        int jf = -1, jd = -1;
++        if (xcc != XC_NEVER) {
++            if (xcc != XC_ALWAYS) {
++                jf = x_jcc(c, xcc ^ 1);
++            }
++            if (hn < 0) {
++                zero_in(c, HR_RAX);
++            } else {
++                x_mov_rr(c, 1, HR_RAX, hn);
++            }
++            if (hm < 0) {
++                x_alu_ri(c, xa, sf, HR_RAX, y);
++            } else {
++                x_alu_rr(c, xa, sf, HR_RAX, hm);
++            }
++            if (jf >= 0) {
++                jd = x_jmp(c);
++            }
++        }
++        if (xcc != XC_ALWAYS) {
++            int C = (nzcv >> 1) & 1;
++            uint32_t ef = 2 | ((nzcv >> 3) & 1) << 7 | ((nzcv >> 2) & 1) << 6 |
++                          (sub ? !C : C) | (nzcv & 1) << 11;
++            if (jf >= 0) {
++                x_patch_here(c, jf);
++            }
++            x_e8(c, 0x68);                          /* push imm32; popfq */
++            x_e32(c, ef);
++            x_e8(c, 0x9d);
++            if (jd >= 0) {
++                x_patch_here(c, jd);
++            }
++        }
+     }
+-    x_alu_rr(c, sub ? XA_SUB : XA_ADD, sf, HR_RCX, HR_RAX);
+-    if (S) {
+-        macl_flags_set(c, sub ? MFK_SUB : MFK_ADD);
++    macl_flags_set(c, sub ? MFK_SUB : MFK_ADD);
++    return true;
++}
++
++static bool tr_csel(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), inv = extract32(insn, 30, 1), inc = extract32(insn, 10, 1);
++    int rm = extract32(insn, 16, 5), cond = extract32(insn, 12, 4);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int hn, hm, hd, hf, ht, xcc;
++
++    if (extract32(insn, 29, 1) || extract32(insn, 11, 1)) {
++        return false;
+     }
+-    if (rd != 31) {
+-        x_mov_rr(c, sf, macl_wx(c, rd), HR_RCX);
++    if (rd == 31) {
++        return true;
++    }
++    hn = rn == 31 ? -1 : macl_rx(c, rn);
++    hm = rm == 31 ? -1 : macl_rx(c, rm);
++    xcc = macl_cond(c, cond);
++    hd = macl_wx(c, rd);
++
++    if (hn < 0 && hm < 0 && inc && !inv && xcc < XC_ALWAYS) {     /* cset */
++        x_setcc(c, xcc ^ 1, hd);
++        x_movzx8(c, hd, hd);
++        return true;
++    }
++    /* false value */
++    if (hm < 0) {
++        uint64_t v = (inv && !inc) ? (sf ? ~0ull : 0xffffffffull) : (inc && !inv) ? 1 : 0;
++        hf = HR_RDX;
++        x_mov_ri(c, hf, v);
++    } else if (inv) {
++        hf = HR_RDX;
++        x_mov_rr(c, 1, hf, hm);
++        x_not(c, sf, hf);
++        if (inc) {
++            x_lea(c, sf, hf, hf, 1);
++        }
++    } else if (inc) {
++        hf = HR_RDX;
++        x_lea(c, sf, hf, hm, 1);
++    } else {
++        hf = hm;
++    }
++    ht = hn < 0 ? zero_in(c, HR_RAX) : hn;
++    if (xcc == XC_ALWAYS) {
++        x_mov_rr(c, sf, hd, ht);
++    } else if (xcc == XC_NEVER) {
++        x_mov_rr(c, sf, hd, hf);
++    } else if (hd == ht) {
++        x_cmov(c, xcc ^ 1, sf, hd, hf);
++    } else if (hd == hf) {
++        x_cmov(c, xcc, sf, hd, ht);
++    } else {
++        x_mov_rr(c, sf, hd, hf);
++        x_cmov(c, xcc, sf, hd, ht);
+     }
+     return true;
+ }
+ 
+-bool macl_tr_int(MaclCtx *c)
++/* ------------------------------------------------------ 2-source, 1-source */
++
++static void emit_div(MaclCtx *c, int sf, bool sign, int hd, int hn, int hm)
++{
++    int jz, jm = -1, jd1, jd2 = -1;
++
++    macl_flags_clobber(c);
++    x_test_rr(c, sf, hm, hm);
++    jz = x_jcc(c, XC_E);
++    if (sign) {
++        int jn;
++        x_alu_ri(c, XA_CMP, sf, hm, -1);
++        jn = x_jcc(c, XC_NE);
++        x_mov_rr(c, sf, HR_RAX, hn);
++        x_grp3(c, 3, sf, HR_RAX);                  /* x / -1 = -x, INT_MIN stays INT_MIN */
++        jm = x_jmp(c);
++        x_patch_here(c, jn);
++        x_mov_rr(c, sf, HR_RAX, hn);
++        if (sf) {
++            x_e8(c, 0x48);
++        }
++        x_e8(c, 0x99);                             /* cdq / cqo */
++        x_grp3(c, 7, sf, hm);
++    } else {
++        x_mov_rr(c, sf, HR_RAX, hn);
++        x_mov_ri(c, HR_RDX, 0);
++        x_grp3(c, 6, sf, hm);
++    }
++    jd1 = x_jmp(c);
++    x_patch_here(c, jz);
++    x_mov_ri(c, HR_RAX, 0);
++    x_patch_here(c, jd1);
++    if (jm >= 0) {
++        x_patch_here(c, jm);
++    }
++    (void)jd2;
++    x_mov_rr(c, sf, hd, HR_RAX);
++}
++
++static bool tr_dp2(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), opcode = extract32(insn, 10, 6);
++    int rm = extract32(insn, 16, 5), rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int hn, hm, hd;
+ 
+-    if ((insn & 0x1f000000) == 0x11000000) {
+-        return tr_addsub_imm(c);
++    if (extract32(insn, 29, 1)) {
++        return false;                            /* SUBPS */
+     }
+-    if ((insn & 0x1f800000) == 0x12800000) {
+-        return tr_movw(c);
++    switch (opcode) {
++    case 2: case 3:                              /* udiv / sdiv */
++        if (rd == 31) {
++            return true;
++        }
++        if (rn == 31 || rm == 31) {
++            x_mov_ri(c, macl_wx(c, rd), 0);
++            return true;
++        }
++        hn = macl_rx(c, rn);
++        hm = macl_rx(c, rm);
++        hd = macl_wx(c, rd);
++        emit_div(c, sf, opcode == 3, hd, hn, hm);
++        return true;
++    case 8: case 9: case 10: case 11:            /* lslv / lsrv / asrv / rorv */
++        if (rd == 31) {
++            return true;
++        }
++        if (rn == 31) {
++            x_mov_ri(c, macl_wx(c, rd), 0);
++            return true;
++        }
++        hn = macl_rx(c, rn);
++        if (rm == 31) {
++            x_mov_rr(c, sf, macl_wx(c, rd), hn);
++            return true;
++        }
++        hm = macl_rx(c, rm);
++        hd = macl_wx(c, rd);
++        if (opcode != 11) {
++            x_shx(c, opcode == 8 ? XS_SHL : opcode == 9 ? XS_SHR : XS_SAR, sf, hd, hn, hm);
++            return true;
++        }
++        macl_flags_clobber(c);
++        x_mov_rr(c, sf, HR_RAX, hn);
++        x_mov_rr(c, 0, HR_RCX, hm);
++        x_shift_cl(c, XS_ROR, sf, HR_RAX);
++        x_mov_rr(c, sf, hd, HR_RAX);
++        return true;
++    case 16: case 17: case 18: case 19:          /* crc32 */
++    case 20: case 21: case 22: case 23: {        /* crc32c */
++        int sz = opcode & 3;
++        if (!dc_isar_feature(aa64_crc32, &c->dc) || sf != (sz == 3)) {
++            return false;
++        }
++        if (rd == 31) {
++            return true;
++        }
++        if (opcode & 4) {
++            hn = src_zr(c, rn, HR_RAX);
++            hm = src_zr(c, rm, HR_RDX);
++            hd = macl_wx(c, rd);
++            x_mov_rr(c, 0, HR_RAX, hn);
++            x_crc32c(c, sz, HR_RAX, hm);
++            x_mov_rr(c, 0, hd, HR_RAX);
++            return true;
++        }
++        macl_slow_begin(c);
++        if (rn == 31) {
++            x_mov_ri(c, HR_RDI, 0);
++        } else {
++            macl_arg_gpr(c, HR_RDI, rn);
++        }
++        if (rm == 31) {
++            x_mov_ri(c, HR_RSI, 0);
++        } else {
++            macl_arg_gpr(c, HR_RSI, rm);
++        }
++        x_mov_ri(c, HR_RDX, 1 << sz);
++        x_call_abs(c, HELPER(crc32_64));
++        macl_slow_end(c, -1);
++        x_mov_rr(c, 0, macl_wx(c, rd), HR_RAX);
++        return true;
+     }
+-    if ((insn & 0x1f000000) == 0x10000000) {
+-        return tr_adr(c);
++    case 24: case 25: case 26: case 27:          /* smax / umax / smin / umin */
++        if (!dc_isar_feature(aa64_cssc, &c->dc)) {
++            return false;
++        }
++        if (rd == 31) {
++            return true;
++        }
++        hn = src_zr(c, rn, HR_RDX);
++        hm = rm == 31 ? -1 : macl_rx(c, rm);
++        minmax(c, sf, opcode & 3, rd, hn, hm, 0);
++        return true;
+     }
+-    if ((insn & 0x1f000000) == 0x0a000000) {
+-        return tr_logic_reg(c);
++    return false;
++}
++
++/* x = ((x >> s) & m) | ((x & m) << s), m in RDX; x in RAX; clobbers RCX */
++static void swap_bits(MaclCtx *c, int w, uint64_t m, int s)
++{
++    x_mov_ri(c, HR_RDX, w ? m : (uint32_t)m);
++    x_mov_rr(c, w, HR_RCX, HR_RAX);
++    x_shift_ri(c, XS_SHR, w, HR_RCX, s);
++    x_alu_rr(c, XA_AND, w, HR_RCX, HR_RDX);
++    x_alu_rr(c, XA_AND, w, HR_RAX, HR_RDX);
++    x_shift_ri(c, XS_SHL, w, HR_RAX, s);
++    x_alu_rr(c, XA_OR, w, HR_RAX, HR_RCX);
++}
++
++static bool tr_dp1(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), opcode = extract32(insn, 10, 6);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int W = sf ? 64 : 32, hn, hd;
++
++    if (extract32(insn, 29, 1) || extract32(insn, 16, 5) || opcode > 8 || (opcode == 3 && !sf)) {
++        return false;
+     }
+-    if ((insn & 0x1f000000) == 0x0b000000) {
+-        return tr_addsub_reg(c);
++    if (opcode >= 6 && !dc_isar_feature(aa64_cssc, &c->dc)) {
++        return false;
++    }
++    if (rd == 31) {
++        return true;
++    }
++    hn = src_zr(c, rn, HR_RDX);
++    switch (opcode) {
++    case 0:                                      /* rbit */
++        macl_flags_clobber(c);
++        x_mov_rr(c, sf, HR_RAX, hn);
++        x_bswap(c, sf, HR_RAX);
++        swap_bits(c, sf, 0x0f0f0f0f0f0f0f0full, 4);
++        swap_bits(c, sf, 0x3333333333333333ull, 2);
++        swap_bits(c, sf, 0x5555555555555555ull, 1);
++        x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
++        return true;
++    case 1:                                      /* rev16 */
++        if (!sf) {
++            hd = macl_wx(c, rd);
++            x_mov_rr(c, 0, hd, hn);
++            x_bswap(c, 0, hd);
++            x_rorx(c, 0, hd, hd, 16);
++            return true;
++        }
++        macl_flags_clobber(c);
++        x_mov_rr(c, 1, HR_RAX, hn);
++        swap_bits(c, 1, 0x00ff00ff00ff00ffull, 8);
++        x_mov_rr(c, 1, macl_wx(c, rd), HR_RAX);
++        return true;
++    case 2:                                      /* rev32 (sf=1) / rev (sf=0) */
++    case 3:                                      /* rev64 */
++        hd = macl_wx(c, rd);
++        x_mov_rr(c, sf, hd, hn);
++        x_bswap(c, sf, hd);
++        if (sf && opcode == 2) {
++            x_rorx(c, 1, hd, hd, 32);
++        }
++        return true;
++    case 4:                                      /* clz */
++        macl_flags_clobber(c);
++        x_lzcnt(c, sf, macl_wx(c, rd), hn);
++        return true;
++    case 5:                                      /* cls */
++        macl_flags_clobber(c);
++        x_mov_ri(c, HR_RCX, W - 1);
++        x_shx(c, XS_SAR, sf, HR_RAX, hn, HR_RCX);
++        x_alu_rr(c, XA_XOR, sf, HR_RAX, hn);
++        x_lzcnt(c, sf, HR_RAX, HR_RAX);
++        x_lea(c, sf, macl_wx(c, rd), HR_RAX, -1);
++        return true;
++    case 6:                                      /* ctz */
++        macl_flags_clobber(c);
++        x_tzcnt(c, sf, macl_wx(c, rd), hn);
++        return true;
++    case 7:                                      /* cnt */
++        macl_flags_clobber(c);
++        x_popcnt(c, sf, macl_wx(c, rd), hn);
++        return true;
++    case 8:                                      /* abs */
++        macl_flags_clobber(c);
++        x_mov_rr(c, sf, HR_RAX, hn);
++        x_grp3(c, 3, sf, HR_RAX);
++        x_cmov(c, XC_S, sf, HR_RAX, hn);
++        x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
++        return true;
+     }
+     return false;
+ }
++
++/* ---------------------------------------------------------------- 3-source */
++
++static bool tr_dp3(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), op31 = extract32(insn, 21, 3), o0 = extract32(insn, 15, 1);
++    int rm = extract32(insn, 16, 5), ra = extract32(insn, 10, 5);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int hn, hm, ha, hd, w;
++    bool widen = op31 == 1 || op31 == 5;
++
++    if (extract32(insn, 29, 2)) {
++        return false;
++    }
++    switch (op31) {
++    case 0:
++        break;
++    case 1: case 5:
++        if (!sf) {
++            return false;
++        }
++        break;
++    case 2: case 6:
++        if (!sf || o0 || ra != 31) {
++            return false;
++        }
++        if (rd == 31) {
++            return true;
++        }
++        if (rn == 31 || rm == 31) {
++            x_mov_ri(c, macl_wx(c, rd), 0);
++            return true;
++        }
++        hn = macl_rx(c, rn);
++        hm = macl_rx(c, rm);
++        hd = macl_wx(c, rd);
++        if (op31 == 6) {                         /* umulh: flag-neutral mulx */
++            x_mov_rr(c, 1, HR_RDX, hn);
++            x_mulx(c, 1, hd, HR_RCX, hm);
++        } else {                                 /* smulh */
++            macl_flags_clobber(c);
++            x_mov_rr(c, 1, HR_RAX, hn);
++            x_grp3(c, 5, 1, hm);
++            x_mov_rr(c, 1, hd, HR_RDX);
++        }
++        return true;
++    default:
++        return false;
++    }
++    if (rd == 31) {
++        return true;
++    }
++    w = widen ? 1 : sf;
++    ha = ra == 31 ? -1 : macl_rx(c, ra);
++    if (rn == 31 || rm == 31) {                  /* product is 0 */
++        hd = macl_wx(c, rd);
++        if (ha < 0) {
++            x_mov_ri(c, hd, 0);
++        } else {
++            x_mov_rr(c, sf, hd, ha);
++        }
++        return true;
++    }
++    hn = macl_rx(c, rn);
++    hm = macl_rx(c, rm);
++    if (widen) {
++        if (op31 == 1) {
++            x_movsx32(c, HR_RAX, hn);
++            x_movsx32(c, HR_RDX, hm);
++        } else {
++            x_mov_rr(c, 0, HR_RAX, hn);
++            x_mov_rr(c, 0, HR_RDX, hm);
++        }
++        hn = HR_RAX;
++        hm = HR_RDX;
++    }
++    if (!fl_busy(c)) {
++        macl_flags_clobber(c);
++        if (ha < 0 && !o0) {                     /* mul, in place */
++            hd = macl_wx(c, rd);
++            if (hd == hn) {
++                x_imul_rr(c, w, hd, hm);
++            } else if (hd == hm) {
++                x_imul_rr(c, w, hd, hn);
++            } else {
++                x_mov_rr(c, w, hd, hn);
++                x_imul_rr(c, w, hd, hm);
++            }
++            return true;
++        }
++        if (hn != HR_RAX) {
++            x_mov_rr(c, w, HR_RAX, hn);
++        }
++        x_imul_rr(c, w, HR_RAX, hm);
++    } else {
++        if (hm != HR_RDX) {
++            x_mov_rr(c, w, HR_RDX, hm);
++        }
++        x_mulx(c, w, HR_RCX, HR_RAX, hn);
++    }
++    hd = macl_wx(c, rd);
++    if (!o0) {
++        if (ha < 0) {
++            x_mov_rr(c, sf, hd, HR_RAX);
++        } else {
++            x_leax(c, sf, hd, ha, HR_RAX, 0, 0);
++        }
++    } else {
++        x_not(c, w, HR_RAX);
++        if (ha < 0) {
++            x_lea(c, sf, hd, HR_RAX, 1);
++        } else {
++            x_leax(c, sf, hd, ha, HR_RAX, 0, 1);
++        }
++    }
++    return true;
++}
++
++/* -------------------------------------------------------------- dispatch */
++
++bool macl_tr_int(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++
++    if (extract32(insn, 26, 3) == 4) {           /* data processing, immediate */
++        switch (extract32(insn, 23, 3)) {
++        case 0: case 1:
++            return tr_adr(c);
++        case 2:
++            return tr_addsub_imm(c);
++        case 3:
++            return extract32(insn, 22, 1) ? tr_minmax_imm(c) : false;    /* addg/subg: MTE */
++        case 4:
++            return tr_logic_imm(c);
++        case 5:
++            return tr_movw(c);
++        case 6:
++            return tr_bitfield(c);
++        default:
++            return tr_extr(c);
++        }
++    }
++    if (extract32(insn, 25, 3) != 5) {
++        return false;
++    }
++    if (!extract32(insn, 28, 1)) {
++        if (!extract32(insn, 24, 1)) {
++            return tr_logic_reg(c);
++        }
++        return extract32(insn, 21, 1) ? tr_addsub_ext(c) : tr_addsub_reg(c);
++    }
++    switch (extract32(insn, 21, 8)) {
++    case 0xd0:
++        return extract32(insn, 10, 6) == 0 ? tr_adc(c) : tr_rmif_setf(c);
++    case 0xd2:
++        return tr_ccmp(c);
++    case 0xd4:
++        return tr_csel(c);
++    case 0xd6:
++        return extract32(insn, 30, 1) ? tr_dp1(c) : tr_dp2(c);
++    default:
++        if (extract32(insn, 24, 5) == 0x1b) {
++            return tr_dp3(c);
++        }
++        return false;
++    }
++}
+-- 
+2.56.1
+

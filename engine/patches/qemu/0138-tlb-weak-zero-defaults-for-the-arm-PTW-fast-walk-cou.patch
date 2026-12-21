@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:43:23 +0000
+Subject: [PATCH 138/225] tlb: weak zero defaults for the arm PTW fast-walk
+ counters so cputlb.c links in every softmmu target
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index bfccda8..3df1d14 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -306,7 +306,12 @@ uint64_t tlbstat_fill[16], tlbstat_fullflush[16], tlbstat_lpflush, tlbstat_range
+ extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+ extern uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_nosync, tlbstat_syncwait;
+-extern uint64_t ptw_fast_hits, ptw_fast_declines;
++/*
++ * Filled in by the arm page-table walker; zero for other targets (weak defaults so generic
++ * cputlb.c links into every softmmu target).
++ */
++__attribute__((weak)) uint64_t ptw_fast_hits, ptw_fast_declines;
++__attribute__((weak)) uint64_t ptw_dbg[64];
+ static void tlbprof_print(int secs)
+ {
+     uint64_t fast_decl;
+@@ -347,7 +352,6 @@ static void tlbprof_print(int secs)
+         }
+     }
+     {
+-        extern uint64_t ptw_dbg[64];
+         n += snprintf(buf + n, sizeof(buf) - n, " | decl");
+         for (int i = 0; i < 16; i++) {
+             if (ptw_dbg[i]) {
+-- 
+2.56.1
+

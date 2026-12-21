@@ -1,0 +1,851 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:22:55 +0000
+Subject: [PATCH 048/225] macl simd-fp: scalar AdvSIMD three-same/compare-zero,
+ unary FP (sqrt, frint*, frecpe/frsqrte/frecpx), vector and scalar fp<->int
+ conversions, FCVTN/FCVTL/FCVTXN, inline FABS/FNEG
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 804 ++++++++++++++++++++++++++++--
+ 1 file changed, 775 insertions(+), 29 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index 94eb00a..28408ea 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -493,6 +493,769 @@ TRANS_FEAT(FAMIN, aa64_faminmax, do_fp3_vector, a, 0, f_vector_famin)
+ FN3(f_vector_fscale, gvec_fscale_h, gvec_fscale_s, gvec_fscale_d)
+ TRANS_FEAT(FSCALE, aa64_f8cvt, do_fp3_vector, a, 0, f_vector_fscale)
+ 
++/* ------------------------------------------------------------ runtime helpers (C, out of line) */
++
++/*
++ * Instructions TCG expands inline as a short sequence of scalar helper calls run here as one C
++ * function that makes the same helper calls in the same order on env: fn(env, pk, helper).
++ * The helpers are called through generic register-ABI types (an i32/f16/f32 argument is passed
++ * zero-extended in a 64-bit register, a 32-bit result is truncated), which is exactly what the
++ * SysV x86-64 calling convention guarantees.
++ */
++typedef uint64_t RtFn1(uint64_t, void *);
++typedef uint64_t RtFn2(uint64_t, uint64_t, void *);
++typedef uint64_t RtFn2i(uint64_t, uint32_t, void *);
++typedef uint64_t RtFn2x(uint64_t, void *, uint32_t);
++
++/* packed operand word */
++#define PK_RD(x)     ((uint64_t)(x))
++#define PK_RN(x)     ((uint64_t)(x) << 5)
++#define PK_RM(x)     ((uint64_t)(x) << 10)
++#define PK_MRG(x)    ((uint64_t)(x) << 15)
++#define PK_ESZ(x)    ((uint64_t)(x) << 20)
++#define PK_Q(x)      ((uint64_t)(x) << 22)
++#define PK_NEP(x)    ((uint64_t)(x) << 23)
++#define PK_RMODE(x)  ((uint64_t)((x) + 1) << 24)     /* ARMFPRounding, -1 = keep */
++#define PK_FPST(x)   ((uint64_t)(x) << 28)
++#define PK_VL(x)     ((uint64_t)((x) >> 3) << 32)
++#define PK_SHIFT(x)  ((uint64_t)(x) << 40)
++#define PK_MISC(x)   ((uint64_t)(x) << 48)
++
++#define U_RD(p)    ((p) & 31)
++#define U_RN(p)    (((p) >> 5) & 31)
++#define U_RM(p)    (((p) >> 10) & 31)
++#define U_MRG(p)   (((p) >> 15) & 31)
++#define U_ESZ(p)   (((p) >> 20) & 3)
++#define U_Q(p)     (((p) >> 22) & 1)
++#define U_NEP(p)   (((p) >> 23) & 1)
++#define U_RMODE(p) ((int)(((p) >> 24) & 15) - 1)
++#define U_FPST(p)  (((p) >> 28) & 15)
++#define U_VL(p)    ((int)(((p) >> 32) & 0xff) << 3)
++#define U_SHIFT(p) ((uint32_t)(((p) >> 40) & 0xff))
++#define U_MISC(p)  ((unsigned)((p) >> 48))
++
++static uint8_t *rt_vreg(CPUARMState *env, int r)
++{
++    return (uint8_t *)&env->vfp.zregs[r];
++}
++
++static uint64_t rt_get(CPUARMState *env, int r, int idx, MemOp mop)
++{
++    uint8_t *p = rt_vreg(env, r) + (idx << (mop & MO_SIZE));
++    switch (mop) {
++    case MO_8: return *(uint8_t *)p;
++    case MO_16: return *(uint16_t *)p;
++    case MO_32: return *(uint32_t *)p;
++    case MO_64: return *(uint64_t *)p;
++    case MO_8 | MO_SIGN: return (int64_t)*(int8_t *)p;
++    case MO_16 | MO_SIGN: return (int64_t)*(int16_t *)p;
++    case MO_32 | MO_SIGN: return (int64_t)*(int32_t *)p;
++    default: return *(uint64_t *)p;
++    }
++}
++
++static void rt_put(CPUARMState *env, int r, int idx, MemOp size, uint64_t v)
++{
++    uint8_t *p = rt_vreg(env, r) + (idx << size);
++    switch (size) {
++    case MO_8: *(uint8_t *)p = v; break;
++    case MO_16: *(uint16_t *)p = v; break;
++    case MO_32: *(uint32_t *)p = v; break;
++    default: *(uint64_t *)p = v; break;
++    }
++}
++
++static void rt_clear_from(CPUARMState *env, int r, int from, int vl)
++{
++    if (from < vl) {
++        memset(rt_vreg(env, r) + from, 0, vl - from);
++    }
++}
++
++/* write_fp_dreg / write_fp_sreg (esz MO_64 / other: v zero-extended from 32 bits) */
++static void rt_write_fp(CPUARMState *env, int rd, int esz, uint64_t v, int vl)
++{
++    rt_put(env, rd, 0, MO_64, esz == MO_64 ? v : (uint32_t)v);
++    rt_clear_from(env, rd, 8, vl);
++}
++
++/* write_fp_{d,s,h}reg_merging */
++static void rt_write_fp_merging(CPUARMState *env, int rd, int mrg, int esz, uint64_t v,
++                                bool nep, int vl)
++{
++    if (!nep) {
++        rt_write_fp(env, rd, esz, v, vl);
++        return;
++    }
++    if (rd != mrg) {
++        memmove(rt_vreg(env, rd), rt_vreg(env, mrg), 16);
++    }
++    rt_clear_from(env, rd, 16, vl);
++    rt_put(env, rd, 0, esz, v);
++}
++
++static float_status *rt_fpst(CPUARMState *env, uint64_t pk)
++{
++    return &env->vfp.fp_status[U_FPST(pk)];
++}
++
++static int rt_set_rmode(uint64_t pk, float_status *st)
++{
++    int rm = U_RMODE(pk);
++    int old = get_float_rounding_mode(st);
++    if (rm >= 0) {
++        set_float_rounding_mode(arm_rmode_to_sf(rm), st);
++    }
++    return old;
++}
++
++static void rt_restore_rmode(uint64_t pk, float_status *st, int old)
++{
++    if (U_RMODE(pk) >= 0) {
++        set_float_rounding_mode(old, st);
++    }
++}
++
++/* do_fp1_scalar (MISC bit 0 clear) and do_fp1_vector (bit 0 set) */
++static void rt_fp1(CPUARMState *env, uint64_t pk, RtFn1 *fn)
++{
++    float_status *st = rt_fpst(env, pk);
++    int esz = U_ESZ(pk), vl = U_VL(pk);
++    int old = rt_set_rmode(pk, st);
++
++    if (U_MISC(pk) & 1) {
++        int n = esz == MO_64 ? 2 : (U_Q(pk) ? 16 : 8) >> esz;
++        for (int i = 0; i < n; i++) {
++            uint64_t r = fn(rt_get(env, U_RN(pk), i, esz), st);
++            rt_put(env, U_RD(pk), i, esz, r);
++        }
++        rt_clear_from(env, U_RD(pk), U_Q(pk) ? 16 : 8, vl);
++    } else {
++        /* MISC bit 1: f64 in, f32 out (FCVTXN) */
++        int wesz = U_MISC(pk) & 2 ? MO_32 : esz;
++        uint64_t r = fn(rt_get(env, U_RN(pk), 0, esz), st);
++        if (wesz != MO_64) {
++            r = (uint32_t)r;
++        }
++        rt_write_fp_merging(env, U_RD(pk), U_RD(pk), wesz, r, U_NEP(pk), vl);
++    }
++    rt_restore_rmode(pk, st, old);
++}
++
++/*
++ * do_fp3_scalar: fn(n, m); MISC bit 0: m is the constant 0 (do_fcmp0_s), bit 1: swap operands,
++ * bit 2: plain write_fp_*reg instead of the merging form.
++ */
++static void rt_fp3s(CPUARMState *env, uint64_t pk, RtFn2 *fn)
++{
++    float_status *st = rt_fpst(env, pk);
++    int esz = U_ESZ(pk), misc = U_MISC(pk);
++    uint64_t n = rt_get(env, U_RN(pk), 0, esz);
++    uint64_t m = misc & 1 ? 0 : rt_get(env, U_RM(pk), 0, esz);
++    uint64_t r = misc & 2 ? fn(m, n, st) : fn(n, m, st);
++
++    if (esz != MO_64) {
++        r = (uint32_t)r;
++    }
++    if (misc & 4) {
++        rt_write_fp(env, U_RD(pk), esz, r, U_VL(pk));
++    } else {
++        rt_write_fp_merging(env, U_RD(pk), U_MRG(pk), esz, r, U_NEP(pk), U_VL(pk));
++    }
++}
++
++/* do_cvtf_f: int (element 0 of Vn, MISC = source MemOp incl. sign) -> fp, merging into Vd */
++static void rt_cvtf(CPUARMState *env, uint64_t pk, RtFn2i *fn)
++{
++    float_status *st = rt_fpst(env, pk);
++    int esz = U_ESZ(pk);
++    uint64_t v = rt_get(env, U_RN(pk), 0, U_MISC(pk));
++    uint64_t r = fn(v, U_SHIFT(pk), st);
++
++    if (esz != MO_64) {
++        r = (uint32_t)r;
++    }
++    rt_write_fp_merging(env, U_RD(pk), U_RD(pk), esz, r, U_NEP(pk), U_VL(pk));
++}
++
++/* do_fcvt_f: fp (element 0 of Vn, size esz) -> int of MemOp size MISC, into element 0 of Vd */
++static void rt_fcvt(CPUARMState *env, uint64_t pk, RtFn2i *fn)
++{
++    float_status *st = rt_fpst(env, pk);
++    int esz = U_ESZ(pk), out = U_MISC(pk) & MO_SIZE;
++    int old = rt_set_rmode(pk, st);
++    uint64_t r = fn(rt_get(env, U_RN(pk), 0, esz), U_SHIFT(pk), st);
++
++    rt_restore_rmode(pk, st, old);
++    if (out != MO_64) {
++        r = (uint32_t)r;
++    }
++    if (!U_NEP(pk)) {
++        rt_clear_from(env, U_RD(pk), 0, U_VL(pk));
++    }
++    rt_put(env, U_RD(pk), 0, out, r);
++}
++
++/* FCVTN/FCVTXN/BFCVTN (vector): two 64-bit halves of Vn narrowed to 32 bits each */
++static void rt_narrow(CPUARMState *env, uint64_t pk, RtFn1 *fn)
++{
++    float_status *st = rt_fpst(env, pk);
++    int q = U_Q(pk), misc = U_MISC(pk);
++    uint64_t t[2];
++
++    for (int i = 0; i < 2; i++) {
++        uint64_t n = rt_get(env, U_RN(pk), i, MO_64);
++        if (misc == 1) {
++            /* gen_fcvtn_hs: f32 pair -> f16 pair with FPCR.AHP */
++            RtFn2x *f = (RtFn2x *)fn;
++            uint32_t ahp = extract32(env->vfp.fpcr, 26, 1);
++            uint32_t lo = f((uint32_t)n, st, ahp), hi = f(n >> 32, st, ahp);
++            t[i] = (uint32_t)deposit32(lo, 16, 16, hi);
++        } else {
++            t[i] = (uint32_t)fn(n, st);
++        }
++    }
++    rt_put(env, U_RD(pk), q ? 2 : 0, MO_32, t[0]);
++    rt_put(env, U_RD(pk), q ? 3 : 1, MO_32, t[1]);
++    rt_clear_from(env, U_RD(pk), q ? 16 : 8, U_VL(pk));
++}
++
++/* FCVTL: widen the low/high half of Vn */
++static void rt_fcvtl(CPUARMState *env, uint64_t pk, void *unused)
++{
++    int q = U_Q(pk);
++    uint64_t t[4];
++
++    if (U_ESZ(pk) == MO_64) {
++        float_status *st = &env->vfp.fp_status[FPST_A64];
++        for (int i = 0; i < 2; i++) {
++            t[i] = HELPER(vfp_fcvtds)(rt_get(env, U_RN(pk), (q ? 2 : 0) + i, MO_32), st);
++        }
++        for (int i = 0; i < 2; i++) {
++            rt_put(env, U_RD(pk), i, MO_64, t[i]);
++        }
++    } else {
++        float_status *st = &env->vfp.fp_status[FPST_A64_F16];
++        uint32_t ahp = extract32(env->vfp.fpcr, 26, 1);
++        for (int i = 0; i < 4; i++) {
++            t[i] = HELPER(vfp_fcvt_f16_to_f32)(rt_get(env, U_RN(pk), (q ? 4 : 0) + i, MO_16),
++                                               st, ahp);
++        }
++        for (int i = 0; i < 4; i++) {
++            rt_put(env, U_RD(pk), i, MO_32, t[i]);
++        }
++    }
++    rt_clear_from(env, U_RD(pk), 16, U_VL(pk));
++}
++
++/* call rtfn(env, pk, helper) */
++static void emit_rt(MaclCtx *c, void *rtfn, uint64_t pk, void *helper)
++{
++    macl_slow_begin(c);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_mov_ri(c, HR_RSI, pk | PK_VL(c->dc.vl));
++    x_mov_ri(c, HR_RDX, (uintptr_t)helper);
++    x_call_abs(c, rtfn);
++    macl_slow_end(c, -1);
++}
++
++/* ------------------------------------------------------------ scalar three same / compare 0 */
++
++typedef struct FPScalar {
++    void *h, *s, *d;
++} FPScalar;
++
++static void *fps_fn(const FPScalar *f, MemOp esz)
++{
++    return esz == MO_64 ? f->d : esz == MO_32 ? f->s : f->h;
++}
++
++static bool do_fp3_scalar_with_fpsttype(DisasContext *s, arg_rrr_e *a, const FPScalar *f,
++                                        int mergereg, ARMFPStatusFlavour fpsttype)
++{
++    switch (a->esz) {
++    case MO_64:
++    case MO_32:
++        break;
++    case MO_16:
++        if (!dc_isar_feature(aa64_fp16, s)) {
++            return false;
++        }
++        break;
++    default:
++        return false;
++    }
++    if (fp_access_check(s)) {
++        emit_rt(mc(s), rt_fp3s, PK_RD(a->rd) | PK_RN(a->rn) | PK_RM(a->rm) | PK_MRG(mergereg) |
++                PK_ESZ(a->esz) | PK_NEP(s->fpcr_nep) | PK_FPST(fpsttype), fps_fn(f, a->esz));
++    }
++    return true;
++}
++
++static bool do_fp3_scalar(DisasContext *s, arg_rrr_e *a, const FPScalar *f, int mergereg)
++{
++    return do_fp3_scalar_with_fpsttype(s, a, f, mergereg,
++                                       a->esz == MO_16 ? FPST_A64_F16 : FPST_A64);
++}
++
++static bool do_fp3_scalar_ah_2fn(DisasContext *s, arg_rrr_e *a, const FPScalar *fnormal,
++                                 const FPScalar *fah, int mergereg)
++{
++    return do_fp3_scalar_with_fpsttype(s, a, s->fpcr_ah ? fah : fnormal, mergereg,
++                                       select_ah_fpst(s, a->esz));
++}
++
++static bool do_fp3_scalar_2fn(DisasContext *s, arg_rrr_e *a, const FPScalar *fnormal,
++                              const FPScalar *fah, int mergereg)
++{
++    return do_fp3_scalar(s, a, s->fpcr_ah ? fah : fnormal, mergereg);
++}
++
++/* gen_vfp_abs* / gen_vfp_ah_abs* after a subtraction (FABD) */
++static uint64_t rt_fabd_h(uint64_t n, uint64_t m, void *st)
++{ return (uint32_t)HELPER(vfp_subh)(n, m, st) & 0x7fff; }
++static uint64_t rt_fabd_s(uint64_t n, uint64_t m, void *st)
++{ return (uint32_t)HELPER(vfp_subs)(n, m, st) & 0x7fffffffu; }
++static uint64_t rt_fabd_d(uint64_t n, uint64_t m, void *st)
++{ return HELPER(vfp_subd)(n, m, st) & INT64_MAX; }
++static uint64_t rt_fabd_ah_h(uint64_t n, uint64_t m, void *st)
++{
++    uint32_t r = (uint32_t)HELPER(vfp_subh)(n, m, st);
++    return (r & 0x7fff) > 0x7c00 ? r : (r & 0x7fff);
++}
++static uint64_t rt_fabd_ah_s(uint64_t n, uint64_t m, void *st)
++{
++    uint32_t r = HELPER(vfp_subs)(n, m, st);
++    return (r & 0x7fffffffu) > 0x7f800000u ? r : (r & 0x7fffffffu);
++}
++static uint64_t rt_fabd_ah_d(uint64_t n, uint64_t m, void *st)
++{
++    uint64_t r = HELPER(vfp_subd)(n, m, st);
++    return (r & INT64_MAX) > 0x7ff0000000000000ull ? r : (r & INT64_MAX);
++}
++
++static const FPScalar f_scalar_fmulx = {
++    HELPER(advsimd_mulxh), HELPER(vfp_mulxs), HELPER(vfp_mulxd),
++};
++TRANS(FMULX_s, do_fp3_scalar, a, &f_scalar_fmulx, a->rn)
++
++static const FPScalar f_scalar_fcmeq = {
++    HELPER(advsimd_ceq_f16), HELPER(neon_ceq_f32), HELPER(neon_ceq_f64),
++};
++TRANS(FCMEQ_s, do_fp3_scalar, a, &f_scalar_fcmeq, a->rm)
++static const FPScalar f_scalar_fcmge = {
++    HELPER(advsimd_cge_f16), HELPER(neon_cge_f32), HELPER(neon_cge_f64),
++};
++TRANS(FCMGE_s, do_fp3_scalar, a, &f_scalar_fcmge, a->rm)
++static const FPScalar f_scalar_fcmgt = {
++    HELPER(advsimd_cgt_f16), HELPER(neon_cgt_f32), HELPER(neon_cgt_f64),
++};
++TRANS(FCMGT_s, do_fp3_scalar, a, &f_scalar_fcmgt, a->rm)
++static const FPScalar f_scalar_facge = {
++    HELPER(advsimd_acge_f16), HELPER(neon_acge_f32), HELPER(neon_acge_f64),
++};
++TRANS(FACGE_s, do_fp3_scalar, a, &f_scalar_facge, a->rm)
++static const FPScalar f_scalar_facgt = {
++    HELPER(advsimd_acgt_f16), HELPER(neon_acgt_f32), HELPER(neon_acgt_f64),
++};
++TRANS(FACGT_s, do_fp3_scalar, a, &f_scalar_facgt, a->rm)
++
++static const FPScalar f_scalar_fabd = { rt_fabd_h, rt_fabd_s, rt_fabd_d };
++static const FPScalar f_scalar_ah_fabd = { rt_fabd_ah_h, rt_fabd_ah_s, rt_fabd_ah_d };
++TRANS(FABD_s, do_fp3_scalar_2fn, a, &f_scalar_fabd, &f_scalar_ah_fabd, a->rn)
++
++static const FPScalar f_scalar_frecps = {
++    HELPER(recpsf_f16), HELPER(recpsf_f32), HELPER(recpsf_f64),
++};
++static const FPScalar f_scalar_ah_frecps = {
++    HELPER(recpsf_ah_f16), HELPER(recpsf_ah_f32), HELPER(recpsf_ah_f64),
++};
++TRANS(FRECPS_s, do_fp3_scalar_ah_2fn, a, &f_scalar_frecps, &f_scalar_ah_frecps, a->rn)
++static const FPScalar f_scalar_frsqrts = {
++    HELPER(rsqrtsf_f16), HELPER(rsqrtsf_f32), HELPER(rsqrtsf_f64),
++};
++static const FPScalar f_scalar_ah_frsqrts = {
++    HELPER(rsqrtsf_ah_f16), HELPER(rsqrtsf_ah_f32), HELPER(rsqrtsf_ah_f64),
++};
++TRANS(FRSQRTS_s, do_fp3_scalar_ah_2fn, a, &f_scalar_frsqrts, &f_scalar_ah_frsqrts, a->rn)
++
++static bool do_fcmp0_s(DisasContext *s, arg_rr_e *a, const FPScalar *f, bool swap)
++{
++    switch (a->esz) {
++    case MO_64:
++    case MO_32:
++        break;
++    case MO_16:
++        if (!dc_isar_feature(aa64_fp16, s)) {
++            return false;
++        }
++        break;
++    default:
++        return false;
++    }
++    if (fp_access_check(s)) {
++        emit_rt(mc(s), rt_fp3s, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) |
++                PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64) | PK_MISC(1 | swap << 1 | 4),
++                fps_fn(f, a->esz));
++    }
++    return true;
++}
++
++TRANS(FCMEQ0_s, do_fcmp0_s, a, &f_scalar_fcmeq, false)
++TRANS(FCMGT0_s, do_fcmp0_s, a, &f_scalar_fcmgt, false)
++TRANS(FCMGE0_s, do_fcmp0_s, a, &f_scalar_fcmge, false)
++TRANS(FCMLT0_s, do_fcmp0_s, a, &f_scalar_fcmgt, true)
++TRANS(FCMLE0_s, do_fcmp0_s, a, &f_scalar_fcmge, true)
++
++/* ------------------------------------------------------------ unary FP, scalar and vector */
++
++typedef FPScalar FPScalar1;
++
++static bool do_fp1_scalar_with_fpsttype(DisasContext *s, arg_rr_e *a, const FPScalar1 *f,
++                                        int rmode, ARMFPStatusFlavour fpsttype)
++{
++    int check = fp_access_check_scalar_hsd(s, a->esz);
++
++    if (check <= 0) {
++        return check == 0;
++    }
++    emit_rt(mc(s), rt_fp1, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_NEP(s->fpcr_nep) |
++            PK_RMODE(rmode) | PK_FPST(fpsttype), fps_fn(f, a->esz));
++    return true;
++}
++
++static bool do_fp1_scalar_ah(DisasContext *s, arg_rr_e *a, const FPScalar1 *f, int rmode)
++{
++    return do_fp1_scalar_with_fpsttype(s, a, f, rmode, select_ah_fpst(s, a->esz));
++}
++
++static const FPScalar1 f_scalar_fsqrt = {
++    HELPER(vfp_sqrth), HELPER(vfp_sqrts), HELPER(vfp_sqrtd),
++};
++static const FPScalar1 f_scalar_frint = {
++    HELPER(advsimd_rinth), HELPER(rints), HELPER(rintd),
++};
++static const FPScalar1 f_scalar_frintx = {
++    HELPER(advsimd_rinth_exact), HELPER(rints_exact), HELPER(rintd_exact),
++};
++static const FPScalar1 f_scalar_frint32 = {
++    NULL, HELPER(frint32_s), HELPER(frint32_d),
++};
++static const FPScalar1 f_scalar_frint64 = {
++    NULL, HELPER(frint64_s), HELPER(frint64_d),
++};
++static const FPScalar1 f_scalar_frecpe = {
++    HELPER(recpe_f16), HELPER(recpe_f32), HELPER(recpe_f64),
++};
++static const FPScalar1 f_scalar_frecpe_rpres = {
++    HELPER(recpe_f16), HELPER(recpe_rpres_f32), HELPER(recpe_f64),
++};
++TRANS(FRECPE_s, do_fp1_scalar_ah, a,
++      s->fpcr_ah && dc_isar_feature(aa64_rpres, s) ? &f_scalar_frecpe_rpres : &f_scalar_frecpe, -1)
++static const FPScalar1 f_scalar_frecpx = {
++    HELPER(frecpx_f16), HELPER(frecpx_f32), HELPER(frecpx_f64),
++};
++TRANS(FRECPX_s, do_fp1_scalar_ah, a, &f_scalar_frecpx, -1)
++static const FPScalar1 f_scalar_frsqrte = {
++    HELPER(rsqrte_f16), HELPER(rsqrte_f32), HELPER(rsqrte_f64),
++};
++static const FPScalar1 f_scalar_frsqrte_rpres = {
++    HELPER(rsqrte_f16), HELPER(rsqrte_rpres_f32), HELPER(rsqrte_f64),
++};
++TRANS(FRSQRTE_s, do_fp1_scalar_ah, a,
++      s->fpcr_ah && dc_isar_feature(aa64_rpres, s) ? &f_scalar_frsqrte_rpres : &f_scalar_frsqrte, -1)
++
++static bool trans_FCVTXN_s(DisasContext *s, arg_rr_e *a)
++{
++    static const FPScalar1 f = { NULL, NULL, HELPER(fcvtx_f64_to_f32) };
++    if (fp_access_check(s)) {
++        /* f64 in, f32 out written with write_fp_sreg_merging */
++        emit_rt(mc(s), rt_fp1, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(MO_64) | PK_NEP(s->fpcr_nep) |
++                PK_RMODE(-1) | PK_FPST(FPST_A64) | PK_MISC(2), f.d);
++    }
++    return true;
++}
++
++static bool do_fp1_vector(DisasContext *s, arg_qrr_e *a, const FPScalar1 *f, int rmode)
++{
++    int check = fp_access_check_vector_hsd(s, a->q, a->esz);
++
++    if (check <= 0) {
++        return check == 0;
++    }
++    emit_rt(mc(s), rt_fp1, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_Q(a->q) |
++            PK_RMODE(rmode) | PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64) | PK_MISC(1),
++            fps_fn(f, a->esz));
++    return true;
++}
++
++TRANS(FSQRT_v, do_fp1_vector, a, &f_scalar_fsqrt, -1)
++TRANS(FRINTN_v, do_fp1_vector, a, &f_scalar_frint, FPROUNDING_TIEEVEN)
++TRANS(FRINTP_v, do_fp1_vector, a, &f_scalar_frint, FPROUNDING_POSINF)
++TRANS(FRINTM_v, do_fp1_vector, a, &f_scalar_frint, FPROUNDING_NEGINF)
++TRANS(FRINTZ_v, do_fp1_vector, a, &f_scalar_frint, FPROUNDING_ZERO)
++TRANS(FRINTA_v, do_fp1_vector, a, &f_scalar_frint, FPROUNDING_TIEAWAY)
++TRANS(FRINTI_v, do_fp1_vector, a, &f_scalar_frint, -1)
++TRANS(FRINTX_v, do_fp1_vector, a, &f_scalar_frintx, -1)
++TRANS_FEAT(FRINT32Z_v, aa64_frint, do_fp1_vector, a, &f_scalar_frint32, FPROUNDING_ZERO)
++TRANS_FEAT(FRINT32X_v, aa64_frint, do_fp1_vector, a, &f_scalar_frint32, -1)
++TRANS_FEAT(FRINT64Z_v, aa64_frint, do_fp1_vector, a, &f_scalar_frint64, FPROUNDING_ZERO)
++TRANS_FEAT(FRINT64X_v, aa64_frint, do_fp1_vector, a, &f_scalar_frint64, -1)
++
++/* FABS/FNEG (vector): and/xor with the sign mask, inline */
++static bool do_fabs_fneg_v(DisasContext *s, arg_qrr_e *a, bool neg)
++{
++    MaclCtx *c = mc(s);
++    int check = fp_access_check_vector_hsd(s, a->q, a->esz);
++    uint64_t sbit;
++
++    if (check <= 0) {
++        return check == 0;
++    }
++    sbit = dup_const(a->esz, 1ull << ((8 << a->esz) - 1));
++    x_mov_ri(c, HR_RAX, neg ? sbit : ~sbit);
++    x_vex_rr(c, 1, 1, 1, 0, 0x6e, 1, 0, HR_RAX);                /* vmovq xmm1, rax */
++    if (a->q) {
++        x_vex_rr(c, 1, 2, 0, 0, 0x59, 1, 0, 1);                 /* vpbroadcastq xmm1, xmm1 */
++        x_vld(c, 0, HR_ENV, MOFF_V(a->rn));
++    } else {
++        x_vldq(c, 0, HR_ENV, MOFF_V(a->rn));
++    }
++    x_vex_rr(c, 1, 1, 0, 0, neg ? 0xef : 0xdb, 0, 0, 1);       /* vpxor / vpand xmm0, xmm0, xmm1 */
++    x_vst(c, 0, HR_ENV, MOFF_V(a->rd));
++    vec_clear_from(c, a->rd, 16);
++    return true;
++}
++
++TRANS(FABS_v, do_fabs_fneg_v, a, false)
++TRANS(FNEG_v, do_fabs_fneg_v, a, true)
++
++/* ------------------------------------------------------------ vector conversions and compares with 0 */
++
++static bool do_gvec_op2_fpst_with_fpsttype(DisasContext *s, MemOp esz, bool is_q, int rd,
++                                           int rn, int data, MFn * const fns[3],
++                                           ARMFPStatusFlavour fpsttype)
++{
++    int check = fp_access_check_vector_hsd(s, is_q, esz);
++
++    if (check <= 0) {
++        return check == 0;
++    }
++    gen_gvec_op2_fpst(s, is_q, rd, rn, fpsttype, data, fns[esz - 1]);
++    return true;
++}
++
++static bool do_gvec_op2_fpst(DisasContext *s, MemOp esz, bool is_q, int rd, int rn, int data,
++                             MFn * const fns[3])
++{
++    return do_gvec_op2_fpst_with_fpsttype(s, esz, is_q, rd, rn, data, fns,
++                                          esz == MO_16 ? FPST_A64_F16 : FPST_A64);
++}
++
++static bool do_gvec_op2_ah_fpst(DisasContext *s, MemOp esz, bool is_q, int rd, int rn, int data,
++                                MFn * const fns[3])
++{
++    return do_gvec_op2_fpst_with_fpsttype(s, esz, is_q, rd, rn, data, fns,
++                                          select_ah_fpst(s, esz));
++}
++
++FN3(f_scvtf_v, gvec_vcvt_sh, gvec_vcvt_sf, gvec_vcvt_sd)
++TRANS(SCVTF_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_scvtf_v)
++TRANS(SCVTF_vf, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, a->shift, f_scvtf_v)
++FN3(f_ucvtf_v, gvec_vcvt_uh, gvec_vcvt_uf, gvec_vcvt_ud)
++TRANS(UCVTF_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_ucvtf_v)
++TRANS(UCVTF_vf, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, a->shift, f_ucvtf_v)
++FN3(f_fcvtzs_vf, gvec_vcvt_rz_hs, gvec_vcvt_rz_fs, gvec_vcvt_rz_ds)
++TRANS(FCVTZS_vf, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, a->shift, f_fcvtzs_vf)
++FN3(f_fcvtzu_vf, gvec_vcvt_rz_hu, gvec_vcvt_rz_fu, gvec_vcvt_rz_du)
++TRANS(FCVTZU_vf, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, a->shift, f_fcvtzu_vf)
++FN3(f_fcvt_s_vi, gvec_vcvt_rm_sh, gvec_vcvt_rm_ss, gvec_vcvt_rm_sd)
++FN3(f_fcvt_u_vi, gvec_vcvt_rm_uh, gvec_vcvt_rm_us, gvec_vcvt_rm_ud)
++TRANS(FCVTNS_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_nearest_even, f_fcvt_s_vi)
++TRANS(FCVTNU_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_nearest_even, f_fcvt_u_vi)
++TRANS(FCVTPS_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_up, f_fcvt_s_vi)
++TRANS(FCVTPU_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_up, f_fcvt_u_vi)
++TRANS(FCVTMS_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_down, f_fcvt_s_vi)
++TRANS(FCVTMU_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_down, f_fcvt_u_vi)
++TRANS(FCVTZS_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_to_zero, f_fcvt_s_vi)
++TRANS(FCVTZU_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_to_zero, f_fcvt_u_vi)
++TRANS(FCVTAS_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_ties_away, f_fcvt_s_vi)
++TRANS(FCVTAU_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_ties_away, f_fcvt_u_vi)
++
++FN3(f_fceq0, gvec_fceq0_h, gvec_fceq0_s, gvec_fceq0_d)
++TRANS(FCMEQ0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fceq0)
++FN3(f_fcgt0, gvec_fcgt0_h, gvec_fcgt0_s, gvec_fcgt0_d)
++TRANS(FCMGT0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fcgt0)
++FN3(f_fcge0, gvec_fcge0_h, gvec_fcge0_s, gvec_fcge0_d)
++TRANS(FCMGE0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fcge0)
++FN3(f_fclt0, gvec_fclt0_h, gvec_fclt0_s, gvec_fclt0_d)
++TRANS(FCMLT0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fclt0)
++FN3(f_fcle0, gvec_fcle0_h, gvec_fcle0_s, gvec_fcle0_d)
++TRANS(FCMLE0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fcle0)
++
++FN3(f_frecpe, gvec_frecpe_h, gvec_frecpe_s, gvec_frecpe_d)
++FN3(f_frecpe_rpres, gvec_frecpe_h, gvec_frecpe_rpres_s, gvec_frecpe_d)
++TRANS(FRECPE_v, do_gvec_op2_ah_fpst, a->esz, a->q, a->rd, a->rn, 0,
++      s->fpcr_ah && dc_isar_feature(aa64_rpres, s) ? f_frecpe_rpres : f_frecpe)
++FN3(f_frsqrte, gvec_frsqrte_h, gvec_frsqrte_s, gvec_frsqrte_d)
++FN3(f_frsqrte_rpres, gvec_frsqrte_h, gvec_frsqrte_rpres_s, gvec_frsqrte_d)
++TRANS(FRSQRTE_v, do_gvec_op2_ah_fpst, a->esz, a->q, a->rd, a->rn, 0,
++      s->fpcr_ah && dc_isar_feature(aa64_rpres, s) ? f_frsqrte_rpres : f_frsqrte)
++
++static bool trans_FCVTL_v(DisasContext *s, arg_qrr_e *a)
++{
++    if (fp_access_check(s)) {
++        emit_rt(mc(s), rt_fcvtl, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_Q(a->q), NULL);
++    }
++    return true;
++}
++
++static bool do_2misc_narrow_fp(DisasContext *s, arg_qrr_e *a, void *fn, int misc,
++                               ARMFPStatusFlavour fpst)
++{
++    if (a->esz == MO_64) {
++        return false;
++    }
++    if (!fn) {
++        return false;   /* TCG: fn[esz] would be NULL: such encodings are unallocated */
++    }
++    if (fp_access_check(s)) {
++        emit_rt(mc(s), rt_narrow, PK_RD(a->rd) | PK_RN(a->rn) | PK_Q(a->q) | PK_FPST(fpst) |
++                PK_MISC(misc), fn);
++    }
++    return true;
++}
++
++static bool trans_FCVTN_v(DisasContext *s, arg_qrr_e *a)
++{
++    return do_2misc_narrow_fp(s, a, a->esz == MO_16 ? HELPER(vfp_fcvt_f32_to_f16) :
++                              a->esz == MO_32 ? HELPER(vfp_fcvtsd) : NULL,
++                              a->esz == MO_16, FPST_A64);
++}
++
++static bool trans_FCVTXN_v(DisasContext *s, arg_qrr_e *a)
++{
++    return do_2misc_narrow_fp(s, a, a->esz == MO_32 ? HELPER(fcvtx_f64_to_f32) : NULL, 0, FPST_A64);
++}
++
++static bool trans_BFCVTN_v(DisasContext *s, arg_qrr_e *a)
++{
++    if (!dc_isar_feature(aa64_bf16, s)) {
++        return false;
++    }
++    return do_2misc_narrow_fp(s, a, a->esz == MO_16 ? HELPER(bfcvt_pair) : NULL, 0,
++                              s->fpcr_ah ? FPST_AH : FPST_A64);
++}
++
++/* ------------------------------------------------------------ scalar int <-> fp in V registers */
++
++static bool do_cvtf_f(DisasContext *s, arg_fcvt *a, MemOp src_mop_int, bool is_signed)
++{
++    void *fn;
++    int check;
++
++    if (dc_isar_feature(aa64_fprcvt, s)) {
++        s->is_nonstreaming = false;
++    }
++    check = fp_access_check_scalar_hsd(s, a->esz);
++    if (check <= 0) {
++        return check == 0;
++    }
++    switch (a->esz) {
++    case MO_64: fn = is_signed ? HELPER(vfp_sqtod) : HELPER(vfp_uqtod); break;
++    case MO_32: fn = is_signed ? HELPER(vfp_sqtos) : HELPER(vfp_uqtos); break;
++    default: fn = is_signed ? HELPER(vfp_sqtoh) : HELPER(vfp_uqtoh); break;
++    }
++    emit_rt(mc(s), rt_cvtf, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_NEP(s->fpcr_nep) |
++            PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64) | PK_SHIFT(a->shift) |
++            PK_MISC(src_mop_int | (is_signed ? MO_SIGN : 0)), fn);
++    return true;
++}
++
++TRANS(SCVTF_f, do_cvtf_f, a, a->esz, true)
++TRANS(UCVTF_f, do_cvtf_f, a, a->esz, false)
++TRANS_FEAT(SCVTF_simd, aa64_fprcvt, do_cvtf_f, a, a->sf ? MO_64 : MO_32, true)
++TRANS_FEAT(UCVTF_simd, aa64_fprcvt, do_cvtf_f, a, a->sf ? MO_64 : MO_32, false)
++
++static void *fcvt_fn(MemOp out, MemOp esz)
++{
++    switch (esz) {
++    case MO_64:
++        switch (out) {
++        case MO_64 | MO_SIGN: return HELPER(vfp_tosqd);
++        case MO_64: return HELPER(vfp_touqd);
++        case MO_32 | MO_SIGN: return HELPER(vfp_tosld);
++        case MO_32: return HELPER(vfp_tould);
++        }
++        break;
++    case MO_32:
++        switch (out) {
++        case MO_64 | MO_SIGN: return HELPER(vfp_tosqs);
++        case MO_64: return HELPER(vfp_touqs);
++        case MO_32 | MO_SIGN: return HELPER(vfp_tosls);
++        case MO_32: return HELPER(vfp_touls);
++        }
++        break;
++    case MO_16:
++        switch (out) {
++        case MO_64 | MO_SIGN: return HELPER(vfp_tosqh);
++        case MO_64: return HELPER(vfp_touqh);
++        case MO_32 | MO_SIGN: return HELPER(vfp_toslh);
++        case MO_32: return HELPER(vfp_toulh);
++        case MO_16 | MO_SIGN: return HELPER(vfp_toshh);
++        case MO_16: return HELPER(vfp_touhh);
++        }
++        break;
++    }
++    return NULL;
++}
++
++static bool do_fcvt_f(DisasContext *s, arg_fcvt *a, ARMFPRounding rmode, MemOp dst_mop_int,
++                      bool is_signed)
++{
++    MemOp out = dst_mop_int | (is_signed ? MO_SIGN : 0);
++    void *fn;
++    int check;
++
++    if (dc_isar_feature(aa64_fprcvt, s)) {
++        s->is_nonstreaming = false;
++    }
++    check = fp_access_check_scalar_hsd(s, a->esz);
++    if (check <= 0) {
++        return check == 0;
++    }
++    fn = fcvt_fn(out, a->esz);
++    if (!fn) {
++        return sf_decline(s);
++    }
++    emit_rt(mc(s), rt_fcvt, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_NEP(s->fpcr_nep) |
++            PK_RMODE(rmode) | PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64) |
++            PK_SHIFT(a->shift) | PK_MISC(out), fn);
++    return true;
++}
++
++TRANS(FCVTNS_f, do_fcvt_f, a, FPROUNDING_TIEEVEN, a->esz, true)
++TRANS(FCVTNU_f, do_fcvt_f, a, FPROUNDING_TIEEVEN, a->esz, false)
++TRANS(FCVTPS_f, do_fcvt_f, a, FPROUNDING_POSINF, a->esz, true)
++TRANS(FCVTPU_f, do_fcvt_f, a, FPROUNDING_POSINF, a->esz, false)
++TRANS(FCVTMS_f, do_fcvt_f, a, FPROUNDING_NEGINF, a->esz, true)
++TRANS(FCVTMU_f, do_fcvt_f, a, FPROUNDING_NEGINF, a->esz, false)
++TRANS(FCVTZS_f, do_fcvt_f, a, FPROUNDING_ZERO, a->esz, true)
++TRANS(FCVTZU_f, do_fcvt_f, a, FPROUNDING_ZERO, a->esz, false)
++TRANS(FCVTAS_f, do_fcvt_f, a, FPROUNDING_TIEAWAY, a->esz, true)
++TRANS(FCVTAU_f, do_fcvt_f, a, FPROUNDING_TIEAWAY, a->esz, false)
++
++TRANS_FEAT(FCVTNS_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_TIEEVEN, a->sf ? MO_64 : MO_32, true)
++TRANS_FEAT(FCVTNU_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_TIEEVEN, a->sf ? MO_64 : MO_32, false)
++TRANS_FEAT(FCVTPS_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_POSINF, a->sf ? MO_64 : MO_32, true)
++TRANS_FEAT(FCVTPU_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_POSINF, a->sf ? MO_64 : MO_32, false)
++TRANS_FEAT(FCVTMS_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_NEGINF, a->sf ? MO_64 : MO_32, true)
++TRANS_FEAT(FCVTMU_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_NEGINF, a->sf ? MO_64 : MO_32, false)
++TRANS_FEAT(FCVTZS_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_ZERO, a->sf ? MO_64 : MO_32, true)
++TRANS_FEAT(FCVTZU_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_ZERO, a->sf ? MO_64 : MO_32, false)
++TRANS_FEAT(FCVTAS_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_TIEAWAY, a->sf ? MO_64 : MO_32, true)
++TRANS_FEAT(FCVTAU_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_TIEAWAY, a->sf ? MO_64 : MO_32, false)
++
+ /* ------------------------------------------------------------ declining stubs (generated) */
+ 
+ #define MACL_NO(N) static bool trans_##N(DisasContext *s, arg_##N *a) { return macl_sf_no(s); }
+@@ -536,12 +1299,10 @@ MACL_NO(SMSUBL) MACL_NO(UMADDL) MACL_NO(UMSUBL) MACL_NO(SMULH) MACL_NO(UMULH) MA
+ MACL_NO(DUP_element_v) MACL_NO(DUP_general) MACL_NO(INS_general) MACL_NO(SMOV) MACL_NO(UMOV)
+ MACL_NO(INS_element) MACL_NO(FADD_s) MACL_NO(FSUB_s) MACL_NO(FDIV_s) MACL_NO(FMUL_s)
+ MACL_NO(FNMUL_s) MACL_NO(FMAX_s) MACL_NO(FMIN_s) MACL_NO(FMAXNM_s) MACL_NO(FMINNM_s)
+-MACL_NO(FMULX_s) MACL_NO(FCMEQ_s) MACL_NO(FCMGE_s) MACL_NO(FCMGT_s) MACL_NO(FACGE_s)
+-MACL_NO(FACGT_s) MACL_NO(FABD_s) MACL_NO(FRECPS_s) MACL_NO(FRSQRTS_s) MACL_NO(SQADD_s)
+-MACL_NO(UQADD_s) MACL_NO(SQSUB_s) MACL_NO(UQSUB_s) MACL_NO(SUQADD_s) MACL_NO(USQADD_s)
+-MACL_NO(SSHL_s) MACL_NO(USHL_s) MACL_NO(SRSHL_s) MACL_NO(URSHL_s) MACL_NO(SQSHL_s) MACL_NO(UQSHL_s)
+-MACL_NO(SQRSHL_s) MACL_NO(UQRSHL_s) MACL_NO(ADD_s) MACL_NO(SUB_s) MACL_NO(CMGT_s) MACL_NO(CMHI_s)
+-MACL_NO(CMGE_s) MACL_NO(CMHS_s) MACL_NO(CMTST_s) MACL_NO(CMEQ_s) MACL_NO(SQDMULH_s)
++MACL_NO(SQADD_s) MACL_NO(UQADD_s) MACL_NO(SQSUB_s) MACL_NO(UQSUB_s) MACL_NO(SUQADD_s)
++MACL_NO(USQADD_s) MACL_NO(SSHL_s) MACL_NO(USHL_s) MACL_NO(SRSHL_s) MACL_NO(URSHL_s) MACL_NO(SQSHL_s)
++MACL_NO(UQSHL_s) MACL_NO(SQRSHL_s) MACL_NO(UQRSHL_s) MACL_NO(ADD_s) MACL_NO(SUB_s) MACL_NO(CMGT_s)
++MACL_NO(CMHI_s) MACL_NO(CMGE_s) MACL_NO(CMHS_s) MACL_NO(CMTST_s) MACL_NO(CMEQ_s) MACL_NO(SQDMULH_s)
+ MACL_NO(SQRDMULH_s) MACL_NO(SQRDMLAH_s) MACL_NO(SQRDMLSH_s) MACL_NO(SQDMULL_si) MACL_NO(SQDMLAL_si)
+ MACL_NO(SQDMLSL_si) MACL_NO(FADDP_s) MACL_NO(FMAXP_s) MACL_NO(FMINP_s) MACL_NO(FMAXNMP_s)
+ MACL_NO(FMINNMP_s) MACL_NO(ADDP_s) MACL_NO(FMLAL_v) MACL_NO(FMLSL_v) MACL_NO(FMLAL2_v)
+@@ -580,10 +1341,7 @@ MACL_NO(UADDLV) MACL_NO(SMAXV) MACL_NO(UMAXV) MACL_NO(SMINV) MACL_NO(UMINV) MACL
+ MACL_NO(FMAXNMV_s) MACL_NO(FMINNMV_h) MACL_NO(FMINNMV_s) MACL_NO(FMAXV_h) MACL_NO(FMAXV_s)
+ MACL_NO(FMINV_h) MACL_NO(FMINV_s) MACL_NO(SCVTF_g) MACL_NO(UCVTF_g) MACL_NO(FCVTZS_g)
+ MACL_NO(FCVTZU_g) MACL_NO(FCVTNS_g) MACL_NO(FCVTNU_g) MACL_NO(FCVTPS_g) MACL_NO(FCVTPU_g)
+-MACL_NO(FCVTMS_g) MACL_NO(FCVTMU_g) MACL_NO(FCVTAS_g) MACL_NO(FCVTAU_g) MACL_NO(SCVTF_simd)
+-MACL_NO(UCVTF_simd) MACL_NO(FCVTAS_g_simd) MACL_NO(FCVTAU_g_simd) MACL_NO(FCVTMS_g_simd)
+-MACL_NO(FCVTMU_g_simd) MACL_NO(FCVTNS_g_simd) MACL_NO(FCVTNU_g_simd) MACL_NO(FCVTPS_g_simd)
+-MACL_NO(FCVTPU_g_simd) MACL_NO(FCVTZS_g_simd) MACL_NO(FCVTZU_g_simd) MACL_NO(FJCVTZS)
++MACL_NO(FCVTMS_g) MACL_NO(FCVTMU_g) MACL_NO(FCVTAS_g) MACL_NO(FCVTAU_g) MACL_NO(FJCVTZS)
+ MACL_NO(FMOV_ws) MACL_NO(FMOV_sw) MACL_NO(FMOV_xd) MACL_NO(FMOV_dx) MACL_NO(FMOV_xu)
+ MACL_NO(FMOV_ux) MACL_NO(FMOV_xh) MACL_NO(FMOV_hx) MACL_NO(FMOV_s) MACL_NO(FABS_s) MACL_NO(FNEG_s)
+ MACL_NO(FSQRT_s) MACL_NO(FRINTN_s) MACL_NO(FRINTP_s) MACL_NO(FRINTM_s) MACL_NO(FRINTZ_s)
+@@ -600,25 +1358,13 @@ MACL_NO(SRSRA_s) MACL_NO(URSRA_s) MACL_NO(SRI_s) MACL_NO(SHL_s) MACL_NO(SLI_s) M
+ MACL_NO(UQSHL_si) MACL_NO(SQSHLU_si) MACL_NO(SQSHRN_si) MACL_NO(UQSHRN_si) MACL_NO(SQSHRUN_si)
+ MACL_NO(SQRSHRN_si) MACL_NO(UQRSHRN_si) MACL_NO(SQRSHRUN_si) MACL_NO(SQABS_s) MACL_NO(SQNEG_s)
+ MACL_NO(ABS_s) MACL_NO(NEG_s) MACL_NO(CMGT0_s) MACL_NO(CMGE0_s) MACL_NO(CMEQ0_s) MACL_NO(CMLE0_s)
+-MACL_NO(CMLT0_s) MACL_NO(SQXTUN_s) MACL_NO(SQXTN_s) MACL_NO(UQXTN_s) MACL_NO(FCVTXN_s)
+-MACL_NO(FCMGT0_s) MACL_NO(FCMGE0_s) MACL_NO(FCMEQ0_s) MACL_NO(FCMLE0_s) MACL_NO(FCMLT0_s)
+-MACL_NO(FRECPE_s) MACL_NO(FRECPX_s) MACL_NO(FRSQRTE_s) MACL_NO(SCVTF_f) MACL_NO(UCVTF_f)
+-MACL_NO(FCVTNS_f) MACL_NO(FCVTNU_f) MACL_NO(FCVTPS_f) MACL_NO(FCVTPU_f) MACL_NO(FCVTMS_f)
+-MACL_NO(FCVTMU_f) MACL_NO(FCVTZS_f) MACL_NO(FCVTZU_f) MACL_NO(FCVTAS_f) MACL_NO(FCVTAU_f)
+-MACL_NO(SQABS_v) MACL_NO(SQNEG_v) MACL_NO(ABS_v) MACL_NO(NEG_v) MACL_NO(CLS_v) MACL_NO(CLZ_v)
+-MACL_NO(CNT_v) MACL_NO(NOT_v) MACL_NO(RBIT_v) MACL_NO(CMGT0_v) MACL_NO(CMGE0_v) MACL_NO(CMEQ0_v)
+-MACL_NO(CMLE0_v) MACL_NO(CMLT0_v) MACL_NO(REV16_v) MACL_NO(REV32_v) MACL_NO(REV64_v)
+-MACL_NO(SADDLP_v) MACL_NO(UADDLP_v) MACL_NO(SADALP_v) MACL_NO(UADALP_v) MACL_NO(XTN)
+-MACL_NO(SQXTUN_v) MACL_NO(SQXTN_v) MACL_NO(UQXTN_v) MACL_NO(FCVTN_v) MACL_NO(FCVTXN_v)
+-MACL_NO(BFCVTN_v) MACL_NO(SHLL_v) MACL_NO(FABS_v) MACL_NO(FNEG_v) MACL_NO(FSQRT_v) MACL_NO(FRINTN_v)
+-MACL_NO(FRINTM_v) MACL_NO(FRINTP_v) MACL_NO(FRINTZ_v) MACL_NO(FRINTA_v) MACL_NO(FRINTX_v)
+-MACL_NO(FRINTI_v) MACL_NO(FRINT32Z_v) MACL_NO(FRINT32X_v) MACL_NO(FRINT64Z_v) MACL_NO(FRINT64X_v)
+-MACL_NO(SCVTF_vi) MACL_NO(UCVTF_vi) MACL_NO(FCVTNS_vi) MACL_NO(FCVTNU_vi) MACL_NO(FCVTPS_vi)
+-MACL_NO(FCVTPU_vi) MACL_NO(FCVTMS_vi) MACL_NO(FCVTMU_vi) MACL_NO(FCVTZS_vi) MACL_NO(FCVTZU_vi)
+-MACL_NO(FCVTAS_vi) MACL_NO(FCVTAU_vi) MACL_NO(FCMGT0_v) MACL_NO(FCMGE0_v) MACL_NO(FCMEQ0_v)
+-MACL_NO(FCMLE0_v) MACL_NO(FCMLT0_v) MACL_NO(FRECPE_v) MACL_NO(FRSQRTE_v) MACL_NO(URECPE_v)
+-MACL_NO(URSQRTE_v) MACL_NO(FCVTL_v) MACL_NO(F1CVTL) MACL_NO(F2CVTL) MACL_NO(BF1CVTL)
+-MACL_NO(BF2CVTL) MACL_NO(SCVTF_vf) MACL_NO(UCVTF_vf) MACL_NO(FCVTZS_vf) MACL_NO(FCVTZU_vf)
++MACL_NO(CMLT0_s) MACL_NO(SQXTUN_s) MACL_NO(SQXTN_s) MACL_NO(UQXTN_s) MACL_NO(SQABS_v)
++MACL_NO(SQNEG_v) MACL_NO(ABS_v) MACL_NO(NEG_v) MACL_NO(CLS_v) MACL_NO(CLZ_v) MACL_NO(CNT_v)
++MACL_NO(NOT_v) MACL_NO(RBIT_v) MACL_NO(CMGT0_v) MACL_NO(CMGE0_v) MACL_NO(CMEQ0_v) MACL_NO(CMLE0_v)
++MACL_NO(CMLT0_v) MACL_NO(REV16_v) MACL_NO(REV32_v) MACL_NO(REV64_v) MACL_NO(SADDLP_v)
++MACL_NO(UADDLP_v) MACL_NO(SADALP_v) MACL_NO(UADALP_v) MACL_NO(XTN) MACL_NO(SQXTUN_v)
++MACL_NO(SQXTN_v) MACL_NO(UQXTN_v) MACL_NO(SHLL_v) MACL_NO(URECPE_v) MACL_NO(URSQRTE_v)
++MACL_NO(F1CVTL) MACL_NO(F2CVTL) MACL_NO(BF1CVTL) MACL_NO(BF2CVTL)
+ /* STUBS END */
+ 
+ /* ------------------------------------------------------------ entry */
+-- 
+2.56.1
+

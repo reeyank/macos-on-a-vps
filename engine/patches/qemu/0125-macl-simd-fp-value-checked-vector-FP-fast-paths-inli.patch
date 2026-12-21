@@ -1,0 +1,1027 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:06:59 +0000
+Subject: [PATCH 125/225] macl simd-fp: value-checked vector FP fast paths;
+ inline FABD, FMAX/FMIN(NM), pairwise and across-lane reductions, FRINTA,
+ FCVT*U/FCVTA*/UCVTF, FCVTL/FCVTN (F16C)
+
+Vector add/sub/mul/div/fma decide exactness from the values when fp_status
+already holds Inexact (exponent window on every input and the result), so the
+hot path no longer waits on stmxcsr (~20 host cycles).  The MXCSR path remains
+for a clean Inexact and now also takes the helper for a +-min-normal result:
+the host FMA detects tininess after rounding, Arm before (fixes an FPSR.UFC
+mismatch in fmla/fmls .2s/.2d found by the new vector fuzz).
+
+New inline families (FPCR.AH=0, FPCR guard as before, helper on NaN/out of range):
+FABD, FMAX/FMIN/FMAXNM/FMINNM, FADDP/FMAXP/FMINP/FMAXNMP/FMINNMP (vector and
+scalar pair), FMAXV/FMINV/FMAXNMV/FMINNMV .4s, FRINTA s/d, FCVT{N,P,M,Z,A}U and
+FCVTA{S,U} .4s/.2s, UCVTF .4s/.2s, FCVTL/FCVTL2 (h->s via vcvtph2ps, s->d),
+FCVTN/FCVTN2 (s->h via vcvtps2ph, d->s).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 794 +++++++++++++++++++++++++-----
+ 1 file changed, 661 insertions(+), 133 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index 8ccda14..88b4080 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -70,6 +70,20 @@ typedef void MFn;
+ 
+ #define MOFF_FPST(f) ((int32_t)offsetof(CPUARMState, vfp.fp_status[f]))
+ 
++static void emit_vminmax_fast(MaclCtx *c, int which, bool pair, int esz, bool q, int rd, int rn,
++                              int rm, MFn *slow, ARMFPStatusFlavour fpst);
++static void emit_vcvt_len_fast(MaclCtx *c, bool narrow, int esz, bool q, int rd, int rn);
++/* the slow-path half of every fast path: TCG's helper on env, then reload V[rd] */
++typedef struct VSlow {
++    MFn *gfn;           /* gvec helper (nvec vector pointers, fp_status, desc) */
++    int nvec, sv[4], data, oprsz;
++    int32_t ptr_ofs;
++    void *rtfn;         /* or rtfn(env, pk, rth) when set */
++    uint64_t pk;
++    void *rth;
++} VSlow;
++static void emit_vreduce_fast(MaclCtx *c, int which, bool across, int esz, int rd, int rn,
++                              const VSlow *sl0, ARMFPStatusFlavour fpst);
+ static void x_vmovdqu_ld(MaclCtx *c, int xmm, int base, int32_t disp);
+ static void x_vmovdqu_st(MaclCtx *c, int xmm, int base, int32_t disp);
+ static bool do_fp3_vector_fast(DisasContext *s, arg_qrrr_e *a, int kind,
+@@ -631,12 +645,6 @@ static bool do_fp3_vector(DisasContext *s, arg_qrrr_e *a, int data, MFn * const
+                                        a->esz == MO_16 ? FPST_A64_F16 : FPST_A64);
+ }
+ 
+-static bool do_fp3_vector_2fn(DisasContext *s, arg_qrrr_e *a, int data,
+-                              MFn * const fnormal[3], MFn * const fah[3])
+-{
+-    return do_fp3_vector(s, a, data, s->fpcr_ah ? fah : fnormal);
+-}
+-
+ static bool do_fp3_vector_ah_2fn(DisasContext *s, arg_qrrr_e *a, int data,
+                                  MFn * const fnormal[3], MFn * const fah[3])
+ {
+@@ -646,6 +654,24 @@ static bool do_fp3_vector_ah_2fn(DisasContext *s, arg_qrrr_e *a, int data,
+ 
+ #define FN3(name, h, s_, d) static MFn * const name[3] = { HELPER(h), HELPER(s_), HELPER(d) };
+ 
++/* FMAX/FMIN/FMAXNM/FMINNM (which 0..3) and FADDP (4), plain or pairwise: inline for s/d, AH=0 */
++static bool do_fp3_vector_mm(DisasContext *s, arg_qrrr_e *a, int which, bool pair,
++                             MFn * const fnormal[3], MFn * const fah[3])
++{
++    MemOp esz = a->esz;
++    int check;
++
++    if (s->fpcr_ah || (esz != MO_32 && esz != MO_64)) {
++        return do_fp3_vector(s, a, 0, s->fpcr_ah && fah ? fah : fnormal);
++    }
++    check = fp_access_check_vector_hsd(s, a->q, esz);
++    if (check <= 0) {
++        return check == 0;
++    }
++    emit_vminmax_fast(mc(s), which, pair, esz, a->q, a->rd, a->rn, a->rm, fnormal[esz - 1], FPST_A64);
++    return true;
++}
++
+ FN3(f_vector_fadd, gvec_fadd_h, gvec_fadd_s, gvec_fadd_d)
+ TRANS(FADD_v, do_fp3_vector_fast, a, 0, f_vector_fadd, NULL)
+ FN3(f_vector_fsub, gvec_fsub_h, gvec_fsub_s, gvec_fsub_d)
+@@ -656,14 +682,14 @@ FN3(f_vector_fmul, gvec_fmul_h, gvec_fmul_s, gvec_fmul_d)
+ TRANS(FMUL_v, do_fp3_vector_fast, a, 2, f_vector_fmul, NULL)
+ FN3(f_vector_fmax, gvec_fmax_h, gvec_fmax_s, gvec_fmax_d)
+ FN3(f_vector_fmax_ah, gvec_ah_fmax_h, gvec_ah_fmax_s, gvec_ah_fmax_d)
+-TRANS(FMAX_v, do_fp3_vector_2fn, a, 0, f_vector_fmax, f_vector_fmax_ah)
++TRANS(FMAX_v, do_fp3_vector_mm, a, 0, false, f_vector_fmax, f_vector_fmax_ah)
+ FN3(f_vector_fmin, gvec_fmin_h, gvec_fmin_s, gvec_fmin_d)
+ FN3(f_vector_fmin_ah, gvec_ah_fmin_h, gvec_ah_fmin_s, gvec_ah_fmin_d)
+-TRANS(FMIN_v, do_fp3_vector_2fn, a, 0, f_vector_fmin, f_vector_fmin_ah)
++TRANS(FMIN_v, do_fp3_vector_mm, a, 1, false, f_vector_fmin, f_vector_fmin_ah)
+ FN3(f_vector_fmaxnm, gvec_fmaxnum_h, gvec_fmaxnum_s, gvec_fmaxnum_d)
+-TRANS(FMAXNM_v, do_fp3_vector, a, 0, f_vector_fmaxnm)
++TRANS(FMAXNM_v, do_fp3_vector_mm, a, 2, false, f_vector_fmaxnm, NULL)
+ FN3(f_vector_fminnm, gvec_fminnum_h, gvec_fminnum_s, gvec_fminnum_d)
+-TRANS(FMINNM_v, do_fp3_vector, a, 0, f_vector_fminnm)
++TRANS(FMINNM_v, do_fp3_vector_mm, a, 3, false, f_vector_fminnm, NULL)
+ FN3(f_vector_fmulx, gvec_fmulx_h, gvec_fmulx_s, gvec_fmulx_d)
+ TRANS(FMULX_v, do_fp3_vector, a, 0, f_vector_fmulx)
+ FN3(f_vector_fmla, gvec_vfma_h, gvec_vfma_s, gvec_vfma_d)
+@@ -683,7 +709,7 @@ FN3(f_vector_facgt, gvec_facgt_h, gvec_facgt_s, gvec_facgt_d)
+ TRANS(FACGT_v, do_fp3_vector, a, 0, f_vector_facgt)
+ FN3(f_vector_fabd, gvec_fabd_h, gvec_fabd_s, gvec_fabd_d)
+ FN3(f_vector_ah_fabd, gvec_ah_fabd_h, gvec_ah_fabd_s, gvec_ah_fabd_d)
+-TRANS(FABD_v, do_fp3_vector_2fn, a, 0, f_vector_fabd, f_vector_ah_fabd)
++TRANS(FABD_v, do_fp3_vector_fast, a, 6, f_vector_fabd, f_vector_ah_fabd)
+ FN3(f_vector_frecps, gvec_recps_h, gvec_recps_s, gvec_recps_d)
+ FN3(f_vector_ah_frecps, gvec_ah_recps_h, gvec_ah_recps_s, gvec_ah_recps_d)
+ TRANS(FRECPS_v, do_fp3_vector_ah_2fn, a, 0, f_vector_frecps, f_vector_ah_frecps)
+@@ -691,17 +717,17 @@ FN3(f_vector_frsqrts, gvec_rsqrts_h, gvec_rsqrts_s, gvec_rsqrts_d)
+ FN3(f_vector_ah_frsqrts, gvec_ah_rsqrts_h, gvec_ah_rsqrts_s, gvec_ah_rsqrts_d)
+ TRANS(FRSQRTS_v, do_fp3_vector_ah_2fn, a, 0, f_vector_frsqrts, f_vector_ah_frsqrts)
+ FN3(f_vector_faddp, gvec_faddp_h, gvec_faddp_s, gvec_faddp_d)
+-TRANS(FADDP_v, do_fp3_vector, a, 0, f_vector_faddp)
++TRANS(FADDP_v, do_fp3_vector_mm, a, 4, true, f_vector_faddp, NULL)
+ FN3(f_vector_fmaxp, gvec_fmaxp_h, gvec_fmaxp_s, gvec_fmaxp_d)
+ FN3(f_vector_ah_fmaxp, gvec_ah_fmaxp_h, gvec_ah_fmaxp_s, gvec_ah_fmaxp_d)
+-TRANS(FMAXP_v, do_fp3_vector_2fn, a, 0, f_vector_fmaxp, f_vector_ah_fmaxp)
++TRANS(FMAXP_v, do_fp3_vector_mm, a, 0, true, f_vector_fmaxp, f_vector_ah_fmaxp)
+ FN3(f_vector_fminp, gvec_fminp_h, gvec_fminp_s, gvec_fminp_d)
+ FN3(f_vector_ah_fminp, gvec_ah_fminp_h, gvec_ah_fminp_s, gvec_ah_fminp_d)
+-TRANS(FMINP_v, do_fp3_vector_2fn, a, 0, f_vector_fminp, f_vector_ah_fminp)
++TRANS(FMINP_v, do_fp3_vector_mm, a, 1, true, f_vector_fminp, f_vector_ah_fminp)
+ FN3(f_vector_fmaxnmp, gvec_fmaxnump_h, gvec_fmaxnump_s, gvec_fmaxnump_d)
+-TRANS(FMAXNMP_v, do_fp3_vector, a, 0, f_vector_fmaxnmp)
++TRANS(FMAXNMP_v, do_fp3_vector_mm, a, 2, true, f_vector_fmaxnmp, NULL)
+ FN3(f_vector_fminnmp, gvec_fminnump_h, gvec_fminnump_s, gvec_fminnump_d)
+-TRANS(FMINNMP_v, do_fp3_vector, a, 0, f_vector_fminnmp)
++TRANS(FMINNMP_v, do_fp3_vector_mm, a, 3, true, f_vector_fminnmp, NULL)
+ FN3(f_vector_famax, gvec_famax_h, gvec_famax_s, gvec_famax_d)
+ TRANS_FEAT(FAMAX, aa64_faminmax, do_fp3_vector, a, 0, f_vector_famax)
+ FN3(f_vector_famin, gvec_famin_h, gvec_famin_s, gvec_famin_d)
+@@ -1192,7 +1218,10 @@ static bool trans_FCVTXN_s(DisasContext *s, arg_rr_e *a)
+     return true;
+ }
+ 
+-enum { VU_FRINT, VU_FRINTX, VU_FCVTS, VU_SCVTF };
++enum {
++    VU_FRINT, VU_FRINTX, VU_FRINTA, VU_FCVTS, VU_FCVTU, VU_FCVTAS, VU_FCVTAU, VU_SCVTF, VU_UCVTF,
++};
++
+ static void emit_vun_fast(MaclCtx *c, int op, int imm, int esz, bool q, int rd, int rn,
+                           void *rtfn, uint64_t pk, void *rthelper, MFn *gfn, int gdata);
+ 
+@@ -1204,13 +1233,14 @@ static bool do_fp1_vector(DisasContext *s, arg_qrr_e *a, const FPScalar1 *f, int
+         return check == 0;
+     }
+     if ((f == &f_scalar_frint || f == &f_scalar_frintx) && (a->esz == MO_32 || a->esz == MO_64) &&
+-        rmode != FPROUNDING_TIEAWAY && !s->fpcr_ah) {
++        !s->fpcr_ah) {
+         static const int8_t imm_of[] = {
+             [FPROUNDING_TIEEVEN] = 0, [FPROUNDING_NEGINF] = 1, [FPROUNDING_POSINF] = 2,
+             [FPROUNDING_ZERO] = 3,
+         };
+-        int imm = rmode < 0 ? 0 : imm_of[rmode];
+-        emit_vun_fast(mc(s), f == &f_scalar_frintx ? VU_FRINTX : VU_FRINT, imm, a->esz, a->q,
++        int imm = rmode < 0 || rmode == FPROUNDING_TIEAWAY ? 0 : imm_of[rmode];
++        emit_vun_fast(mc(s), f == &f_scalar_frintx ? VU_FRINTX :
++                      rmode == FPROUNDING_TIEAWAY ? VU_FRINTA : VU_FRINT, imm, a->esz, a->q,
+                       a->rd, a->rn, (void *)rt_fp1,
+                       PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_Q(a->q) |
+                       PK_RMODE(rmode) | PK_FPST(FPST_A64) | PK_MISC(1),
+@@ -1308,7 +1338,18 @@ static bool do_scvtf_vi(DisasContext *s, arg_qrr_e *a)
+ TRANS(SCVTF_vi, do_scvtf_vi, a)
+ TRANS(SCVTF_vf, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, a->shift, f_scvtf_v)
+ FN3(f_ucvtf_v, gvec_vcvt_uh, gvec_vcvt_uf, gvec_vcvt_ud)
+-TRANS(UCVTF_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_ucvtf_v)
++static bool do_ucvtf_vi(DisasContext *s, arg_qrr_e *a)
++{
++    if (a->esz == MO_32 && !s->fpcr_ah) {
++        if (fp_access_check(s)) {
++            emit_vun_fast(mc(s), VU_UCVTF, 0, a->esz, a->q, a->rd, a->rn, NULL, 0, NULL,
++                          f_ucvtf_v[MO_32 - 1], 0);
++        }
++        return true;
++    }
++    return do_gvec_op2_fpst(s, a->esz, a->q, a->rd, a->rn, 0, f_ucvtf_v);
++}
++TRANS(UCVTF_vi, do_ucvtf_vi, a)
+ TRANS(UCVTF_vf, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, a->shift, f_ucvtf_v)
+ FN3(f_fcvtzs_vf, gvec_vcvt_rz_hs, gvec_vcvt_rz_fs, gvec_vcvt_rz_ds)
+ TRANS(FCVTZS_vf, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, a->shift, f_fcvtzs_vf)
+@@ -1316,28 +1357,34 @@ FN3(f_fcvtzu_vf, gvec_vcvt_rz_hu, gvec_vcvt_rz_fu, gvec_vcvt_rz_du)
+ TRANS(FCVTZU_vf, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, a->shift, f_fcvtzu_vf)
+ FN3(f_fcvt_s_vi, gvec_vcvt_rm_sh, gvec_vcvt_rm_ss, gvec_vcvt_rm_sd)
+ FN3(f_fcvt_u_vi, gvec_vcvt_rm_uh, gvec_vcvt_rm_us, gvec_vcvt_rm_ud)
+-/* FCVT{N,P,M,Z}S (vector, single): roundps with the instruction's mode, then cvttps2dq */
+-static bool do_fcvt_s_vi(DisasContext *s, arg_qrr_e *a, int frm, int imm)
++/*
++ * FCVT{N,P,M,Z,A}{S,U} (vector, single): round with the instruction's mode (roundps, or the
++ * tie-away sequence when imm < 0), then cvttps2dq on an in-range value
++ */
++static bool do_fcvt_vi(DisasContext *s, arg_qrr_e *a, int frm, int imm, bool uns)
+ {
++    MFn * const *fns = uns ? f_fcvt_u_vi : f_fcvt_s_vi;
++
+     if (a->esz == MO_32 && !s->fpcr_ah) {
+         if (fp_access_check(s)) {
+-            emit_vun_fast(mc(s), VU_FCVTS, imm, a->esz, a->q, a->rd, a->rn, NULL, 0, NULL,
+-                          f_fcvt_s_vi[MO_32 - 1], frm);
++            int op = imm < 0 ? (uns ? VU_FCVTAU : VU_FCVTAS) : (uns ? VU_FCVTU : VU_FCVTS);
++            emit_vun_fast(mc(s), op, imm < 0 ? 0 : imm, a->esz, a->q, a->rd, a->rn, NULL, 0, NULL,
++                          fns[MO_32 - 1], frm);
+         }
+         return true;
+     }
+-    return do_gvec_op2_fpst(s, a->esz, a->q, a->rd, a->rn, frm, f_fcvt_s_vi);
++    return do_gvec_op2_fpst(s, a->esz, a->q, a->rd, a->rn, frm, fns);
+ }
+-TRANS(FCVTNS_vi, do_fcvt_s_vi, a, float_round_nearest_even, 0)
+-TRANS(FCVTNU_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_nearest_even, f_fcvt_u_vi)
+-TRANS(FCVTPS_vi, do_fcvt_s_vi, a, float_round_up, 2)
+-TRANS(FCVTPU_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_up, f_fcvt_u_vi)
+-TRANS(FCVTMS_vi, do_fcvt_s_vi, a, float_round_down, 1)
+-TRANS(FCVTMU_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_down, f_fcvt_u_vi)
+-TRANS(FCVTZS_vi, do_fcvt_s_vi, a, float_round_to_zero, 3)
+-TRANS(FCVTZU_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_to_zero, f_fcvt_u_vi)
+-TRANS(FCVTAS_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_ties_away, f_fcvt_s_vi)
+-TRANS(FCVTAU_vi, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, float_round_ties_away, f_fcvt_u_vi)
++TRANS(FCVTNS_vi, do_fcvt_vi, a, float_round_nearest_even, 0, false)
++TRANS(FCVTNU_vi, do_fcvt_vi, a, float_round_nearest_even, 0, true)
++TRANS(FCVTPS_vi, do_fcvt_vi, a, float_round_up, 2, false)
++TRANS(FCVTPU_vi, do_fcvt_vi, a, float_round_up, 2, true)
++TRANS(FCVTMS_vi, do_fcvt_vi, a, float_round_down, 1, false)
++TRANS(FCVTMU_vi, do_fcvt_vi, a, float_round_down, 1, true)
++TRANS(FCVTZS_vi, do_fcvt_vi, a, float_round_to_zero, 3, false)
++TRANS(FCVTZU_vi, do_fcvt_vi, a, float_round_to_zero, 3, true)
++TRANS(FCVTAS_vi, do_fcvt_vi, a, float_round_ties_away, -1, false)
++TRANS(FCVTAU_vi, do_fcvt_vi, a, float_round_ties_away, -1, true)
+ 
+ FN3(f_fceq0, gvec_fceq0_h, gvec_fceq0_s, gvec_fceq0_d)
+ TRANS(FCMEQ0_v, do_gvec_op2_fpst, a->esz, a->q, a->rd, a->rn, 0, f_fceq0)
+@@ -1362,6 +1409,10 @@ TRANS(FRSQRTE_v, do_gvec_op2_ah_fpst, a->esz, a->q, a->rd, a->rn, 0,
+ static bool trans_FCVTL_v(DisasContext *s, arg_qrr_e *a)
+ {
+     if (fp_access_check(s)) {
++        if (!s->fpcr_ah) {
++            emit_vcvt_len_fast(mc(s), false, a->esz, a->q, a->rd, a->rn);
++            return true;
++        }
+         emit_rt(mc(s), rt_fcvtl, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_Q(a->q), NULL);
+     }
+     return true;
+@@ -1385,6 +1436,12 @@ static bool do_2misc_narrow_fp(DisasContext *s, arg_qrr_e *a, void *fn, int misc
+ 
+ static bool trans_FCVTN_v(DisasContext *s, arg_qrr_e *a)
+ {
++    if ((a->esz == MO_16 || a->esz == MO_32) && !s->fpcr_ah) {
++        if (fp_access_check(s)) {
++            emit_vcvt_len_fast(mc(s), true, a->esz, a->q, a->rd, a->rn);
++        }
++        return true;
++    }
+     return do_2misc_narrow_fp(s, a, a->esz == MO_16 ? (void *)HELPER(vfp_fcvt_f32_to_f16) :
+                               a->esz == MO_32 ? (void *)HELPER(vfp_fcvtsd) : NULL,
+                               a->esz == MO_16, FPST_A64);
+@@ -1916,12 +1973,21 @@ static bool trans_FCMLA_vi(DisasContext *s, arg_FCMLA_vi *a)
+ 
+ static bool do_fp3_scalar_pair(DisasContext *s, arg_rr_e *a, const FPScalar *f)
+ {
++    uint64_t pk = PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) |
++                  PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64) | PK_MISC(16);
++    int which = f == &f_scalar_fadd ? 4 : f == &f_scalar_fmax ? 0 : f == &f_scalar_fmin ? 1 :
++                f == &f_scalar_fmaxnm ? 2 : f == &f_scalar_fminnm ? 3 : -1;
++
+     if (a->esz == MO_16 && !dc_isar_feature(aa64_fp16, s)) {
+         return false;
+     }
+     if (fp_access_check(s)) {
+-        emit_rt(mc(s), rt_fp3x, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) |
+-                PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64) | PK_MISC(16), fps_fn(f, a->esz));
++        if (which >= 0 && a->esz != MO_16 && !s->fpcr_ah) {
++            VSlow sl = { .rtfn = (void *)rt_fp3x, .pk = pk, .rth = fps_fn(f, a->esz) };
++            emit_vreduce_fast(mc(s), which, false, a->esz, a->rd, a->rn, &sl, FPST_A64);
++            return true;
++        }
++        emit_rt(mc(s), rt_fp3x, pk, fps_fn(f, a->esz));
+     }
+     return true;
+ }
+@@ -1940,9 +2006,18 @@ TRANS(FMINNMP_s, do_fp3_scalar_pair, a, &f_scalar_fminnm)
+ 
+ static bool do_fp_reduction(DisasContext *s, arg_qrr_e *a, void *fnormal, void *fah)
+ {
++    uint64_t pk = PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_Q(a->q) |
++                  PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64);
++    int which = fnormal == HELPER(vfp_maxs) ? 0 : fnormal == HELPER(vfp_mins) ? 1 :
++                fnormal == HELPER(vfp_maxnums) ? 2 : fnormal == HELPER(vfp_minnums) ? 3 : -1;
++
+     if (fp_access_check(s)) {
+-        emit_rt(mc(s), rt_fp_reduction, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_Q(a->q) |
+-                PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64), s->fpcr_ah ? fah : fnormal);
++        if (which >= 0 && a->esz == MO_32 && a->q && !s->fpcr_ah) {
++            VSlow sl = { .rtfn = (void *)rt_fp_reduction, .pk = pk, .rth = fnormal };
++            emit_vreduce_fast(mc(s), which, true, MO_32, a->rd, a->rn, &sl, FPST_A64);
++            return true;
++        }
++        emit_rt(mc(s), rt_fp_reduction, pk, s->fpcr_ah ? fah : fnormal);
+     }
+     return true;
+ }
+@@ -2082,34 +2157,191 @@ static void emit_vfpcr_guard(MaclCtx *c, int *j, int *nj)
+ }
+ 
+ /*
+- * Inline fast path for FADD/FSUB/FMUL/FDIV (kind 0..3: vd = vn op vm) and FMLA/FMLS
+- * (kind 4, 5: vd = vd +- vn*vm fused).  esz is MO_32 or MO_64, q the vector size bit.
+- * slow is TCG's gvec helper for the same operation.  bc != 0: vm is the element bc - 1
+- * broadcasting (indexed element forms, helper gvec_*_idx / gvec_fmla_idx*).
+- * Sources and the result live in the shared V-register cache (macl-vcache.h).
++ * fp3: value-checked fast paths.  Reading MXCSR (stmxcsr) costs ~20 host cycles because it waits
++ * for every FP op in flight, so the hot paths decide exactness from the values instead:
++ *  - every input and the result lie in an exponent window ([76, 203] single, [540, 1563] double)
++ *    or are +-0 (the divisor excepted).  Then add/sub/mul/div/fma cannot overflow, underflow,
++ *    see a NaN, an infinity or a denormal, and the only possible exception is Inexact;
++ *  - Inexact is sticky: when fp_status already holds it nothing needs computing.  Otherwise the
++ *    MXCSR-checked path below runs (once per FPSR clear, in practice).
++ * Lanes the instruction does not use (q=0) are computed but masked out of every check.
++ */
++static const uint32_t vk[] QEMU_ALIGNED(16) = {
++#define K4(x) x, x, x, x
++#define K2(x) (uint32_t)(x), (uint32_t)((uint64_t)(x) >> 32), (uint32_t)(x), (uint32_t)((uint64_t)(x) >> 32)
++    K4(0),                                  /*   0 zero */
++    K4(76u << 24),                          /*  16 window low, single (on bits << 1) */
++    K2(540ull << 53),                       /*  32 window low, double */
++    K4(0x7fffffffu),                        /*  48 abs, single */
++    K2(0x7fffffffffffffffull),              /*  64 abs, double */
++    K4(0x80000000u),                        /*  80 sign, single */
++    K2(0x8000000000000000ull),              /*  96 sign, double */
++    K4(0x3f800000u),                        /* 112 1.0f */
++    K2(0x3ff0000000000000ull),              /* 128 1.0 */
++    K4(0x3effffffu),                        /* 144 just below 0.5f */
++    K2(0x3fdfffffffffffffull),              /* 160 just below 0.5 */
++    K4(0x4f000000u),                        /* 176 2^31 */
++    K4(0x4effffffu),                        /* 192 largest single below 2^31 */
++    K4(0x0000ffffu),                        /* 208 low 16 bits */
++    K4(0x47800000u),                        /* 224 65536.0f */
++    K4(0x7fff7fffu),                        /* 240 abs, half */
++    K4(0x7c007c00u),                        /* 256 half infinity */
++    K4(113u << 24),                         /* 272 half window low (single exponent 113 = 2^-14) */
++    K4((30u << 24) - 1),                    /* 288 half window span - 1 (exponents 113..142) */
++    K2(1149),                               /* 304 double->single window high exponent */
++    K2(897),                                /* 320 double->single window low exponent */
++    K4(0x00800000u << 1),                   /* 336 min normal, single (on bits << 1) */
++    K2(0x0010000000000000ull << 1),         /* 352 min normal, double */
++#undef K4
++#undef K2
++};
++enum {
++    VK_ZERO = 0, VK_WLO_S = 16, VK_WLO_D = 32, VK_ABS_S = 48, VK_ABS_D = 64, VK_SIGN_S = 80,
++    VK_SIGN_D = 96, VK_ONE_S = 112, VK_ONE_D = 128, VK_HALFM_S = 144, VK_HALFM_D = 160,
++    VK_2P31 = 176, VK_U31MAX = 192, VK_LO16 = 208, VK_65536 = 224, VK_HABS = 240, VK_HINF = 256,
++    VK_HWLO = 272, VK_HWSPAN = 288, VK_DSHI = 304, VK_DSLO = 320, VK_MINN_S = 336, VK_MINN_D = 352,
++};
++
++static void vk_base(MaclCtx *c)
++{
++    x_mov_ri(c, HR_RDX, (uintptr_t)vk);
++}
++
++/* VEX 128-bit, W0: d = op(a, b) / op(a, [rdx + k]) */
++static void x_v3(MaclCtx *c, int pp, int map, int opc, int d, int a, int b)
++{
++    x_vex_rr(c, pp, map, 0, 0, opc, d, a, b);
++}
++static void x_v3k(MaclCtx *c, int pp, int map, int opc, int d, int a, int k)
++{
++    x_vex_rm(c, pp, map, 0, 0, opc, d, a, HR_RDX, k);
++}
++/* vps{ll,rl,ra}{d,q} d, s, imm: ext 6 = left, 2 = logical right, 4 = arithmetic right */
++static void x_vshi(MaclCtx *c, int dbl, int ext, int d, int s, int n)
++{
++    x_vex_rr_imm8(c, 1, 1, 0, 0, dbl ? 0x73 : 0x72, ext, d, s, n);
++}
++/* vmovmskp{s,d} gpr, x */
++static void x_vmsk(MaclCtx *c, int dbl, int r, int x)
++{
++    x_vex_rr(c, dbl, 1, 0, 0, 0x50, r, 0, x);
++}
++/* vcmpp{s,d} d, a, b, pred */
++static void x_vcmp(MaclCtx *c, int dbl, int d, int a, int b, int pred)
++{
++    x_vex_rr_imm8(c, dbl, 1, 0, 0, 0xc2, d, a, b, pred);
++}
++static void x_vmovaps(MaclCtx *c, int d, int s)
++{
++    x_vex_rr(c, 0, 1, 0, 0, 0x28, d, 0, s);
++}
++
++/*
++ * Lanes of x outside the exponent window (and not +-0 when zero_ok) -> sign bits, moved to
++ * EAX (first) or ORed into it (via ECX).  Uses t1, t2.  Needs vk_base.
++ */
++static void vw_bad(MaclCtx *c, int dbl, int x, int t1, int t2, bool zero_ok, bool first)
++{
++    int r = first ? HR_RAX : HR_RCX;
++
++    x_vshi(c, dbl, 6, t1, x, 1);                                   /* t1 = x << 1 */
++    x_v3k(c, 1, 1, dbl ? 0xfb : 0xfa, t2, t1, dbl ? VK_WLO_D : VK_WLO_S);  /* t2 = t1 - lo */
++    if (zero_ok) {
++        if (dbl) {
++            x_v3k(c, 1, 2, 0x29, t1, t1, VK_ZERO);                 /* vpcmpeqq */
++        } else {
++            x_v3k(c, 1, 1, 0x76, t1, t1, VK_ZERO);                 /* vpcmpeqd */
++        }
++        x_v3(c, 1, 1, 0xdf, t2, t1, t2);                           /* vpandn: drop zero lanes */
++    }
++    x_vmsk(c, dbl, r, t2);
++    if (!first) {
++        x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RCX);
++    }
++}
++
++static int lanes_mask(int dbl, bool q)
++{
++    return dbl ? (q ? 3 : 1) : (q ? 15 : 3);
++}
++
++/* fp_status[fpst_ofs] |= Inexact when any lane in mask is set in ECX (test first: sticky) */
++static void emit_inexact_if(MaclCtx *c, int lm, int32_t fpst_ofs)
++{
++    x_test_ri(c, 0, HR_RCX, lm);
++    int j_no = x_jcc(c, XC_E);
++    x_test_mem(c, 0, HR_ENV, fpst_ofs, 0x10);
++    int j_set = x_jcc(c, XC_NE);
++    x_alu_mi(c, XA_OR, 0, HR_ENV, fpst_ofs, 0x10);
++    x_patch_here(c, j_set);
++    x_patch_here(c, j_no);
++}
++
++
++static void vf_slow_call(MaclCtx *c, const VSlow *sl, int xd, int rd)
++{
++    macl_slow_save_lite(c);
++    vc_xsave(c);
++    if (sl->rtfn) {
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_mov_ri(c, HR_RSI, sl->pk | PK_VL(c->dc.vl));
++        x_mov_ri(c, HR_RDX, (uintptr_t)sl->rth);
++        x_call_abs(c, sl->rtfn);
++    } else {
++        emit_gvec_call(c, sl->gfn, sl->nvec, sl->sv, sl->ptr_ofs, sl->oprsz, sl->data);
++    }
++    vc_xrestore(c);
++    x_vmovdqu_ld(c, xd, HR_ENV, MOFF_V(rd));
++    macl_slow_end_lite(c, -1);
++}
++
++/* commit S0 (lanes already final) to V[rd], then the slow path for every jump in j[] */
++static void vf_finish(MaclCtx *c, int *j, int nj, int xd, int rd, bool q, const VSlow *sl)
++{
++    int j_done;
++
++    x_vmovaps(c, xd, MACL_VC_S0);
++    macl_vc_put(c, rd, xd, q);
++    j_done = x_jmp(c);
++    for (int i = 0; i < nj; i++) {
++        x_patch_here(c, j[i]);
++    }
++    vf_slow_call(c, sl, xd, rd);
++    x_patch_here(c, j_done);
++}
++
++/*
++ * FADD/FSUB/FMUL/FDIV (kind 0..3: vd = vn op vm), FMLA/FMLS (4, 5: vd +-= vn*vm fused) and
++ * FABD (6: |vn - vm|), esz MO_32 or MO_64.  bc != 0: vm is element bc - 1 broadcast.
+  */
+ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn, int rm,
+                           MFn *slow, ARMFPStatusFlavour fpst, int nvec, int bc, int data)
+ {
+     const int dbl = esz == MO_64;
+     const int32_t fpst_ofs = MOFF_FPST(fpst);
+-    const int oprsz = q ? 16 : 8;
+-    const int S0 = MACL_VC_S0, S1 = MACL_VC_S1;
+-    int j[4], nj = 0, j_done;
+-    int sv[4];
+-    int xn, xm = -1, xa = -1, xd;
++    const int S0 = MACL_VC_S0, S1 = MACL_VC_S1, S2 = MACL_VC_S2;
++    const int lm = lanes_mask(dbl, q);
++    const int op = kind == 6 ? 1 : kind;
++    int j[6], nj = 0, j_mx, j_join;
++    int xn, xm = -1, xa = -1, xd, xmv;
++    VSlow sl = { .gfn = slow, .nvec = nvec, .sv = { rd, rn, rm, rd }, .data = data,
++                 .oprsz = q ? 16 : 8, .ptr_ofs = fpst_ofs };
+ 
+     xn = macl_vc_get(c, rn);
+     if (!bc) {
+         xm = macl_vc_get(c, rm);
+     }
+-    if (kind >= 4) {
++    if (op >= 4) {
+         xa = macl_vc_get(c, rd);
+     }
+     xd = macl_vc_dst(c, rd);
+     macl_slow_prep_lite(c);
+     emit_vfpcr_guard(c, j, &nj);
+-    emit_mxcsr_open(c);
++    x_test_mem(c, 0, HR_ENV, fpst_ofs, 0x10);
++    j_mx = x_jcc(c, XC_E);
++
++    /* window path: Inexact already recorded */
++    vk_base(c);
+     if (bc) {
+         int32_t off = MOFF_V(rm) + ((bc - 1) << esz);
+         if (dbl) {
+@@ -2117,134 +2349,430 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+         } else {
+             x_vex_rm(c, 1, 2, 0, 0, 0x18, S1, 0, HR_ENV, off);   /* vbroadcastss S1, [mem] */
+         }
++        xmv = S1;
++    } else {
++        xmv = xm;
++    }
++    vw_bad(c, dbl, xn, S0, S2, true, true);
++    vw_bad(c, dbl, xmv, S0, S2, op != 3, false);
++    if (op >= 4) {
++        vw_bad(c, dbl, xa, S0, S2, true, false);
++        x_vmovaps(c, S0, xa);
++    }
++    x_vfp_arith(c, op, dbl, S0, xn, xmv);
++    vw_bad(c, dbl, S0, S1, S2, true, false);
++    x_test_ri(c, 0, HR_RAX, lm);
++    j[nj++] = x_jcc(c, XC_NE);
++    j_join = x_jmp(c);
++
++    /* MXCSR path: q=0 operands get their low half duplicated so the upper lanes raise exactly
++     * the flags of the real ones */
++    x_patch_here(c, j_mx);
++    emit_mxcsr_open(c);
++    if (bc) {
++        int32_t off = MOFF_V(rm) + ((bc - 1) << esz);
++        if (dbl) {
++            x_vex_rm(c, 3, 1, 0, 0, 0x12, S1, 0, HR_ENV, off);
++        } else {
++            x_vex_rm(c, 1, 2, 0, 0, 0x18, S1, 0, HR_ENV, off);
++        }
+         xm = S1;
+     } else if (!q) {
+         x_vdup_lo64(c, S1, xm);
+         xm = S1;
+     }
+-    if (kind >= 4) {
++    if (op >= 4) {
+         if (q) {
+-            x_vex_rr(c, 0, 1, 0, 0, 0x28, S0, 0, xa);           /* vmovaps S0, acc */
++            x_vmovaps(c, S0, xa);
+         } else {
+             x_vdup_lo64(c, S0, xa);
+         }
+     }
+     if (!q) {
+-        x_vdup_lo64(c, MACL_VC_S2, xn);
+-        xn = MACL_VC_S2;
++        x_vdup_lo64(c, S2, xn);
++        xn = S2;
+     }
+-    x_vfp_arith(c, kind, dbl, S0, xn, xm);
++    x_vfp_arith(c, op, dbl, S0, xn, xm);
+     j[nj++] = emit_mxcsr_close(c, dbl, S0, true, true, fpst_ofs);
+-    x_vex_rr(c, 0, 1, 0, 0, 0x28, xd, 0, S0);                   /* vmovaps xd, S0 */
+-    macl_vc_put(c, rd, xd, q);
+-    j_done = x_jmp(c);
+-    for (int i = 0; i < nj; i++) {
+-        x_patch_here(c, j[i]);
+-    }
+-    if (nvec == 4) {
+-        sv[0] = rd; sv[1] = rn; sv[2] = rm; sv[3] = rd;
++    /*
++     * A result of exactly +-min-normal may come from a value that is tiny before rounding:
++     * Arm then raises Underflow, while the host (tininess after rounding for FMA) does not.
++     * Inexact may already be ORed in above; the helper raises it as well in that case.
++     */
++    vk_base(c);
++    x_vshi(c, dbl, 6, S1, S0, 1);
++    if (dbl) {
++        x_v3k(c, 1, 2, 0x29, S1, S1, VK_MINN_D);
+     } else {
+-        sv[0] = rd; sv[1] = rn; sv[2] = rm;
++        x_v3k(c, 1, 1, 0x76, S1, S1, VK_MINN_S);
+     }
+-    macl_slow_save_lite(c);
+-    vc_xsave(c);
+-    emit_gvec_call(c, slow, nvec, sv, fpst_ofs, oprsz, data);
+-    vc_xrestore(c);
+-    x_vmovdqu_ld(c, xd, HR_ENV, MOFF_V(rd));
+-    macl_slow_end_lite(c, -1);
+-    x_patch_here(c, j_done);
++    x_vmsk(c, dbl, HR_RAX, S1);
++    x_test_ri(c, 0, HR_RAX, lm);
++    j[nj++] = x_jcc(c, XC_NE);
++
++    x_patch_here(c, j_join);
++    if (kind == 6) {
++        x_vshi(c, dbl, 6, S0, S0, 1);                  /* |x|: shift the sign out and back */
++        x_vshi(c, dbl, 2, S0, S0, 1);
++    }
++    vf_finish(c, j, nj, xd, rd, q, &sl);
+ }
+ 
+-/* jump taken if any lane of xs (all lanes meaningful) is a nonzero denormal; uses S0..S2 */
+-static int emit_vdenorm_jcc(MaclCtx *c, int dbl, int xs)
++/*
++ * frinta: r = trunc(x); |x - r| >= 0.5 (exact difference) -> r + copysign(1, x).  Raises
++ * nothing (FRINTA does not signal Inexact).  Result in S0; uses S1, S2; needs vk_base.
++ */
++static void emit_frinta(MaclCtx *c, int dbl, int xs)
+ {
+     const int S0 = MACL_VC_S0, S1 = MACL_VC_S1, S2 = MACL_VC_S2;
+-    int sh = dbl ? 0x73 : 0x72;
+-    int gt_map = dbl ? 2 : 1, gt_opc = dbl ? 0x37 : 0x66;
+ 
+-    x_vex_rr(c, 1, 1, 0, 0, 0x76, S0, S0, S0);                /* S0 = all ones (vpcmpeqd) */
+-    x_vex_rr_imm8(c, 1, 1, 0, 0, sh, 6, S1, xs, 1);           /* S1 = xs << 1 */
+-    x_vex_rr_imm8(c, 1, 1, 0, 0, sh, 2, S1, S1, 1);           /* S1 = |xs| bits */
+-    x_vex_rr(c, 1, 1, 0, 0, dbl ? 0xd4 : 0xfe, S1, S1, S0);   /* S1 = |x| - 1 */
+-    x_vex_rr(c, 1, gt_map, 0, 0, gt_opc, S2, S1, S0);         /* S2 = |x|-1 > -1 */
+-    x_vex_rr_imm8(c, 1, 1, 0, 0, sh, 2, S0, S0, dbl ? 12 : 9); /* S0 = minnormal - 1 */
+-    x_vex_rr(c, 1, gt_map, 0, 0, gt_opc, S0, S0, S1);         /* S0 = minnorm-1 > |x|-1 */
+-    x_vex_rr(c, 1, 1, 0, 0, 0xdb, S0, S0, S2);                /* vpand */
+-    x_vex_rr(c, 1, 2, 0, 0, 0x17, S0, 0, S0);                 /* vptest S0, S0 */
+-    return x_jcc(c, XC_NE);
++    x_vex_rr_imm8(c, 1, 3, 0, 0, dbl ? 0x09 : 0x08, S0, 0, xs, 3 | 8);  /* trunc, no PE */
++    x_v3(c, dbl, 1, 0x5c, S1, xs, S0);                                  /* S1 = x - r */
++    x_v3k(c, dbl, 1, 0x54, S1, S1, dbl ? VK_ABS_D : VK_ABS_S);          /* |x - r| */
++    if (dbl) {
++        x_v3k(c, 1, 2, 0x37, S1, S1, VK_HALFM_D);                       /* vpcmpgtq: >= 0.5 */
++    } else {
++        x_v3k(c, 1, 1, 0x66, S1, S1, VK_HALFM_S);                       /* vpcmpgtd */
++    }
++    x_v3k(c, dbl, 1, 0x54, S2, xs, dbl ? VK_SIGN_D : VK_SIGN_S);        /* sign of x */
++    x_v3k(c, dbl, 1, 0x56, S2, S2, dbl ? VK_ONE_D : VK_ONE_S);          /* copysign(1, x) */
++    x_v3(c, dbl, 1, 0x58, S2, S2, S0);                                  /* r +- 1 */
++    x_vex_rr_imm8(c, 1, 3, 0, 0, dbl ? 0x4b : 0x4a, S0, S0, S2, S1 << 4);  /* vblendvp */
+ }
+ 
++
+ /*
+- * Inline FRINT{N,P,M,Z,I,X} (s/d), FCVT{N,P,M,Z}S (s) and SCVTF (s) vector forms on the
+- * V-register cache, checked through MXCSR like emit_vfp_fast.  Denormal inputs take the
+- * helper (softfloat records them), NaN lanes too (FRINT); the rounding-mode bits of FPCR
+- * must be RN (FRINTI/X and SCVTF use them).  Slow path: rtfn(env, pk, rthelper) when rtfn,
+- * else the gvec helper gfn(gdata).
++ * Unary vector ops on the V-register cache, decided from the values (no MXCSR):
++ *  FRINT{N,P,M,Z,I} (imm = SSE rounding imm), FRINTX, FRINTA (s/d): NaN lanes take the helper;
++ *  FCVT{N,P,M,Z}{S,U}, FCVTA{S,U} (s): the rounded value must be in range (helper otherwise),
++ *  Inexact when the rounded value differs from the input;  SCVTF/UCVTF (s): Inexact when the
++ *  conversion does not round-trip.
+  */
+ static void emit_vun_fast(MaclCtx *c, int op, int imm, int esz, bool q, int rd, int rn,
+                           void *rtfn, uint64_t pk, void *rthelper, MFn *gfn, int gdata)
+ {
+     const int dbl = esz == MO_64;
+-    const int S0 = MACL_VC_S0, S2 = MACL_VC_S2;
++    const int S0 = MACL_VC_S0, S1 = MACL_VC_S1, S2 = MACL_VC_S2;
+     const int32_t fpst_ofs = MOFF_FPST(FPST_A64);
+-    int j[5], nj = 0, j_done, xn, xd, xs;
++    const int lm = lanes_mask(dbl, q);
++    int j[5], nj = 0, xn, xd;
++    bool inexact = false;
++    VSlow sl = { .gfn = gfn, .nvec = 2, .sv = { rd, rn }, .data = gdata, .oprsz = q ? 16 : 8,
++                 .ptr_ofs = fpst_ofs, .rtfn = rtfn, .pk = pk, .rth = rthelper };
+ 
+     xn = macl_vc_get(c, rn);
+     xd = macl_vc_dst(c, rd);
+     macl_slow_prep_lite(c);
+     emit_vfpcr_guard(c, j, &nj);
+-    xs = xn;
+-    if (!q) {
+-        x_vdup_lo64(c, S2, xn);
+-        xs = S2;
+-    }
+-    if (op != VU_SCVTF) {
+-        j[nj++] = emit_vdenorm_jcc(c, dbl, xs);
+-        if (!q) {
+-            x_vdup_lo64(c, S2, xn);     /* emit_vdenorm_jcc used S2 */
+-        }
+-    }
+-    emit_mxcsr_open(c);
++    vk_base(c);
+     switch (op) {
+     case VU_FRINT:
+     case VU_FRINTX:
+-        x_vex_rr_imm8(c, 1, 3, 0, 0, dbl ? 0x09 : 0x08, S0, 0, xs,
+-                      imm | (op == VU_FRINT ? 8 : 0));
++    case VU_FRINTA:
++        x_vcmp(c, dbl, S1, xn, xn, 3);                      /* unordered: NaN lanes */
++        x_vmsk(c, dbl, HR_RAX, S1);
++        x_test_ri(c, 0, HR_RAX, lm);
++        j[nj++] = x_jcc(c, XC_NE);
++        if (op == VU_FRINTA) {
++            emit_frinta(c, dbl, xn);
++        } else {
++            x_vex_rr_imm8(c, 1, 3, 0, 0, dbl ? 0x09 : 0x08, S0, 0, xn, imm | 8);
++        }
++        if (op == VU_FRINTX) {
++            x_vcmp(c, dbl, S1, S0, xn, 4);                  /* neq: Inexact lanes */
++            x_vmsk(c, dbl, HR_RCX, S1);
++            inexact = true;
++        }
+         break;
+     case VU_FCVTS:
+-        if (imm != 3) {
+-            x_vex_rr_imm8(c, 1, 3, 0, 0, 0x08, S0, 0, xs, imm);   /* vroundps */
+-            x_vex_rr(c, 2, 1, 0, 0, 0x5b, S0, 0, S0);             /* vcvttps2dq */
++    case VU_FCVTU:
++    case VU_FCVTAS:
++    case VU_FCVTAU:
++        if (op == VU_FCVTAS || op == VU_FCVTAU) {
++            emit_frinta(c, 0, xn);
+         } else {
+-            x_vex_rr(c, 2, 1, 0, 0, 0x5b, S0, 0, xs);
++            x_vex_rr_imm8(c, 1, 3, 0, 0, 0x08, S0, 0, xn, imm | 8);
+         }
++        if (op == VU_FCVTS || op == VU_FCVTAS) {
++            x_v3k(c, 1, 1, 0xdb, S1, S0, VK_ABS_S);         /* |r| < 2^31: |r| - 2^31 < 0 */
++            x_v3k(c, 1, 1, 0xfa, S1, S1, VK_2P31);
++            x_vmsk(c, 0, HR_RAX, S1);
++            x_alu_ri(c, XA_XOR, 0, HR_RAX, 15);
++        } else {
++            x_v3k(c, 1, 2, 0x3b, S1, S0, VK_U31MAX);        /* vpminud: r in [+0, 2^31) */
++            x_v3(c, 1, 1, 0x76, S1, S1, S0);
++            x_v3k(c, 1, 1, 0x76, S2, S0, VK_SIGN_S);        /* or r == -0 */
++            x_v3(c, 1, 1, 0xeb, S1, S1, S2);
++            x_vmsk(c, 0, HR_RAX, S1);
++            x_alu_ri(c, XA_XOR, 0, HR_RAX, 15);
++        }
++        x_test_ri(c, 0, HR_RAX, lm);
++        j[nj++] = x_jcc(c, XC_NE);
++        x_vcmp(c, 0, S1, S0, xn, 4);                        /* Inexact: r != x */
++        x_vmsk(c, 0, HR_RCX, S1);
++        x_vex_rr(c, 2, 1, 0, 0, 0x5b, S0, 0, S0);           /* vcvttps2dq (exact) */
++        inexact = true;
+         break;
+-    default:
+-        x_vex_rr(c, 0, 1, 0, 0, 0x5b, S0, 0, xs);                 /* vcvtdq2ps */
++    case VU_SCVTF:
++        x_vex_rr(c, 0, 1, 0, 0, 0x5b, S0, 0, xn);           /* vcvtdq2ps */
++        x_vex_rr(c, 2, 1, 0, 0, 0x5b, S1, 0, S0);           /* back: vcvttps2dq */
++        x_v3(c, 1, 1, 0x76, S1, S1, xn);
++        x_vmsk(c, 0, HR_RCX, S1);
++        x_alu_ri(c, XA_XOR, 0, HR_RCX, 15);
++        inexact = true;
++        break;
++    case VU_UCVTF:
++        x_vshi(c, 0, 2, S1, xn, 16);                        /* hi16 */
++        x_v3k(c, 1, 1, 0xdb, S2, xn, VK_LO16);              /* lo16 */
++        x_vex_rr(c, 0, 1, 0, 0, 0x5b, S1, 0, S1);
++        x_vex_rr(c, 0, 1, 0, 0, 0x5b, S2, 0, S2);
++        x_v3k(c, 0, 1, 0x59, S1, S1, VK_65536);             /* hi exact */
++        x_v3(c, 0, 1, 0x58, S0, S1, S2);                    /* one rounding */
++        x_v3(c, 0, 1, 0x5c, S1, S0, S1);                    /* Fast2Sum residual: lo - (r - hi) */
++        x_v3(c, 0, 1, 0x5c, S1, S2, S1);
++        x_v3k(c, 1, 1, 0x76, S1, S1, VK_ZERO);
++        x_vmsk(c, 0, HR_RCX, S1);
++        x_alu_ri(c, XA_XOR, 0, HR_RCX, 15);
++        inexact = true;
+         break;
++    default:
++        g_assert_not_reached();
+     }
+-    j[nj++] = emit_mxcsr_close(c, dbl, S0, op <= VU_FRINTX, op != VU_FRINT, fpst_ofs);
+-    x_vex_rr(c, 0, 1, 0, 0, 0x28, xd, 0, S0);                     /* vmovaps xd, S0 */
+-    macl_vc_put(c, rd, xd, q);
+-    j_done = x_jmp(c);
+-    for (int i = 0; i < nj; i++) {
+-        x_patch_here(c, j[i]);
++    if (inexact) {
++        emit_inexact_if(c, lm, fpst_ofs);
+     }
+-    macl_slow_save_lite(c);
+-    vc_xsave(c);
+-    if (rtfn) {
+-        x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-        x_mov_ri(c, HR_RSI, pk | PK_VL(c->dc.vl));
+-        x_mov_ri(c, HR_RDX, (uintptr_t)rthelper);
+-        x_call_abs(c, rtfn);
++    vf_finish(c, j, nj, xd, rd, q, &sl);
++}
++
++/*
++ * FMAX/FMIN/FMAXNM/FMINNM (which 0..3), vector and pairwise (pair), s and d, FPCR.AH=0.  Without
++ * NaN operands the four agree and raise nothing; x86 max/min return the second operand on
++ * equality, so max(a,b) & max(b,a) (min: |) gives ARM's +0/-0 ordering.
++ * FADDP (which 4, pair only): exponent-window check as emit_vfp_fast, Inexact already recorded.
++ */
++static void emit_vminmax_fast(MaclCtx *c, int which, bool pair, int esz, bool q, int rd, int rn,
++                              int rm, MFn *slow, ARMFPStatusFlavour fpst)
++{
++    const int dbl = esz == MO_64;
++    const int S0 = MACL_VC_S0, S1 = MACL_VC_S1, S2 = MACL_VC_S2;
++    const int32_t fpst_ofs = MOFF_FPST(fpst);
++    const int lm = lanes_mask(dbl, q);
++    int j[5], nj = 0, xn, xm, xd, a, b;
++    VSlow sl = { .gfn = slow, .nvec = 3, .sv = { rd, rn, rm }, .data = 0, .oprsz = q ? 16 : 8,
++                 .ptr_ofs = fpst_ofs };
++
++    xn = macl_vc_get(c, rn);
++    xm = macl_vc_get(c, rm);
++    xd = macl_vc_dst(c, rd);
++    macl_slow_prep_lite(c);
++    emit_vfpcr_guard(c, j, &nj);
++    if (which == 4) {
++        x_test_mem(c, 0, HR_ENV, fpst_ofs, 0x10);
++        j[nj++] = x_jcc(c, XC_E);
++        vk_base(c);
++        vw_bad(c, dbl, xn, S1, S2, true, true);
++        vw_bad(c, dbl, xm, S1, S2, true, false);
+     } else {
+-        int sv[2] = { rd, rn };
+-        emit_gvec_call(c, gfn, 2, sv, fpst_ofs, q ? 16 : 8, gdata);
++        x_vcmp(c, dbl, S1, xn, xm, 3);
++        x_vmsk(c, dbl, HR_RAX, S1);
+     }
+-    vc_xrestore(c);
+-    x_vmovdqu_ld(c, xd, HR_ENV, MOFF_V(rd));
+-    macl_slow_end_lite(c, -1);
+-    x_patch_here(c, j_done);
++    x_test_ri(c, 0, HR_RAX, lm);
++    j[nj++] = x_jcc(c, XC_NE);
++    if (pair) {
++        if (dbl) {
++            x_v3(c, 1, 1, 0x14, S1, xn, xm);                /* vunpcklpd [n0, m0] */
++            x_v3(c, 1, 1, 0x15, S2, xn, xm);                /* vunpckhpd [n1, m1] */
++        } else if (q) {
++            x_vex_rr_imm8(c, 0, 1, 0, 0, 0xc6, S1, xn, xm, 0x88);   /* [n0 n2 m0 m2] */
++            x_vex_rr_imm8(c, 0, 1, 0, 0, 0xc6, S2, xn, xm, 0xdd);   /* [n1 n3 m1 m3] */
++        } else {
++            x_v3(c, 0, 1, 0x14, S1, xn, xm);                /* vunpcklps [n0 m0 n1 m1] */
++            x_v3(c, 0, 1, 0x12, S2, S1, S1);                /* vmovhlps  [n1 m1 n1 m1] */
++        }
++        a = S1;
++        b = S2;
++    } else {
++        a = xn;
++        b = xm;
++    }
++    if (which == 4) {
++        x_v3(c, dbl, 1, 0x58, S0, a, b);
++        vw_bad(c, dbl, S0, S1, S2, true, true);
++        x_test_ri(c, 0, HR_RAX, lm);
++        j[nj++] = x_jcc(c, XC_NE);
++    } else {
++        int opc = (which & 1) ? 0x5d : 0x5f;
++        x_v3(c, dbl, 1, opc, S0, a, b);
++        if (pair) {
++            x_v3(c, dbl, 1, opc, S2, b, a);                 /* b is S2: overwrite in place */
++            x_v3(c, dbl, 1, (which & 1) ? 0x56 : 0x54, S0, S0, S2);
++        } else {
++            x_v3(c, dbl, 1, opc, S1, b, a);
++            x_v3(c, dbl, 1, (which & 1) ? 0x56 : 0x54, S0, S0, S1);
++        }
++    }
++    vf_finish(c, j, nj, xd, rd, q, &sl);
++}
++
++/*
++ * FMAXV/FMINV/FMAXNMV/FMINNMV .4s (which 0..3) and the scalar pairwise forms FMAXP/FMINP/
++ * FMAXNMP/FMINNMP/FADDP (which 4) s, d.  NaN lanes (window misses for FADDP) take the helper.
++ * The result is element 0 with the rest of the register zeroed.
++ */
++static void emit_vfix(MaclCtx *c, int dbl, int which, int d, int a, int b, int t)
++{
++    int opc = (which & 1) ? 0x5d : 0x5f;
++    x_v3(c, dbl, 1, opc, d, a, b);
++    x_v3(c, dbl, 1, opc, t, b, a);
++    x_v3(c, dbl, 1, (which & 1) ? 0x56 : 0x54, d, d, t);
++}
++
++static void emit_vreduce_fast(MaclCtx *c, int which, bool across, int esz, int rd, int rn,
++                              const VSlow *sl0, ARMFPStatusFlavour fpst)
++{
++    const int dbl = esz == MO_64;
++    const int S0 = MACL_VC_S0, S1 = MACL_VC_S1, S2 = MACL_VC_S2;
++    const int32_t fpst_ofs = MOFF_FPST(fpst);
++    int j[5], nj = 0, xn, xd;
++    VSlow sl = *sl0;
++
++    xn = macl_vc_get(c, rn);
++    xd = macl_vc_dst(c, rd);
++    macl_slow_prep_lite(c);
++    emit_vfpcr_guard(c, j, &nj);
++    if (which == 4) {
++        x_test_mem(c, 0, HR_ENV, fpst_ofs, 0x10);
++        j[nj++] = x_jcc(c, XC_E);
++        vk_base(c);
++        vw_bad(c, dbl, xn, S1, S2, true, true);
++    } else {
++        x_vcmp(c, dbl, S1, xn, xn, 3);
++        x_vmsk(c, dbl, HR_RAX, S1);
++    }
++    x_test_ri(c, 0, HR_RAX, across ? 15 : 3);
++    j[nj++] = x_jcc(c, XC_NE);
++    if (across) {
++        x_vex_rr_imm8(c, 0, 1, 0, 0, 0xc6, S1, xn, xn, 0x88);   /* [e0 e2 e0 e2] */
++        x_vex_rr_imm8(c, 0, 1, 0, 0, 0xc6, S2, xn, xn, 0xdd);   /* [e1 e3 e1 e3] */
++        emit_vfix(c, 0, which, S0, S1, S2, S2);                  /* [p01 p23 ..] */
++        x_vex_rr(c, 2, 1, 0, 0, 0x16, S1, 0, S0);                /* vmovshdup: [p23 ..] */
++        emit_vfix(c, 0, which, S2, S0, S1, S1);
++        x_vmovaps(c, S0, S2);
++    } else {
++        if (dbl) {
++            x_v3(c, 1, 1, 0x15, S2, xn, xn);                     /* vunpckhpd: [e1 e1] */
++        } else {
++            x_vex_rr(c, 2, 1, 0, 0, 0x16, S2, 0, xn);            /* vmovshdup: [e1 ..] */
++        }
++        if (which == 4) {
++            x_v3(c, dbl, 1, 0x58, S0, xn, S2);
++            vw_bad(c, dbl, S0, S1, S2, true, true);
++            x_test_ri(c, 0, HR_RAX, 1);
++            j[nj++] = x_jcc(c, XC_NE);
++        } else {
++            emit_vfix(c, dbl, which, S0, xn, S2, S1);
++        }
++    }
++    if (dbl) {
++        x_vex_rr(c, 2, 1, 0, 0, 0x7e, S0, 0, S0);                /* vmovq: element 0 only */
++    } else {
++        x_vex_rr_imm8(c, 1, 3, 0, 0, 0x21, S0, S0, S0, 0x0e);    /* vinsertps: zero 1..3 */
++    }
++    vf_finish(c, j, nj, xd, rd, false, &sl);
++}
++
++/*
++ * FCVTL (h->s, s->d) and FCVTN (s->h, d->s), q = the "2" forms (upper half).  Widening is exact:
++ * only NaN lanes go to the helper.  Narrowing: inputs in a window where the result is a normal
++ * finite number (or +-0), Inexact when the round trip differs.  FPCR.AHP/FZ16/FZ are in the guard.
++ */
++static void emit_vcvt_len_fast(MaclCtx *c, bool narrow, int esz, bool q, int rd, int rn)
++{
++    const int S0 = MACL_VC_S0, S1 = MACL_VC_S1, S2 = MACL_VC_S2;
++    const int32_t fpst_ofs = MOFF_FPST(FPST_A64);
++    int j[5], nj = 0, xn, xo = -1, xd, src;
++    VSlow sl = { .rtfn = narrow ? (void *)rt_narrow : (void *)rt_fcvtl };
++
++    if (narrow) {
++        sl.pk = PK_RD(rd) | PK_RN(rn) | PK_Q(q) | PK_FPST(FPST_A64) | PK_MISC(esz == MO_16);
++        sl.rth = esz == MO_16 ? (void *)HELPER(vfp_fcvt_f32_to_f16) : (void *)HELPER(vfp_fcvtsd);
++    } else {
++        sl.pk = PK_RD(rd) | PK_RN(rn) | PK_ESZ(esz) | PK_Q(q);
++    }
++    xn = macl_vc_get(c, rn);
++    if (narrow && q) {
++        xo = macl_vc_get(c, rd);
++    }
++    xd = macl_vc_dst(c, rd);
++    macl_slow_prep_lite(c);
++    emit_vfpcr_guard(c, j, &nj);
++    vk_base(c);
++    if (!narrow) {
++        src = xn;
++        if (q) {
++            x_v3(c, 0, 1, 0x12, S2, xn, xn);                         /* vmovhlps: upper half */
++            src = S2;
++        }
++        if (esz != MO_64) {
++            x_v3k(c, 1, 1, 0xdb, S1, src, VK_HABS);
++            x_v3k(c, 1, 1, 0x65, S1, S1, VK_HINF);                   /* vpcmpgtw: NaN */
++            x_vex_rr(c, 1, 1, 0, 0, 0xd7, HR_RAX, 0, S1);            /* vpmovmskb */
++            x_test_ri(c, 0, HR_RAX, 0xff);
++            j[nj++] = x_jcc(c, XC_NE);
++            x_vex_rr(c, 1, 2, 0, 0, 0x13, S0, 0, src);               /* vcvtph2ps */
++        } else {
++            x_vcmp(c, 0, S1, src, src, 3);
++            x_vmsk(c, 0, HR_RAX, S1);
++            x_test_ri(c, 0, HR_RAX, 3);
++            j[nj++] = x_jcc(c, XC_NE);
++            x_vex_rr(c, 0, 1, 0, 0, 0x5a, S0, 0, src);               /* vcvtps2pd */
++        }
++        vf_finish(c, j, nj, xd, rd, true, &sl);
++        return;
++    }
++    if (esz == MO_16) {
++        /* single -> half: |x| in [2^-14, 2^16) or +-0 */
++        x_vshi(c, 0, 6, S1, xn, 1);
++        x_v3k(c, 1, 1, 0xfa, S2, S1, VK_HWLO);
++        x_v3k(c, 1, 2, 0x3b, S0, S2, VK_HWSPAN);                     /* vpminud */
++        x_v3(c, 1, 1, 0x76, S2, S2, S0);                             /* in window */
++        x_v3k(c, 1, 1, 0x76, S1, S1, VK_ZERO);
++        x_v3(c, 1, 1, 0xeb, S1, S1, S2);
++        x_vmsk(c, 0, HR_RAX, S1);
++        x_alu_ri(c, XA_XOR, 0, HR_RAX, 15);
++        x_vex_rr_imm8(c, 1, 3, 0, 0, 0x1d, xn, 0, S0, 0);            /* vcvtps2ph S0, xn, RNE */
++        x_v3k(c, 1, 1, 0xdb, S1, S0, VK_HABS);
++        x_v3k(c, 1, 1, 0x75, S1, S1, VK_HINF);                       /* vpcmpeqw: overflow */
++        x_vex_rr(c, 1, 1, 0, 0, 0xd7, HR_RCX, 0, S1);
++        x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RCX);
++        x_test_ri(c, 0, HR_RAX, 0xff | 15);
++        j[nj++] = x_jcc(c, XC_NE);
++        x_vex_rr(c, 1, 2, 0, 0, 0x13, S1, 0, S0);                    /* round trip */
++        x_vcmp(c, 0, S1, S1, xn, 4);
++        x_vmsk(c, 0, HR_RCX, S1);
++        emit_inexact_if(c, 15, fpst_ofs);
++    } else {
++        /* double -> single: exponent in [897, 1149] or +-0 */
++        x_vshi(c, 1, 6, S1, xn, 1);
++        x_vshi(c, 1, 2, S2, S1, 53);
++        x_v3k(c, 1, 2, 0x37, S0, S2, VK_DSHI);                       /* vpcmpgtq: too big */
++        x_v3k(c, 1, 1, 0xfb, S2, S2, VK_DSLO);                       /* < 897: sign */
++        x_v3(c, 1, 1, 0xeb, S0, S0, S2);
++        x_v3k(c, 1, 2, 0x29, S1, S1, VK_ZERO);                       /* zero lanes are fine */
++        x_v3(c, 1, 1, 0xdf, S0, S1, S0);
++        x_vmsk(c, 1, HR_RAX, S0);
++        x_test_ri(c, 0, HR_RAX, 3);
++        j[nj++] = x_jcc(c, XC_NE);
++        x_vex_rr(c, 1, 1, 0, 0, 0x5a, S0, 0, xn);                    /* vcvtpd2ps */
++        x_vex_rr(c, 0, 1, 0, 0, 0x5a, S1, 0, S0);                    /* round trip */
++        x_vcmp(c, 1, S1, S1, xn, 4);
++        x_vmsk(c, 1, HR_RCX, S1);
++        emit_inexact_if(c, 3, fpst_ofs);
++    }
++    if (q) {
++        x_v3(c, 1, 1, 0x6c, S0, xo, S0);                             /* vpunpcklqdq [rd.lo, new] */
++    }
++    vf_finish(c, j, nj, xd, rd, q, &sl);
+ }
+ 
+ static bool do_fp3_vector_fast(DisasContext *s, arg_qrrr_e *a, int kind,
+-- 
+2.56.1
+

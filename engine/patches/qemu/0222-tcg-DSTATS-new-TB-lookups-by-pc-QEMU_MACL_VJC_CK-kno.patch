@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:07:12 +0000
+Subject: [PATCH 222/225] tcg: DSTATS new-TB lookups by pc; QEMU_MACL_VJC_CK
+ knob (vjc probe for kernel-half tb_lookup misses)
+
+DSTATS prints the top pcs whose tb_lookup found no TB (new-TB lookups, total
+and distinct): the histogram keyed on htable misses.  On the Linux guest
+~66K TBs are generated per boot regardless of workload length (first-touch
+translation of the kernel paths, no flush/invalidate in steady state).
+
+QEMU_MACL_VJC_CK=1 lets tb_lookup's validated-cache probe (and fill) apply to
+TTBR1-half pcs too.  That is where the value lies on macOS: the 6a86 DSTATS
+run had 126.5M kernel helper lookups, 102.5M of them jc-null -> 128M qht
+hits.  On the Linux guest it is neutral to -5% (sys): there the kernel jc
+misses are new TBs, so the probe is extra work with nothing to find; off by
+default.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c     | 56 ++++++++++++++++++++++++++++++++++++++--
+ accel/tcg/tb-jmp-cache.h |  1 +
+ 2 files changed, 55 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 8301586..4f669aa 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -160,6 +160,8 @@ struct tb_desc {
+     tb_page_addr_t page_addr0;
+ };
+ 
++static inline bool macl_ds_on(void);
++
+ static bool tb_lookup_cmp(const void *p, const void *d)
+ {
+     const TranslationBlock *tb = p;
+@@ -404,8 +406,50 @@ static int macl_ds_insn_cmp(const void *a, const void *b)
+     return x < y ? 1 : x > y ? -1 : 0;
+ }
+ 
++/* New-TB lookups (DSTATS only): pcs whose htable lookup found no TB. */
++static struct { vaddr pc; uint64_t n; } macl_ds_newtb[1u << 16];
++
++static void macl_ds_newtb_count(vaddr pc)
++{
++    for (unsigned h = (uint64_t)(pc * 0x9e3779b97f4a7c15ull) >> 48, k = 0; k < 64; k++, h = (h + 1) & 0xffff) {
++        if (macl_ds_newtb[h].n == 0 || macl_ds_newtb[h].pc == pc) {
++            macl_ds_newtb[h].pc = pc;
++            qatomic_inc(&macl_ds_newtb[h].n);
++            return;
++        }
++    }
++}
++
++static int macl_ds_newtb_cmp(const void *a, const void *b)
++{
++    uint64_t x = ((const typeof(macl_ds_newtb[0]) *)a)->n, y = ((const typeof(macl_ds_newtb[0]) *)b)->n;
++    return x < y ? 1 : x > y ? -1 : 0;
++}
++
++static void macl_ds_newtb_print(void)
++{
++    uint64_t tot = 0, dist = 0;
++
++    for (unsigned i = 0; i < ARRAY_SIZE(macl_ds_newtb); i++) {
++        if (macl_ds_newtb[i].n) {
++            tot += macl_ds_newtb[i].n;
++            dist++;
++        }
++    }
++    if (!tot) {
++        return;
++    }
++    fprintf(stderr, "MACL dstats: new-tb lookups total %" PRIu64 " distinct %" PRIu64 "\n", tot, dist);
++    qsort(macl_ds_newtb, ARRAY_SIZE(macl_ds_newtb), sizeof(macl_ds_newtb[0]), macl_ds_newtb_cmp);
++    for (int i = 0; i < 16 && macl_ds_newtb[i].n; i++) {
++        fprintf(stderr, "MACL dstats: new-tb lookup at pc %016" PRIx64 "  %12" PRIu64 "\n",
++                (uint64_t)macl_ds_newtb[i].pc, macl_ds_newtb[i].n);
++    }
++}
++
+ static void macl_ds_insn_print(void)
+ {
++    macl_ds_newtb_print();
+     qsort(macl_ds_insn, DS_INSN_N, sizeof(macl_ds_insn[0]), macl_ds_insn_cmp);
+     for (int i = 0; i < 32 && macl_ds_insn[i].n; i++) {
+         fprintf(stderr, "MACL dstats: null-exit at pc %016" PRIx64 " after insn %08x  %12" PRIu64 "\n",
+@@ -468,7 +512,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+     }
+ 
+ #ifndef CONFIG_USER_ONLY
+-    if (macl_vjc_lookup_hook && cpu->macl_vjc && !extract64(s->pc, 55, 1)) {
++    if (macl_vjc_lookup_hook && cpu->macl_vjc && (macl_vjc_ck || !extract64(s->pc, 55, 1))) {
+         tb = macl_vjc_lookup_hook(cpu, s);
+         if (tb) {
+             tb_jmp_cache_set(jc, hash, s->pc, tb);
+@@ -479,10 +523,13 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+     tb = tb_htable_lookup(cpu, s);
+     macl_ds(cpu, s->pc, tb ? DS_HT_HIT : DS_HT_MISS);
+     if (tb == NULL) {
++        if (unlikely(macl_ds_on())) {
++            macl_ds_newtb_count(s->pc);
++        }
+         return NULL;
+     }
+ #ifndef CONFIG_USER_ONLY
+-    if (macl_vjc_fill_hook && cpu->macl_vjc && !extract64(s->pc, 55, 1)) {
++    if (macl_vjc_fill_hook && cpu->macl_vjc && (macl_vjc_ck || !extract64(s->pc, 55, 1))) {
+         macl_vjc_fill_hook(cpu, s->pc, tb);
+     }
+ #endif
+@@ -1482,6 +1529,7 @@ int macl_kjc_page_bits = 10;
+ int macl_ujc_bits = 17;             /* 0 disables the cross-address-space user cache */
+ int macl_ujc_page_bits = -1;        /* < 0: bits - 10 when bits >= 17, else bits / 2 */
+ int macl_vjc_bits = 15;             /* validated jump cache: 2^15 sets x 2 ways (1 MiB per vCPU) */
++int macl_vjc_ck = 0;                /* tb_lookup vjc probe for TTBR1-half (kernel) pcs too */
+ 
+ #ifndef CONFIG_USER_ONLY
+ static void macl_jc_config(void)
+@@ -1517,6 +1565,10 @@ static void macl_jc_config(void)
+     if (e) {
+         macl_ujc_bits = MIN(MAX(atoi(e), 0), 20);
+     }
++    e = getenv("QEMU_MACL_VJC_CK");
++    if (e) {
++        macl_vjc_ck = atoi(e) == 1;
++    }
+     e = getenv("QEMU_MACL_VJC_BITS");
+     if (e) {
+         macl_vjc_bits = MIN(MAX(atoi(e), 0), 20);
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index a8e0849..8de3056 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -82,6 +82,7 @@ typedef struct MaclVjcEnt {
+ 
+ #define MACL_VJC_HASH 0x9e3779b97f4a7c15ull
+ extern int macl_vjc_bits;            /* 0: off */
++extern int macl_vjc_ck;              /* 1: tb_lookup vjc probe also for kernel-half pcs */
+ 
+ static inline uint32_t macl_vjc_set(vaddr pc, int bits)
+ {
+-- 
+2.56.1
+

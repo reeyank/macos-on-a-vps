@@ -1,0 +1,511 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:01:33 +0000
+Subject: [PATCH 099/225] macl fp: lite helper spill at every softfloat call
+ site; guarded fast paths spill GPRs only on the slow branch
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 146 +++++++++++++++++++----------------
+ 1 file changed, 80 insertions(+), 66 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 36ad57c..9e11427 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -341,12 +341,12 @@ static void emit_fcmp_body(MaclCtx *c, int sz, int rn, int rm, bool with_zero, b
+     x_shift_ri(c, XS_SHL, 0, HR_RCX, 3);
+     x_alu_ri(c, XA_AND, 0, HR_RCX, (int32_t)0x80000000u);
+     x_st(c, 0, HR_RCX, HR_ENV, MOFF_VF);
+-    macl_slow_end(c, -1);
++    macl_slow_end_lite(c, -1);
+ }
+ 
+ static void emit_fcmp_call(MaclCtx *c, int sz, int rn, int rm, bool with_zero, bool signal)
+ {
+-    macl_slow_begin(c);
++    macl_slow_begin_lite(c);
+     emit_fcmp_body(c, sz, rn, rm, with_zero, signal);
+ }
+ 
+@@ -380,7 +380,7 @@ static void emit_bin_body(MaclCtx *c, int sz, const void *fn, int rn, int rm, bo
+         fp_neg_rax(c, sz);
+     }
+     fp_put(c, rd, rn, fs_bytes(sz), HR_RAX);
+-    macl_slow_end(c, -1);
++    macl_slow_end_lite(c, -1);
+ }
+ 
+ /*
+@@ -454,7 +454,7 @@ static bool fp_bin_fast(MaclCtx *c, int sz, int fop, bool neg, int rn, int rm, i
+     if (sz == FS_H || c->dc.fpcr_ah) {
+         return false;
+     }
+-    macl_slow_begin(c);
++    macl_slow_prep_lite(c);
+     x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     /* both operands' exponent fields in [elo, ehi]: (da | db) has no bits above log2(span) */
+@@ -517,6 +517,7 @@ static bool fp_bin_fast(MaclCtx *c, int sz, int fop, bool neg, int rn, int rm, i
+     for (int i = 0; i < nj; i++) {
+         x_patch_here(c, j[i]);
+     }
++    macl_slow_save_lite(c);
+     emit_bin_body(c, sz, fn, rn, rm, neg, rd);
+     x_patch_here(c, j_done);
+     return true;
+@@ -543,7 +544,7 @@ static bool fp_minmax_fast(MaclCtx *c, int sz, int which, int rn, int rm, int rd
+     if (sz == FS_H || c->dc.fpcr_ah) {
+         return false;
+     }
+-    macl_slow_begin(c);
++    macl_slow_prep_lite(c);
+     x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
+@@ -573,6 +574,7 @@ static bool fp_minmax_fast(MaclCtx *c, int sz, int which, int rn, int rm, int rd
+     for (int i = 0; i < nj; i++) {
+         x_patch_here(c, j[i]);
+     }
++    macl_slow_save_lite(c);
+     emit_bin_body(c, sz, fn, rn, rm, false, rd);
+     x_patch_here(c, j_done);
+     return true;
+@@ -605,7 +607,7 @@ static bool tr_fp3same(MaclCtx *c)
+     case 0x1e: if (fp_minmax_fast(c, sz, 3, rn, rm, rd)) return true; fn = h_minnm[sz]; break;
+     default: return false;
+     }
+-    macl_slow_begin(c);
++    macl_slow_begin_lite(c);
+     emit_bin_body(c, sz, fn, rn, rm, neg, rd);
+     return true;
+ }
+@@ -641,7 +643,7 @@ static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, in
+     if (sz == FS_H || c->dc.fpcr_ah) {
+         return false;
+     }
+-    macl_slow_begin(c);
++    macl_slow_prep_lite(c);
+     x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     /* exponent guards for N, M and A (A's raw bits stay in RAX for the optional sign flip) */
+@@ -725,6 +727,7 @@ static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, in
+     for (int i = 0; i < nj; i++) {
+         x_patch_here(c, j[i]);
+     }
++    macl_slow_save_lite(c);
+     /* slow body: exact softfloat helper with the guest's sign rules */
+     v_ld(c, sz, rn, HR_RDI);
+     if (neg_n) {
+@@ -742,7 +745,7 @@ static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, in
+     arg_fpst(c, HR_RCX, fl);
+     x_call_abs(c, h_muladd[sz]);
+     fp_put(c, rd, ra, fs_bytes(sz), HR_RAX);
+-    macl_slow_end(c, -1);
++    macl_slow_end_lite(c, -1);
+     x_patch_here(c, j_done);
+     return true;
+ }
+@@ -764,7 +767,7 @@ static bool tr_fmadd(MaclCtx *c)
+     if (fp_fma_fast(c, sz, b21, b15, rn, rm, ra, rd)) {
+         return true;
+     }
+-    macl_slow_begin(c);
++    macl_slow_begin_lite(c);
+     v_ld(c, sz, rn, HR_RDI);
+     if (neg_n) {
+         /* negate RDI: move to RAX, flip there, move back */
+@@ -782,7 +785,7 @@ static bool tr_fmadd(MaclCtx *c)
+     arg_fpst(c, HR_RCX, fs_fl(sz));
+     x_call_abs(c, h_muladd[sz]);
+     fp_put(c, rd, ra, fs_bytes(sz), HR_RAX);
+-    macl_slow_end(c, -1);
++    macl_slow_end_lite(c, -1);
+     return true;
+ }
+ 
+@@ -865,10 +868,11 @@ static bool tr_fccmp(MaclCtx *c)
+     }
+     {
+         int j, j2;
+-        /* slow_begin before the branch: its register stores must run on both paths; it keeps
+-         * host EFLAGS intact, so xcc is still valid when the branch is emitted. */
+-        macl_slow_begin(c);
++        /* prep before the branch materialises NZCV (it is read here) and keeps host EFLAGS
++         * intact, so xcc is still valid when the branch is emitted. */
++        macl_slow_prep_lite(c);
+         j = x_jcc(c, xcc ^ 1);      /* condition false: take the immediate NZCV */
++        macl_slow_save_lite(c);
+         emit_fcmp_body(c, sz, rn, rm, false, e);
+         j2 = x_jmp(c);
+         x_patch_here(c, j);
+@@ -906,7 +910,7 @@ static bool tr_fmovi(MaclCtx *c)
+ 
+ static void call_un1_rm(MaclCtx *c, const void *fn, int sz, int rn, int fl, int rmode)
+ {
+-    macl_slow_begin(c);
++    macl_slow_begin_lite(c);
+     if (rmode >= 0) {
+         x_alu_ri(c, XA_SUB, 1, HR_RSP, 16);
+         x_mov_ri(c, HR_RDI, (uint64_t)arm_rmode_to_sf(rmode));
+@@ -974,7 +978,7 @@ static bool tr_fp1(MaclCtx *c)
+             int w = sz == FS_D, pp = w ? 3 : 2, upp = w ? 1 : 0;
+             int j[6], nj = 0, j_done;
+             fl = fs_fl(sz);
+-            macl_slow_begin(c);
++            macl_slow_prep_lite(c);
+             x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+             j[nj++] = x_jcc(c, XC_NE);
+             /* input: any normal (zero/subnormal/Inf/NaN rejected; negative -> NaN result) */
+@@ -990,11 +994,12 @@ static bool tr_fp1(MaclCtx *c)
+             for (int i = 0; i < nj; i++) {
+                 x_patch_here(c, j[i]);
+             }
++            macl_slow_save_lite(c);
+             v_ld(c, sz, rn, HR_RDI);
+             arg_fpst(c, HR_RSI, fl);
+             x_call_abs(c, h_sqrt[sz]);
+             fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
+-            macl_slow_end(c, -1);
++            macl_slow_end_lite(c, -1);
+             x_patch_here(c, j_done);
+             return true;
+         }
+@@ -1012,12 +1017,12 @@ static bool tr_fp1(MaclCtx *c)
+             return false;
+         }
+         fl = c->dc.fpcr_ah ? FPST_AH : FPST_A64;
+-        macl_slow_begin(c);
++        macl_slow_begin_lite(c);
+         v_ld(c, FS_S, rn, HR_RDI);
+         arg_fpst(c, HR_RSI, fl);
+         x_call_abs(c, (const void *)HELPER(bfcvt));
+         fp_put(c, rd, rd, 2, HR_RAX);
+-        macl_slow_end(c, -1);
++        macl_slow_end_lite(c, -1);
+         return true;
+     case 0x10: case 0x11: case 0x12: case 0x13:   /* FRINT32Z/X, FRINT64Z/X */
+         if (!dc_isar_feature(aa64_frint, &c->dc) || sz == FS_H) {
+@@ -1033,44 +1038,44 @@ static bool tr_fp1(MaclCtx *c)
+             if (fp_fcvt_size_fast(c, true, rn, rd)) {
+                 return true;
+             }
+-            macl_slow_begin(c);
++            macl_slow_begin_lite(c);
+             v_ld(c, FS_S, rn, HR_RDI);
+             arg_fpst(c, HR_RSI, FPST_A64);
+             x_call_abs(c, (const void *)HELPER(vfp_fcvtds));
+             fp_put(c, rd, rd, 8, HR_RAX);
+-            macl_slow_end(c, -1);
++            macl_slow_end_lite(c, -1);
+             return true;
+         }
+         if (raw == 3 && fp16_ok(c, FS_H)) {
+-            macl_slow_begin(c);
++            macl_slow_begin_lite(c);
+             v_ld(c, FS_H, rn, HR_RDI);
+             arg_fpst(c, HR_RSI, FPST_A64_F16);
+             arg_ahp(c, HR_RDX);
+             x_call_abs(c, (const void *)HELPER(vfp_fcvt_f16_to_f64));
+             fp_put(c, rd, rd, 8, HR_RAX);
+-            macl_slow_end(c, -1);
++            macl_slow_end_lite(c, -1);
+             return true;
+         }
+         return false;
+     case 0x07:  /* FCVT_s_hs (raw 00) / FCVT_s_hd (raw 01) */
+         if (raw == 0) {
+-            macl_slow_begin(c);
++            macl_slow_begin_lite(c);
+             v_ld(c, FS_S, rn, HR_RDI);
+             arg_fpst(c, HR_RSI, FPST_A64);
+             arg_ahp(c, HR_RDX);
+             x_call_abs(c, (const void *)HELPER(vfp_fcvt_f32_to_f16));
+             fp_put(c, rd, rd, 2, HR_RAX);
+-            macl_slow_end(c, -1);
++            macl_slow_end_lite(c, -1);
+             return true;
+         }
+         if (raw == 1 && fp16_ok(c, FS_H)) {
+-            macl_slow_begin(c);
++            macl_slow_begin_lite(c);
+             v_ld(c, FS_D, rn, HR_RDI);
+             arg_fpst(c, HR_RSI, FPST_A64);
+             arg_ahp(c, HR_RDX);
+             x_call_abs(c, (const void *)HELPER(vfp_fcvt_f64_to_f16));
+             fp_put(c, rd, rd, 2, HR_RAX);
+-            macl_slow_end(c, -1);
++            macl_slow_end_lite(c, -1);
+             return true;
+         }
+         return false;
+@@ -1079,22 +1084,22 @@ static bool tr_fp1(MaclCtx *c)
+             if (fp_fcvt_size_fast(c, false, rn, rd)) {
+                 return true;
+             }
+-            macl_slow_begin(c);
++            macl_slow_begin_lite(c);
+             v_ld(c, FS_D, rn, HR_RDI);
+             arg_fpst(c, HR_RSI, FPST_A64);
+             x_call_abs(c, (const void *)HELPER(vfp_fcvtsd));
+             fp_put(c, rd, rd, 4, HR_RAX);
+-            macl_slow_end(c, -1);
++            macl_slow_end_lite(c, -1);
+             return true;
+         }
+         if (raw == 3 && fp16_ok(c, FS_H)) {
+-            macl_slow_begin(c);
++            macl_slow_begin_lite(c);
+             v_ld(c, FS_H, rn, HR_RDI);
+             arg_fpst(c, HR_RSI, FPST_A64_F16);
+             arg_ahp(c, HR_RDX);
+             x_call_abs(c, (const void *)HELPER(vfp_fcvt_f16_to_f32));
+             fp_put(c, rd, rd, 4, HR_RAX);
+-            macl_slow_end(c, -1);
++            macl_slow_end_lite(c, -1);
+             return true;
+         }
+         return false;
+@@ -1106,7 +1111,7 @@ static bool tr_fp1(MaclCtx *c)
+     }
+     call_un1_rm(c, fn, sz, rn, fs_fl(sz), rmode);
+     fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
+-    macl_slow_end(c, -1);
++    macl_slow_end_lite(c, -1);
+     return true;
+ }
+ 
+@@ -1123,24 +1128,25 @@ static bool tr_fp1(MaclCtx *c)
+ static bool fp_cvtf_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sgn)
+ {
+     int w = sz == FS_D, pp = w ? 3 : 2, fl = fs_fl(sz);
+-    int j[4], nj = 0, j_ex, j_done;
++    int j[4], nj = 0, j_ex, j_done, hn;
+ 
+     if (sz == FS_H || c->dc.fpcr_ah || rn == 31) {
+         return false;
+     }
+-    macl_slow_begin(c);
++    hn = macl_rx(c, rn);
++    macl_slow_prep_lite(c);
+     x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     if (sf) {
+-        x_ld(c, 1, HR_RAX, HR_ENV, MOFF_X(rn));
++        x_mov_rr(c, 1, HR_RAX, hn);
+         if (!sgn) {
+             x_test_rr(c, 1, HR_RAX, HR_RAX);
+             j[nj++] = x_jcc(c, XC_S);       /* unsigned 64 >= 2^63: helper */
+         }
+     } else if (sgn) {
+-        x_ldsx32(c, HR_RAX, HR_ENV, MOFF_X(rn));
++        x_movsx32(c, HR_RAX, hn);
+     } else {
+-        x_ld(c, 0, HR_RAX, HR_ENV, MOFF_X(rn));
++        x_mov_rr(c, 0, HR_RAX, hn);
+     }
+     x_mov_rr(c, 1, HR_RDX, HR_RAX);
+     x_vex_rr(c, pp, 1, 1, 0, 0x2a, 0, 0, HR_RDX);     /* cvtsi2s{s,d} xmm0, rdx */
+@@ -1155,18 +1161,19 @@ static bool fp_cvtf_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sgn)
+     for (int i = 0; i < nj; i++) {
+         x_patch_here(c, j[i]);
+     }
++    macl_slow_save_lite(c);
+     if (sf) {
+-        macl_arg_gpr(c, HR_RDI, rn);
++        x_mov_rr(c, 1, HR_RDI, hn);
+     } else if (sgn) {
+-        x_ldsx32(c, HR_RDI, HR_ENV, MOFF_X(rn));
++        x_movsx32(c, HR_RDI, hn);
+     } else {
+-        x_ld(c, 0, HR_RDI, HR_ENV, MOFF_X(rn));
++        x_mov_rr(c, 0, HR_RDI, hn);
+     }
+     x_mov_ri(c, HR_RSI, 0);
+     arg_fpst(c, HR_RDX, fl);
+     x_call_abs(c, h_cvtf[sgn ? 1 : 0][sz]);
+     fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
+-    macl_slow_end(c, -1);
++    macl_slow_end_lite(c, -1);
+     x_patch_here(c, j_done);
+     return true;
+ }
+@@ -1183,7 +1190,7 @@ static bool fp_fcvt_size_fast(MaclCtx *c, bool to_double, int rn, int rd)
+     if (c->dc.fpcr_ah) {
+         return false;
+     }
+-    macl_slow_begin(c);
++    macl_slow_prep_lite(c);
+     x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     if (to_double) {
+@@ -1208,6 +1215,7 @@ static bool fp_fcvt_size_fast(MaclCtx *c, bool to_double, int rn, int rd)
+     for (int i = 0; i < nj; i++) {
+         x_patch_here(c, j[i]);
+     }
++    macl_slow_save_lite(c);
+     if (to_double) {
+         v_ld(c, FS_S, rn, HR_RDI);
+         arg_fpst(c, HR_RSI, FPST_A64);
+@@ -1219,34 +1227,37 @@ static bool fp_fcvt_size_fast(MaclCtx *c, bool to_double, int rn, int rd)
+         x_call_abs(c, (const void *)HELPER(vfp_fcvtsd));
+         fp_put(c, rd, rd, 4, HR_RAX);
+     }
+-    macl_slow_end(c, -1);
++    macl_slow_end_lite(c, -1);
+     x_patch_here(c, j_done);
+     return true;
+ }
+ 
+ static bool tr_cvtf_g(MaclCtx *c, int sf, int sz, int shift, int rn, int rd, bool sgn)
+ {
++    int hn;
++
+     if (sz < 0 || !fp16_ok(c, sz)) {
+         return false;
+     }
+     if (shift == 0 && (sz == FS_S || sz == FS_D) && fp_cvtf_fast(c, sf, sz, rn, rd, sgn)) {
+         return true;
+     }
+-    macl_slow_begin(c);
+-    if (rn == 31) {
++    hn = rn == 31 ? -1 : macl_rx(c, rn);
++    macl_slow_begin_lite(c);
++    if (hn < 0) {
+         x_mov_ri(c, HR_RDI, 0);
+     } else if (sf) {
+-        macl_arg_gpr(c, HR_RDI, rn);
++        x_mov_rr(c, 1, HR_RDI, hn);
+     } else if (sgn) {
+-        x_ldsx32(c, HR_RDI, HR_ENV, MOFF_X(rn));
++        x_movsx32(c, HR_RDI, hn);
+     } else {
+-        x_ld(c, 0, HR_RDI, HR_ENV, MOFF_X(rn));
++        x_mov_rr(c, 0, HR_RDI, hn);
+     }
+     x_mov_ri(c, HR_RSI, (uint32_t)shift);
+     arg_fpst(c, HR_RDX, fs_fl(sz));
+     x_call_abs(c, h_cvtf[sgn ? 1 : 0][sz]);
+     fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
+-    macl_slow_end(c, -1);
++    macl_slow_end_lite(c, -1);
+     return true;
+ }
+ 
+@@ -1258,7 +1269,7 @@ static bool tr_cvtf_f(MaclCtx *c, int sf, int sz, int shift, int rn, int rd, boo
+     if (sz < 0 || !fp16_ok(c, sz)) {
+         return false;
+     }
+-    macl_slow_begin(c);
++    macl_slow_begin_lite(c);
+     if (sf) {
+         x_ld(c, 1, HR_RDI, HR_ENV, MOFF_V(rn));
+     } else if (sgn) {
+@@ -1270,7 +1281,7 @@ static bool tr_cvtf_f(MaclCtx *c, int sf, int sz, int shift, int rn, int rd, boo
+     arg_fpst(c, HR_RDX, fs_fl(sz));
+     x_call_abs(c, h_cvtf[sgn ? 1 : 0][sz]);
+     fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
+-    macl_slow_end(c, -1);
++    macl_slow_end_lite(c, -1);
+     return true;
+ }
+ 
+@@ -1329,8 +1340,13 @@ static void emit_fcvt_rd_body(MaclCtx *c, int sf, int sz, int rn, int rd, int rm
+     if (to_v) {
+         fp_put_elem(c, rd, dst64 ? 8 : 4, HR_RAX);
+     }
+-    macl_slow_end(c, -1);
+-    if (!to_v && rd != 31) {
++    macl_slow_end_lite(c, -1);
++}
++
++/* GPR destination of fcvt-to-int: the result is in RAX on every path */
++static void fcvt_rd_result(MaclCtx *c, int sf, int rd)
++{
++    if (rd != 31) {
+         int hd = macl_wx(c, rd);
+         x_mov_rr(c, sf ? 1 : 0, hd, HR_RAX);
+     }
+@@ -1349,7 +1365,7 @@ static bool fp_fcvt_int_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sg
+     int w = sz == FS_D, pp = w ? 3 : 2, fl = fs_fl(sz);
+     int bias = w ? 1023 : 127, fracbits = w ? 52 : 23, shiftbase = w ? 12 : 9;
+     int maxE;
+-    int j[6], nj = 0, j_ex1, j_ix1, j_ix2, j_done, hd = -1;
++    int j[6], nj = 0, j_ex1, j_ix1, j_ix2, j_done;
+ 
+     if (sz == FS_H || c->dc.fpcr_ah) {
+         return false;
+@@ -1359,10 +1375,7 @@ static bool fp_fcvt_int_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sg
+     } else {
+         maxE = w ? (sgn ? 1053 : 1054) : (sgn ? 157 : 158);
+     }
+-    macl_slow_begin(c);
+-    if (rd != 31) {
+-        hd = macl_wx(c, rd);
+-    }
++    macl_slow_prep_lite(c);
+     x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
+@@ -1394,23 +1407,21 @@ static bool fp_fcvt_int_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sg
+     x_test_rr(c, w, HR_RDX, HR_RDX);
+     j_ix2 = x_jcc(c, XC_NE);                /* fractional bits set: inexact */
+     x_patch_here(c, j_ex1);
+-    if (hd >= 0) {
+-        x_mov_rr(c, sf, hd, HR_RCX);
+-    }
++    x_mov_rr(c, 1, HR_RAX, HR_RCX);
+     j_done = x_jmp(c);
+     x_patch_here(c, j_ix1);
+     x_patch_here(c, j_ix2);
+     x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
+-    if (hd >= 0) {
+-        x_mov_rr(c, sf, hd, HR_RCX);
+-    }
++    x_mov_rr(c, 1, HR_RAX, HR_RCX);
+     int j_ix_done = x_jmp(c);
+     for (int i = 0; i < nj; i++) {
+         x_patch_here(c, j[i]);
+     }
++    macl_slow_save_lite(c);
+     emit_fcvt_rd_body(c, sf, sz, rn, rd, FPROUNDING_ZERO, sgn, false, 0);
+     x_patch_here(c, j_done);
+     x_patch_here(c, j_ix_done);
++    fcvt_rd_result(c, sf, rd);
+     return true;
+ }
+ 
+@@ -1420,8 +1431,11 @@ static bool tr_fcvt_rd(MaclCtx *c, int sf, int sz, int rn, int rd, int rmode, bo
+         fp_fcvt_int_fast(c, sf, sz, rn, rd, sgn)) {
+         return true;
+     }
+-    macl_slow_begin(c);
++    macl_slow_begin_lite(c);
+     emit_fcvt_rd_body(c, sf, sz, rn, rd, rmode, sgn, to_v, shift);
++    if (!to_v) {
++        fcvt_rd_result(c, sf, rd);
++    }
+     return true;
+ }
+ 
+@@ -1433,7 +1447,7 @@ static bool tr_fjcvtzs(MaclCtx *c)
+     if (!dc_isar_feature(aa64_jscvt, &c->dc)) {
+         return false;
+     }
+-    macl_slow_begin(c);
++    macl_slow_begin_lite(c);
+     v_ld(c, FS_D, rn, HR_RDI);
+     arg_fpst(c, HR_RSI, FPST_A64);
+     x_call_abs(c, (const void *)HELPER(fjcvtzs));
+@@ -1443,7 +1457,7 @@ static bool tr_fjcvtzs(MaclCtx *c)
+     x_st_i(c, 0, HR_ENV, MOFF_NF, 0);
+     x_st_i(c, 0, HR_ENV, MOFF_CF, 0);
+     x_st_i(c, 0, HR_ENV, MOFF_VF, 0);
+-    macl_slow_end(c, -1);
++    macl_slow_end_lite(c, -1);
+     if (rd != 31) {
+         int hd = macl_wx(c, rd);
+         x_mov_rr(c, 0, hd, HR_RAX);
+-- 
+2.56.1
+

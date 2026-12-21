@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:22:11 +0000
+Subject: [PATCH 079/225] macl fp: guarded SSE fast path for scalar
+ fmax/fmin/fmaxnm/fminnm
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 65 +++++++++++++++++++++++++++++++++---
+ 1 file changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 20f83eb..599ef09 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -523,6 +523,63 @@ static bool fp_bin_fast(MaclCtx *c, int sz, int fop, bool neg, int rn, int rm, i
+     return true;
+ }
+ 
++/*
++ * Guarded SSE fast path for fmax/fmin/fmaxnm/fminnm (s and d): with both operands finite
++ * non-zero normals in the exponent guard, the ARM and x86 max/min agree bit for bit (zero
++ * sign and NaN propagation rules are the only differences) and no FPSR flag is raised.
++ */
++static bool fp_minmax_fast(MaclCtx *c, int sz, int which, int rn, int rm, int rd)
++{
++    static const int opc[4] = { 0x5f, 0x5d, 0x5f, 0x5d };   /* max min maxnm minnm */
++    const void *fn;
++    int w = sz == FS_D, pp = w ? 3 : 2;
++    int j[4], nj = 0, j_done, slow_off;
++
++    switch (which) {
++    case 0: fn = h_max[sz]; break;
++    case 1: fn = h_min[sz]; break;
++    case 2: fn = h_maxnm[sz]; break;
++    default: fn = h_minnm[sz]; break;
++    }
++    if (sz == FS_H || c->dc.fpcr_ah) {
++        return false;
++    }
++    macl_slow_begin(c);
++    x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++    j[nj++] = x_jcc(c, XC_NE);
++    x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
++    x_ld(c, w, HR_RDX, HR_ENV, MOFF_V(rm));
++    if (w) {
++        x_shift_ri(c, XS_SHR, 1, HR_RAX, 52);
++        x_shift_ri(c, XS_SHR, 1, HR_RDX, 52);
++        x_alu_ri(c, XA_AND, 0, HR_RAX, 0x7ff);
++        x_alu_ri(c, XA_AND, 0, HR_RDX, 0x7ff);
++    } else {
++        x_shift_ri(c, XS_SHR, 0, HR_RAX, 23);
++        x_shift_ri(c, XS_SHR, 0, HR_RDX, 23);
++        x_alu_ri(c, XA_AND, 0, HR_RAX, 0xff);
++        x_alu_ri(c, XA_AND, 0, HR_RDX, 0xff);
++    }
++    x_alu_ri(c, XA_SUB, 0, HR_RAX, fp_elo[sz]);
++    x_alu_ri(c, XA_SUB, 0, HR_RDX, fp_elo[sz]);
++    x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RDX);
++    x_test_ri(c, 0, HR_RAX, ~(fp_ehi[sz] - fp_elo[sz]));
++    j[nj++] = x_jcc(c, XC_NE);
++    x_vmovld(c, sz, 0, HR_ENV, MOFF_V(rn));
++    x_vmovld(c, sz, 1, HR_ENV, MOFF_V(rm));
++    x_vex_rr(c, pp, 1, w, 0, opc[which], 2, 0, 1);
++    x_vmovq_rx(c, w, HR_RAX, 2);
++    fp_put(c, rd, rn, fs_bytes(sz), HR_RAX);
++    j_done = x_jmp(c);
++    slow_off = c->p - c->buf;
++    for (int i = 0; i < nj; i++) {
++        x_patch_to(c, j[i], slow_off);
++    }
++    emit_bin_body(c, sz, fn, rn, rm, false, rd);
++    x_patch_here(c, j_done);
++    return true;
++}
++
+ static bool tr_fp3same(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -544,10 +601,10 @@ static bool tr_fp3same(MaclCtx *c)
+     case 0x06: if (fp_bin_fast(c, sz, FB_DIV, false, rn, rm, rd)) return true; fn = h_div[sz]; break;
+     case 0x02: if (fp_bin_fast(c, sz, FB_MUL, false, rn, rm, rd)) return true; fn = h_mul[sz]; break;
+     case 0x22: if (fp_bin_fast(c, sz, FB_MUL, true, rn, rm, rd)) return true; fn = h_mul[sz]; neg = true; break;
+-    case 0x12: fn = c->dc.fpcr_ah ? h_max_ah[sz] : h_max[sz]; break;
+-    case 0x16: fn = c->dc.fpcr_ah ? h_min_ah[sz] : h_min[sz]; break;
+-    case 0x1a: fn = h_maxnm[sz]; break;
+-    case 0x1e: fn = h_minnm[sz]; break;
++    case 0x12: if (fp_minmax_fast(c, sz, 0, rn, rm, rd)) return true; fn = c->dc.fpcr_ah ? h_max_ah[sz] : h_max[sz]; break;
++    case 0x16: if (fp_minmax_fast(c, sz, 1, rn, rm, rd)) return true; fn = c->dc.fpcr_ah ? h_min_ah[sz] : h_min[sz]; break;
++    case 0x1a: if (fp_minmax_fast(c, sz, 2, rn, rm, rd)) return true; fn = h_maxnm[sz]; break;
++    case 0x1e: if (fp_minmax_fast(c, sz, 3, rn, rm, rd)) return true; fn = h_minnm[sz]; break;
+     default: return false;
+     }
+     macl_slow_begin(c);
+-- 
+2.56.1
+

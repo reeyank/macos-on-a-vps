@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:36:36 +0000
+Subject: [PATCH 005/225] import:
+ 0004-target-arm-QEMU_WFE_EXCL_NS-sleep-in-WFE-with-exclusive-monitor-armed.patch
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/op_helper.c | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+index 22f47f7..f47482d 100644
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -622,7 +622,36 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
+      * an exclusive region as such and return directly.
+      */
+     if (env->exclusive_addr != -1) {
+-        return;
++        /*
++         * QEMU_WFE_EXCL_NS=<ns>: instead of returning at once, sleep up to
++         * that long (or to the next event-stream tick, an interrupt or a
++         * SEV). The ldxr/wfe "wait for the monitor to clear" idiom that
++         * XNU's spinlocks and hw_wait_while_equals use otherwise spins a
++         * host core at 100%, taking it from the vCPU that holds the lock
++         * and from the host's software renderer. WFE is a hint, so any
++         * bounded sleep is architecturally fine.
++         */
++        static int64_t excl_ns = -1;
++        int64_t now, next, ev;
++
++        if (excl_ns < 0) {
++            const char *e = getenv("QEMU_WFE_EXCL_NS");
++            excl_ns = e ? strtoll(e, NULL, 0) : 0;
++        }
++        if (excl_ns <= 0 || !cpu->wfxt_timer) {
++            return;
++        }
++        now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        next = now + excl_ns;
++        ev = gt_calc_next_event_stream(env);
++        if (ev > 0 && ev < next) {
++            next = ev;
++        }
++        timer_mod(cpu->wfxt_timer, next);
++        qatomic_set(&env->halt_reason, HALT_WFE);
++        cs->exception_index = EXCP_HLT;
++        cs->halted = 1;
++        cpu_loop_exit(cs);
+     }
+ 
+     /* For A-profile we also can be woken by the event stream */
+-- 
+2.56.1
+

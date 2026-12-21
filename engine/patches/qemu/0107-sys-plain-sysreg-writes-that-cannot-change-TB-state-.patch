@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:18:05 +0000
+Subject: [PATCH 107/225] sys: plain sysreg writes that cannot change TB state
+ no longer end the block; DAIF exits only with an IRQ pending
+
+Linux syscall return wrote ELR_EL1, SPSR_EL1, the PAC keys and DAIF, and
+each write ended the TB with an exit to the main loop (C lookup, full
+spill/reload): 4 extra main-loop round trips per syscall.
+
+- MSR to a plain env field in elr_el, banked_spsr, sp_el, tpidr*_el or
+  keys (no writefn, not IO) is an inline store after the runtime access
+  check, and the block goes on.  None of them feeds hflags, the TLB or
+  interrupt delivery; TCG's DISAS_UPDATE_EXIT after them only moves the
+  next interrupt check.  TPIDR_EL0/RO/EL1 and SP_EL0 fast paths likewise.
+- MSR DAIF / DAIFClr leave to the main loop only if interrupt_request
+  is non-zero right after the write; otherwise the block continues (a
+  request raised later still trips the next TB-entry check).
+
+Linux guest exec+getppid run: kernel main-loop lookups 2.61M -> 0.31M.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 69 ++++++++++++++++++++++++++++++-----
+ 1 file changed, 59 insertions(+), 10 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 54afa20..663fbb1 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -55,6 +55,8 @@ static void exit_to_loop(MaclCtx *c, uint64_t pc)
+     c->ended = true;
+ }
+ 
++static void exit_if_irq_pending(MaclCtx *c, uint64_t pc);
++
+ /* raise a synchronous exception at this instruction (pc + pc_diff); el < 0: default target EL */
+ static void emit_exception(MaclCtx *c, int pc_diff, int excp, uint32_t syn, int el)
+ {
+@@ -347,7 +349,7 @@ static bool tr_pstate(MaclCtx *c)
+     }
+     if (op1 == 3 && op2 == 7) {                     /* DAIFClr */
+         call_env_i32(c, HELPER(msr_i_daifclear), 2, imm);
+-        exit_to_loop(c, c->pc + 4);
++        exit_if_irq_pending(c, c->pc + 4);
+         return true;
+     }
+     return false;
+@@ -423,6 +425,47 @@ static void emit_field_write(MaclCtx *c, int rt, int32_t off)
+     }
+ }
+ 
++/*
++ * Plain env fields whose write affects neither the cached hflags, nor TLB/translation state,
++ * nor interrupt delivery: exception-return state, stack pointers, thread IDs and the pointer
++ * authentication keys (read at run time by the PAC helpers, never baked into a TB).  TCG ends
++ * the TB after any sysreg write (DISAS_UPDATE_EXIT), but for these the block can simply go on:
++ * the next instruction would see the same TB flags and the only difference is where the next
++ * pending-interrupt check happens, which is not guest-visible beyond TB granularity.
++ */
++static bool sysreg_write_continues(const ARMCPRegInfo *ri)
++{
++#define IN_FIELD(f) (ri->fieldoffset >= offsetof(CPUARMState, f) && \
++                     ri->fieldoffset + 8 <= offsetof(CPUARMState, f) + sizeof(((CPUARMState *)0)->f))
++    if (!ri->fieldoffset || ri->writefn || (ri->type & ARM_CP_IO)) {
++        return false;
++    }
++    return IN_FIELD(elr_el) || IN_FIELD(banked_spsr) || IN_FIELD(sp_el) ||
++           IN_FIELD(cp15.tpidr_el) || IN_FIELD(cp15.tpidrro_el) || IN_FIELD(keys);
++#undef IN_FIELD
++}
++
++/*
++ * After a write that can unmask interrupts (DAIF): leave to the main loop only when an
++ * interrupt is actually pending, else keep executing the block.  A request raised later sets
++ * icount_decr as well, so the next TB entry check still sees it.
++ */
++static void exit_if_irq_pending(MaclCtx *c, uint64_t pc)
++{
++    MaclRegState st0;
++    int none;
++
++    macl_flags_clobber(c);
++    x_alu_mi(c, XA_CMP, 0, HR_ENV,
++             (int32_t)offsetof(CPUState, interrupt_request) - (int32_t)offsetof(ARMCPU, env), 0);
++    none = x_jcc(c, XC_E);
++    st0 = c->st;
++    exit_to_loop(c, pc);
++    c->st = st0;
++    c->ended = false;
++    x_patch_here(c, none);
++}
++
+ /* literal 64-bit value into guest rt (31 = discarded) */
+ static void emit_movi_gpr(MaclCtx *c, int rt, uint64_t v)
+ {
+@@ -678,7 +721,7 @@ static bool tr_sysreg(MaclCtx *c)
+             done = x_jmp(c);
+         } else {
+             emit_field_write(c, rt, (int32_t)offsetof(CPUARMState, sp_el[0]));
+-            exit_to_loop(c, c->pc + 4);
++            done = x_jmp(c);
+         }
+         x_patch_here(c, slow);
+         st1 = c->st;
+@@ -693,11 +736,9 @@ static bool tr_sysreg(MaclCtx *c)
+                        ? syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread)
+                        : syn_uncategorized(), -1);
+         c->st = st1;
+-        if (isread) {
+-            /* the exception path does not return; the fast path rejoins after it */
+-            c->ended = false;
+-            x_patch_here(c, done);
+-        }
++        /* the exception path does not return; the fast path rejoins after it */
++        c->ended = false;
++        x_patch_here(c, done);
+         return true;
+     }
+     if (op0 == 3 && crn == 13 && crm == 0 && op1 == 3 && (op2 == 2 || op2 == 3) && !need_helper) {
+@@ -709,7 +750,6 @@ static bool tr_sysreg(MaclCtx *c)
+             return true;
+         }
+         emit_field_write(c, rt, off);
+-        exit_to_loop(c, c->pc + 4);
+         return true;
+     }
+     if (op0 == 3 && crn == 13 && crm == 0 && op1 == 0 && op2 == 4 && !need_helper) {
+@@ -719,7 +759,6 @@ static bool tr_sysreg(MaclCtx *c)
+             return true;
+         }
+         emit_field_write(c, rt, (int32_t)offsetof(CPUARMState, cp15.tpidr_el[1]));
+-        exit_to_loop(c, c->pc + 4);
+         return true;
+     }
+     if (op0 == 3 && crn == 4 && crm == 2 && op2 == 1 && c->dc.current_el != 0) {
+@@ -736,7 +775,17 @@ static bool tr_sysreg(MaclCtx *c)
+             x_alu_ri(c, XA_AND, 1, HR_RAX, (int32_t)PSTATE_DAIF);
+             x_st(c, 1, HR_RAX, HR_ENV, (int32_t)offsetof(CPUARMState, daif));
+         }
+-        exit_to_loop(c, c->pc + 4);
++        exit_if_irq_pending(c, c->pc + 4);
++        return true;
++    }
++
++    /* plain field: inline load/store after the runtime access check, no block end */
++    if (!isread && sysreg_write_continues(ri)) {
++        if (need_helper) {
++            emit_cp_access_check(c, key, syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread),
++                                 isread);
++        }
++        emit_field_write(c, rt, (int32_t)ri->fieldoffset);
+         return true;
+     }
+ 
+-- 
+2.56.1
+

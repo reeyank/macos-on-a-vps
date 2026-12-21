@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:07:04 +0000
+Subject: [PATCH 134/225] arm: memoise aarch64_sve_change_el's no-op decision
+ per hflags generation; no QOM cast per exception
+
+aarch64_sve_change_el runs on every exception entry and return and
+recomputes fp_exception_el and the SVE/SME vector length of both ELs
+(~3% of a syscall loop).  Its outcome depends only on sysregs (each
+write followed by a full hflags rebuild, i.e. a new arm_hflags_gen),
+SVCR.SM and its arguments, so a (old_el, new_el, el0_a64, SM) -> nothing
+to do decision is reused within one generation (4 entries per vCPU).
+Narrowing and SVE-state reset are never cached.  arm_cpu_do_interrupt
+and the MACL no-BQL predicate use container_of instead of ARM_CPU() (QOM
+cast debug was ~2%).
+
+Linux getppid loop: 0.202 -> 0.181 s (min of 7).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/cpu.h                    |  2 ++
+ target/arm/helper.c                 | 40 ++++++++++++++++++++++++++++-
+ target/arm/tcg/hflags.c             |  6 +++++
+ target/arm/tcg/macl/macl-dispatch.c |  2 +-
+ 4 files changed, 48 insertions(+), 2 deletions(-)
+
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index d537df5..9e1cff0 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -2740,6 +2740,8 @@ void arm_rebuild_hflags(CPUARMState *env);
+ void arm_rebuild_hflags_el_change(CPUARMState *env);
+ /* MACL: false when exception entry/return may skip the EL-change hooks (helper.c) */
+ bool arm_el_change_hooks_needed(ARMCPU *cpu);
++/* MACL: generation of the hflags inputs other than PSTATE (hflags.c), 0 if not tracked */
++uint64_t arm_hflags_gen(CPUARMState *env);
+ 
+ /**
+  * aa32_vfp_dreg:
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index 8bf6f13..a43dda8 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -9921,7 +9921,7 @@ bool arm_el_change_hooks_needed(ARMCPU *cpu)
+ 
+ void arm_cpu_do_interrupt(CPUState *cs)
+ {
+-    ARMCPU *cpu = ARM_CPU(cs);
++    ARMCPU *cpu = container_of(cs, ARMCPU, parent_obj);   /* no QOM cast check per exception */
+     CPUARMState *env = &cpu->env;
+     unsigned int new_el = env->exception.target_el;
+     uint64_t last_pc = cs->cc->get_pc(cs);
+@@ -10580,20 +10580,53 @@ static uint32_t sve_vqm1_for_el_sm_ena(CPUARMState *env, int el, bool sm)
+ /*
+  * Notice a change in SVE vector size when changing EL.
+  */
++/*
++ * MACL: the decision below depends only on sysregs (CPACR/CPTR/HCR/SCR/ZCR/SMCR...), on SVCR.SM
++ * and on the arguments; every write to those sysregs is followed by a full hflags rebuild, which
++ * changes arm_hflags_gen().  So per vCPU, remember the last few (key -> "nothing to do")
++ * decisions made in the current generation; exception entry and return then skip the
++ * fp/sve trap-EL and vector-length computations (~3% of a syscall loop).
++ */
++typedef struct {
++    uint64_t gen[4];
++    uint32_t key[4];
++    unsigned next;
++} SVEChangeMemo;
++static SVEChangeMemo sve_change_memo[256];
++
+ void aarch64_sve_change_el(CPUARMState *env, int old_el,
+                            int new_el, bool el0_a64)
+ {
+     ARMCPU *cpu = env_archcpu(env);
+     int old_len, new_len;
+     bool old_a64, new_a64, sm;
++    uint64_t gen;
++    uint32_t key;
++    SVEChangeMemo *m;
+ 
+     /* Nothing to do if no SVE or SME.  */
+     if (!cpu_isar_feature(aa64_sve, cpu) && !cpu_isar_feature(aa64_sme, cpu)) {
+         return;
+     }
++    gen = arm_hflags_gen(env);
++    key = old_el | new_el << 4 | el0_a64 << 8 | FIELD_EX64(env->svcr, SVCR, SM) << 9;
++    m = &sve_change_memo[env_cpu(env)->cpu_index & 255];
++    if (gen) {
++        for (int i = 0; i < 4; i++) {
++            if (m->gen[i] == gen && m->key[i] == key) {
++                return;
++            }
++        }
++    }
+ 
+     /* Nothing to do if FP is disabled in either EL.  */
+     if (fp_exception_el(env, old_el) || fp_exception_el(env, new_el)) {
++        if (gen) {
++            unsigned i = m->next++ % 4;
++
++            m->key[i] = key;
++            m->gen[i] = gen;
++        }
+         return;
+     }
+ 
+@@ -10634,6 +10667,11 @@ void aarch64_sve_change_el(CPUARMState *env, int old_el,
+     /* When changing vector length, clear inaccessible state.  */
+     if (new_len < old_len) {
+         aarch64_sve_narrow_vq(env, new_len + 1);
++    } else if (gen) {
++        unsigned i = m->next++ % 4;
++
++        m->key[i] = key;
++        m->gen[i] = gen;
+     }
+ }
+ 
+diff --git a/target/arm/tcg/hflags.c b/target/arm/tcg/hflags.c
+index c4340fe..93fb8db 100644
+--- a/target/arm/tcg/hflags.c
++++ b/target/arm/tcg/hflags.c
+@@ -729,6 +729,12 @@ void arm_rebuild_hflags(CPUARMState *env)
+     env->hflags = rebuild_hflags_internal(env);
+ }
+ 
++/* 0 when the memo is off; otherwise a value that changes whenever any hflags input may have */
++uint64_t arm_hflags_gen(CPUARMState *env)
++{
++    return hf_memo_mode > 0 ? hf_memo_of(env)->gen + 1 : 0;
++}
++
+ void arm_rebuild_hflags_el_change(CPUARMState *env)
+ {
+     HFlagsMemo *m;
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 57bc50b..311d5f0 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -150,7 +150,7 @@ static bool macl_excp_nobql(CPUState *cs)
+     case EXCP_DATA_ABORT:
+     case EXCP_PREFETCH_ABORT:
+     case EXCP_UDEF:
+-        return !arm_el_change_hooks_needed(ARM_CPU(cs));
++        return !arm_el_change_hooks_needed(container_of(cs, ARMCPU, parent_obj));
+     default:
+         return false;
+     }
+-- 
+2.56.1
+

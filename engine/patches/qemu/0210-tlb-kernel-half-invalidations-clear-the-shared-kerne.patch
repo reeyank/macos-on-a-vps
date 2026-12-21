@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:39:51 +0000
+Subject: [PATCH 210/225] tlb: kernel-half invalidations clear the shared
+ kernel jump cache once, bank caches in one pass
+
+The ASID banks share one per-vCPU kernel jump cache, which is also the
+live one: a TTBR1-half page or range invalidation cleared it once from
+tlb_banks_flush_range_locked (under the TLB lock) and again from the live
+jump-cache clear.  tlb_banks_flush_range_locked now returns the leaf size
+it needs and the caller clears the shared cache only when the live clear
+does not already cover it, after dropping the lock.  Bank caches of big
+ranges use the one-pass range clear.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 75 +++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 55 insertions(+), 20 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 462a355..8f20a47 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -594,6 +594,7 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+ 
+ static bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry, vaddr page, vaddr mask);
+ static bool tlb_range_is_user(vaddr addr, vaddr len);
++static void tb_jmp_cache_clear_vrange_exact(CPUJumpCache *jc, vaddr a, vaddr end);
+ static bool tlb_range_scan_wins(CPUTLBDesc *d, CPUTLBDescFast *f, vaddr addr, vaddr len);
+ static vaddr tlb_entry_page(const CPUTLBEntry *te);
+ static int tlb_table_range_clear_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
+@@ -698,16 +699,23 @@ static bool tlb_bank_affected(TLBBank *b, MMUIdxMap idxmap, vaddr addr,
+     return false;
+ }
+ 
+-static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+-                                         vaddr addr, vaddr len, unsigned bits,
+-                                         int asid)
++/*
++ * Returns the widest leaf size (log2) over the banks whose TTBR1-half pages
++ * of the range live in the per-vCPU kernel jump cache that the banks share,
++ * or 0.  The caller clears that cache once, after dropping the TLB lock:
++ * it is also the live kernel cache, so the live clear covers it when its
++ * leaf size is at least as wide (before, both cleared it).
++ */
++static int tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
++                                        vaddr addr, vaddr len, unsigned bits,
++                                        int asid)
+ {
+     TLBBanks *B = tlb_banks(cpu);
+     vaddr mask = bits >= 64 ? -1 : MAKE_64BIT_MASK(0, bits);
+     int ksb = 0;
+ 
+     if (!B || !(idxmap & BANK_MASK)) {
+-        return;
++        return 0;
+     }
+     for (int i = 0; i < B->n; i++) {
+         TLBBank *b = &B->b[i];
+@@ -774,11 +782,20 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+          * shares: clear those once, over the widest leaf any bank tracks.
+          */
+         if (!b->jc_stale && b->jc) {
+-            vaddr a = a0 & -((vaddr)1 << jsb);
++            vaddr a = (a0 & -((vaddr)1 << jsb)) - TARGET_PAGE_SIZE;
+             vaddr end = (a0 + l0 + ((vaddr)1 << jsb) - 1) & -((vaddr)1 << jsb);
+-            for (vaddr pg = a - TARGET_PAGE_SIZE; pg != end; pg += TARGET_PAGE_SIZE) {
+-                CPUJumpCache *bjc = tb_jmp_cache_for(b->jc, pg);
++            CPUJumpCache *bjc = tb_jmp_cache_for(b->jc, a);
+ 
++            if (extract64(a, 55, 1) == extract64(end - 1, 55, 1) && end > a) {
++                if (bjc != b->jc && !b->jc->kjc_own) {
++                    ksb = MAX(ksb, jsb);
++                } else {
++                    tb_jmp_cache_clear_vrange_exact(bjc, a, end);
++                }
++                continue;
++            }
++            for (vaddr pg = a; pg != end; pg += TARGET_PAGE_SIZE) {
++                bjc = tb_jmp_cache_for(b->jc, pg);
+                 if (bjc != b->jc && !b->jc->kjc_own) {
+                     ksb = MAX(ksb, jsb);
+                     continue;
+@@ -787,17 +804,28 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+             }
+         }
+     }
+-    if (ksb) {
+-        CPUJumpCache *kjc = cpu->tb_jmp_cache->kjc;
+-        vaddr a = addr & -((vaddr)1 << ksb);
+-        vaddr end = (addr + len + ((vaddr)1 << ksb) - 1) & -((vaddr)1 << ksb);
+-        for (vaddr pg = a - TARGET_PAGE_SIZE; pg != end; pg += TARGET_PAGE_SIZE) {
+-            CPUJumpCache *bjc = tb_jmp_cache_for(cpu->tb_jmp_cache, pg);
++    return ksb;
++}
+ 
+-            if (bjc != kjc) {
+-                continue;
+-            }
+-            tb_jmp_cache_clear_page_exact(bjc, pg);
++/* Clear the shared kernel jump cache over [addr, addr + len) at leaf size 2^ksb. */
++static void tlb_kjc_clear_range(CPUState *cpu, vaddr addr, vaddr len, int ksb)
++{
++    CPUJumpCache *kjc;
++    vaddr a, end;
++
++    if (!ksb || !cpu->tb_jmp_cache) {
++        return;
++    }
++    kjc = cpu->tb_jmp_cache->kjc;
++    a = (addr & -((vaddr)1 << ksb)) - TARGET_PAGE_SIZE;
++    end = (addr + len + ((vaddr)1 << ksb) - 1) & -((vaddr)1 << ksb);
++    if (extract64(a, 55, 1) && extract64(end - 1, 55, 1) && end > a) {
++        tb_jmp_cache_clear_vrange_exact(kjc, a, end);
++        return;
++    }
++    for (vaddr pg = a; pg != end; pg += TARGET_PAGE_SIZE) {
++        if (tb_jmp_cache_for(cpu->tb_jmp_cache, pg) == kjc) {
++            tb_jmp_cache_clear_page_exact(kjc, pg);
+         }
+     }
+ }
+@@ -1836,7 +1864,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+ 
+     tlb_debug("page addr: %016" VADDR_PRIx " mmu_map:0x%x\n", addr, idxmap);
+ 
+-    int sb = 0;
++    int sb = 0, ksb;
+     uint64_t t0 = tlbprof_t(), t1;
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+@@ -1846,7 +1874,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+         }
+     }
+     t1 = tlbprof_t();
+-    tlb_banks_flush_range_locked(cpu, idxmap, addr, TARGET_PAGE_SIZE, 64, -1);
++    ksb = tlb_banks_flush_range_locked(cpu, idxmap, addr, TARGET_PAGE_SIZE, 64, -1);
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+     if (tlbprof_on) {
+         TLBProf *tp = TLBPROF(cpu);
+@@ -1867,6 +1895,9 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+         tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
+         tb_jmp_cache_clear_page(cpu, addr);
+     }
++    if (ksb > MAX(sb, TARGET_PAGE_BITS)) {
++        tlb_kjc_clear_range(cpu, addr, TARGET_PAGE_SIZE, ksb);
++    }
+     if (tlbprof_on) {
+         TLBPROF(cpu)->cyc_pflush += tlbprof_t() - t0;
+     }
+@@ -2099,6 +2130,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+     int mmu_idx;
+     MMUIdxMap live = d.idxmap;
+     TLBBanks *B;
++    int ksb;
+ 
+     assert_cpu_is_self(cpu);
+ 
+@@ -2150,7 +2182,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+         }
+     }
+     t1 = tlbprof_t();
+-    tlb_banks_flush_range_locked(cpu, d.idxmap, d.addr, d.len, d.bits, d.asid);
++    ksb = tlb_banks_flush_range_locked(cpu, d.idxmap, d.addr, d.len, d.bits, d.asid);
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+     if (tlbprof_on) {
+         TLBProf *tp = TLBPROF(cpu);
+@@ -2162,6 +2194,9 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+      * The live jump cache holds TBs looked up through the live tables'
+      * translations: nothing to clear when none of them was touched.
+      */
++    if (ksb > (live ? MAX(sb, TARGET_PAGE_BITS) : 0)) {
++        tlb_kjc_clear_range(cpu, d.addr, d.len, ksb);
++    }
+     if (!live) {
+         if (tlbprof_on) {
+             TLBPROF(cpu)->cyc_rflush += tlbprof_t() - t0;
+-- 
+2.56.1
+

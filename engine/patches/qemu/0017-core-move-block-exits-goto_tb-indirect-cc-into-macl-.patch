@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:14:58 +0000
+Subject: [PATCH 017/225] core: move block exits (goto_tb, indirect, cc) into
+ macl-dispatch.c
+
+The dispatch seam owns block linking and indirect-branch dispatch (spec 03-seams.md).
+Pure move: macl_exit_goto_tb, macl_exit_indirect, macl_exit_cc and their local helpers
+now live in macl-dispatch.c; macl_sync stays in core.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c     | 73 ---------------------------
+ target/arm/tcg/macl/macl-dispatch.c | 76 ++++++++++++++++++++++++++++-
+ 2 files changed, 75 insertions(+), 74 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 98fa4b5..221c467 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -244,79 +244,6 @@ void macl_sync(MaclCtx *c)
+     regs_store_dirty(c);
+ }
+ 
+-static void set_pc(MaclCtx *c, uint64_t pc)
+-{
+-    if ((int64_t)pc == (int32_t)pc) {
+-        x_st_i(c, 1, HR_ENV, MOFF_PC, pc);
+-    } else {
+-        x_mov_ri(c, HR_RAX, pc);
+-        x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
+-    }
+-}
+-
+-static void emit_lookup_and_jump(MaclCtx *c)
+-{
+-    x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-    x_call_abs(c, helper_lookup_tb_ptr);
+-    x_jmp_r(c, HR_RAX);
+-}
+-
+-void macl_exit_goto_tb(MaclCtx *c, uint64_t dest)
+-{
+-    bool same_page;
+-
+-    macl_sync(c);
+-    set_pc(c, dest);
+-#ifdef CONFIG_USER_ONLY
+-    same_page = true;
+-#else
+-    same_page = ((dest ^ c->pc_first) & TARGET_PAGE_MASK) == 0;
+-#endif
+-    if (same_page && c->goto_used < 2 && !(tb_cflags(c->tb) & CF_NO_GOTO_TB)) {
+-        int n = c->goto_used++;
+-        while (((uintptr_t)c->p + 1) & 3) {
+-            x_e8(c, 0x90);
+-        }
+-        x_e8(c, 0xe9);
+-        c->tb->jmp_insn_offset[n] = c->p - c->buf;
+-        x_e32(c, 0);
+-        c->tb->jmp_reset_offset[n] = c->p - c->buf;
+-        x_mov_ri(c, HR_RAX, (uintptr_t)c->tb + n);
+-        x_jmp_abs(c, tcg_macl_tb_ret_addr);
+-    } else {
+-        emit_lookup_and_jump(c);
+-    }
+-    c->ended = true;
+-}
+-
+-void macl_exit_indirect(MaclCtx *c, int hr_pc)
+-{
+-    x_st(c, 1, hr_pc, HR_ENV, MOFF_PC);
+-    macl_sync(c);
+-    emit_lookup_and_jump(c);
+-    c->ended = true;
+-}
+-
+-/* Host EFLAGS currently hold the condition xcc.  Nothing emitted here disturbs them. */
+-void macl_exit_cc(MaclCtx *c, int xcc, uint64_t taken, uint64_t not_taken)
+-{
+-    int j;
+-
+-    if (xcc == XC_ALWAYS) {
+-        macl_exit_goto_tb(c, taken);
+-        return;
+-    }
+-    if (xcc == XC_NEVER) {
+-        macl_exit_goto_tb(c, not_taken);
+-        return;
+-    }
+-    macl_sync(c);
+-    j = x_jcc(c, xcc);
+-    macl_exit_goto_tb(c, not_taken);
+-    x_patch_here(c, j);
+-    macl_exit_goto_tb(c, taken);
+-}
+-
+ /* -------------------------------------------------------- flag liveness */
+ 
+ int macl_flags_effect(uint32_t insn)
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 3b6dd03..36eb50c 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -1,9 +1,83 @@
+ /*
+- * MACL engine: indirect-branch dispatch: jump cache probe, inline caches, return predictor (seam: dispatch). Empty in the skeleton.
++ * MACL engine: block exits and indirect-branch dispatch (seam: dispatch).
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "macl.h"
++#include "exec/helper-proto-common.h"
+ 
+ void macl_dispatch_init(void)
+ {
+ }
++
++static void set_pc(MaclCtx *c, uint64_t pc)
++{
++    if ((int64_t)pc == (int32_t)pc) {
++        x_st_i(c, 1, HR_ENV, MOFF_PC, pc);
++    } else {
++        x_mov_ri(c, HR_RAX, pc);
++        x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
++    }
++}
++
++static void emit_lookup_and_jump(MaclCtx *c)
++{
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_call_abs(c, helper_lookup_tb_ptr);
++    x_jmp_r(c, HR_RAX);
++}
++
++void macl_exit_goto_tb(MaclCtx *c, uint64_t dest)
++{
++    bool same_page;
++
++    macl_sync(c);
++    set_pc(c, dest);
++#ifdef CONFIG_USER_ONLY
++    same_page = true;
++#else
++    same_page = ((dest ^ c->pc_first) & TARGET_PAGE_MASK) == 0;
++#endif
++    if (same_page && c->goto_used < 2 && !(tb_cflags(c->tb) & CF_NO_GOTO_TB)) {
++        int n = c->goto_used++;
++        while (((uintptr_t)c->p + 1) & 3) {
++            x_e8(c, 0x90);
++        }
++        x_e8(c, 0xe9);
++        c->tb->jmp_insn_offset[n] = c->p - c->buf;
++        x_e32(c, 0);
++        c->tb->jmp_reset_offset[n] = c->p - c->buf;
++        x_mov_ri(c, HR_RAX, (uintptr_t)c->tb + n);
++        x_jmp_abs(c, tcg_macl_tb_ret_addr);
++    } else {
++        emit_lookup_and_jump(c);
++    }
++    c->ended = true;
++}
++
++void macl_exit_indirect(MaclCtx *c, int hr_pc)
++{
++    x_st(c, 1, hr_pc, HR_ENV, MOFF_PC);
++    macl_sync(c);
++    emit_lookup_and_jump(c);
++    c->ended = true;
++}
++
++/* Host EFLAGS currently hold the condition xcc.  Nothing emitted here disturbs them. */
++void macl_exit_cc(MaclCtx *c, int xcc, uint64_t taken, uint64_t not_taken)
++{
++    int j;
++
++    if (xcc == XC_ALWAYS) {
++        macl_exit_goto_tb(c, taken);
++        return;
++    }
++    if (xcc == XC_NEVER) {
++        macl_exit_goto_tb(c, not_taken);
++        return;
++    }
++    macl_sync(c);
++    j = x_jcc(c, xcc);
++    macl_exit_goto_tb(c, not_taken);
++    x_patch_here(c, j);
++    macl_exit_goto_tb(c, taken);
++}
+-- 
+2.56.1
+

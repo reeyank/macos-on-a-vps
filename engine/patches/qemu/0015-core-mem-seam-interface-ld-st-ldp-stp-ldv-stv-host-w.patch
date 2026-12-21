@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:17:36 +0000
+Subject: [PATCH 015/225] core: mem seam interface (ld/st/ldp/stp/ldv/stv/host
+ with full MemOp and mmu index) and block hooks for out-of-line slow stubs
+
+The mem seam emits its slow paths after the block body; the driver calls
+macl_mem_block_begin() before the first instruction and macl_mem_block_end()
+after the exits so stubs of rolled-back instructions are dropped and a full
+code buffer restarts translation.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c |  4 ++++
+ target/arm/tcg/macl/macl.h      | 22 ++++++++++++++++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 225e74e..98fa4b5 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -528,6 +528,7 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+         x_e8(c, 0x48); x_e8(c, 0xb8); x_e64(c, (uintptr_t)macl_stats_macl_counter());
+         x_alu_mi(c, XA_ADD, 1, HR_RAX, 0, 0x7fffffff);
+     }
++    macl_mem_block_begin(c);
+     exitreq = -1;
+     if (!(cflags & CF_NOIRQ)) {
+         x_alu_mi(c, XA_CMP, 0, HR_ENV,
+@@ -606,6 +607,9 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+         x_mov_ri(c, HR_RAX, (uintptr_t)tb + TB_EXIT_REQUESTED);
+         x_jmp_abs(c, tcg_macl_tb_ret_addr);
+     }
++    if (!macl_mem_block_end(c, n)) {
++        return -1;
++    }
+     if (getenv("QEMU_MACL_DEBUG")) {
+         fprintf(stderr, "macl tb pc=%" PRIx64 " n=%d:", (uint64_t)pc, n);
+         for (int i = 0; i < n; i++) {
+diff --git a/target/arm/tcg/macl/macl.h b/target/arm/tcg/macl/macl.h
+index 1efc6c0..b8bde61 100644
+--- a/target/arm/tcg/macl/macl.h
++++ b/target/arm/tcg/macl/macl.h
+@@ -102,6 +102,28 @@ void macl_exit_cc(MaclCtx *c, int xcc, uint64_t taken, uint64_t not_taken);
+ /* ---- macl-mem.c (seam: mem) ---- address in RAX; clobbers RAX, RCX, RDX and EFLAGS state */
+ void macl_mem_load(MaclCtx *c, int rt, int size, bool sign, bool ext64);  /* rt: guest reg, -1 = discard */
+ void macl_mem_store(MaclCtx *c, int src_hr, int size);
++/*
++ * Full interface.  Address (TBI not yet applied) in RAX.  Each call clobbers RAX, RCX, RDX and the lazy
++ * flags state, and nothing else a seam can observe: other cache registers and XMM registers survive.
++ * mop: the complete MemOp exactly as translate-a64.c builds it (finalize_memop, finalize_memop_pair,
++ * finalize_memop_asimd, check_atomic_align...).  memidx: core mmu index as TCG's get_mem_index() /
++ * core_a64_user_mem_index() return it, or -1 for get_mem_index().  A fault unwinds to the calling
++ * instruction with env fully up to date, so do base writeback after the call.
++ */
++int macl_mem_index(MaclCtx *c, bool unpriv);                        /* LDTR/STTR: macl_mem_index(c, true) */
++void macl_mem_ld(MaclCtx *c, int rt, MemOp mop, int memidx, bool ext64);      /* rt -1 = discard; MO_SIGN */
++void macl_mem_st(MaclCtx *c, int src_hr, MemOp mop, int memidx);  /* src: cache reg, RDX, or -1 = XZR */
++/* one access of the pair's total size (mop as trans_LDP/STP rebuild it); no register written on a fault */
++void macl_mem_ldp(MaclCtx *c, int rt, int rt2, MemOp mop, int memidx, bool sign);
++void macl_mem_stp(MaclCtx *c, int src1_hr, int src2_hr, MemOp mop, int memidx); /* -1 = XZR, <= 1 RDX */
++void macl_mem_ldv(MaclCtx *c, int xmm, MemOp mop, int memidx);  /* 1..16 bytes -> XMMn, zero-extended */
++void macl_mem_stv(MaclCtx *c, int xmm, MemOp mop, int memidx);  /* low 1..16 bytes of XMMn -> memory */
++/* read-modify-write: RAX guest address in, RAX host address out; never returns without one (faults,
++ * MMIO and unsupported alignment leave through the exception path or cpu_loop_exit_atomic) */
++void macl_mem_host(MaclCtx *c, MemOp mop, int memidx);
++/* driver hooks: out-of-line slow paths are emitted after the block body */
++void macl_mem_block_begin(MaclCtx *c);
++bool macl_mem_block_end(MaclCtx *c, int n_insns);              /* false: code buffer full (return -1) */
+ 
+ /* ---- instruction seams: return false = unsupported, block ends before this insn ---- */
+ bool macl_tr_int(MaclCtx *c);     /* a64-int.c    */
+-- 
+2.56.1
+

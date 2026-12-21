@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:30:27 +0000
+Subject: [PATCH 203/225] tlb: a new ASID's EL1&0 tables start at 1024 entries
+ (QEMU_TLB_NEW_BITS)
+
+The bank of a new address space used to start at QEMU's default 256
+entries; under exec churn its user and kernel pages conflicted in the
+direct-mapped table and went through the victim TLB until it grew.
+16K Linux, 8 interleaved runs smp4 (min/median ms): fork 203/245 ->
+143/224, exec 552/730 -> 504/676, ctx 102/280 -> 81/225, churn equal.
+GCS tables keep the default size.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 39 +++++++++++++++++++++++++++++++++++----
+ 1 file changed, 35 insertions(+), 4 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 3a4ed10..9c4e225 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -831,6 +831,9 @@ bool tlb_banks_flush_jmp_cache(CPUState *cpu)
+ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast);
+ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now);
+ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now);
++static void tlb_mmu_init_bits(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now,
++                              int bits);
++static int tlb_new_bits(void);
+ static bool tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent,
+                                          uintptr_t start, uintptr_t length);
+ 
+@@ -919,10 +922,12 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+          * if it needs to.
+          */
+         for (int k = 0; k < BANK_NIDX; k++) {
+-            if (tlb_n_entries(&nb->f[k]) > (1u << CPU_TLB_DYN_DEFAULT_BITS)) {
++            int bits = (k == 1 || k == 4) ? CPU_TLB_DYN_DEFAULT_BITS : tlb_new_bits();
++
++            if (tlb_n_entries(&nb->f[k]) != (1u << bits)) {
+                 g_free(nb->f[k].table);
+                 g_free(nb->d[k].fulltlb);
+-                tlb_mmu_init(&nb->d[k], &nb->f[k], now);
++                tlb_mmu_init_bits(&nb->d[k], &nb->f[k], now, bits);
+             }
+         }
+         if (tlbprof_on) {
+@@ -1041,9 +1046,10 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+     tlb_flush_live_mmuidx_locked(cpu, mmu_idx, now);
+ }
+ 
+-static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
++static void tlb_mmu_init_bits(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now,
++                              int bits)
+ {
+-    size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
++    size_t n_entries = (size_t)1 << bits;
+ 
+     tlb_window_reset(desc, now, 0);
+     desc->n_used_entries = 0;
+@@ -1057,6 +1063,31 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
+     tlb_mmu_flush_locked(desc, fast);
+ }
+ 
++static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
++{
++    tlb_mmu_init_bits(desc, fast, now, CPU_TLB_DYN_DEFAULT_BITS);
++}
++
++/*
++ * QEMU_TLB_NEW_BITS=n: size of the EL1&0 tables (not the GCS ones) a new
++ * ASID's bank starts with, default 2^10.  At QEMU's default 2^8 a fresh
++ * address space's user and kernel pages conflict in the direct-mapped
++ * table and miss to the victim TLB until the table has grown (16K Linux,
++ * 8 interleaved runs smp4, min/median ms: fork 203/245 -> 143/224, exec
++ * 552/730 -> 504/676, ctx 102/280 -> 81/225).
++ */
++static int tlb_new_bits(void)
++{
++    static int bits = -1;
++
++    if (unlikely(bits < 0)) {
++        const char *e = getenv("QEMU_TLB_NEW_BITS");
++        bits = e ? MIN(MAX(atoi(e), CPU_TLB_DYN_MIN_BITS), 16)
++                 : 10;
++    }
++    return bits;
++}
++
+ static inline void tlb_n_used_entries_inc(CPUState *cpu, uintptr_t mmu_idx)
+ {
+     cpu->neg.tlb.d[mmu_idx].n_used_entries++;
+-- 
+2.56.1
+

@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:11:28 +0000
+Subject: [PATCH 076/225] macl simd-fp: clear lanes above 64 bits in
+ emit_vfp_fast for Q=0 (FMUL_vi -0 leak)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index 040a03b..e9bedbc 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -2092,7 +2092,7 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+     j_slow2 = x_jcc(c, XC_NE);
+ 
+     x_vmovdqu_st(c, 2, HR_ENV, MOFF_V(rd));
+-    vec_clear_from(c, rd, 16);
++    vec_clear_from(c, rd, q ? 16 : 8);
+     x_alu_ri(c, XA_AND, 0, HR_RCX, 0x20);
+     x_shift_ri(c, XS_SHR, 0, HR_RCX, 1);            /* float_flag_inexact (0x10) or 0 */
+     x_alu_mr(c, XA_OR, 0, HR_ENV, fpst_ofs, HR_RCX);
+-- 
+2.56.1
+

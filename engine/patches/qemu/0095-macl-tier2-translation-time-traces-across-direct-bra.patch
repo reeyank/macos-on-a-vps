@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:47:36 +0000
+Subject: [PATCH 095/225] macl tier2: translation-time traces across direct
+ branches (QEMU_MACL_T2=1)
+
+macl-trace.c/h: with QEMU_MACL_T2=1 a MACL TB keeps translating across direct branches
+(b, bl, b.cond, cbz/cbnz, tbz/tbnz, CB<cc>) whose target is on the start page, after the start
+pc and not yet translated into this TB.  The register cache and lazy NZCV carry over the edge
+as for straight-line code.  The other direction of a conditional branch is a side exit through
+the tier-1 exit (the conditional's targets are swapped and the x86 condition negated when the
+trace continues on the fall-through, so the continued direction is emitted last).  A direct
+branch back to the start pc is a back-edge: macl_sync_local + macl_pin_repair, then a jmp to
+the hot entry, which re-runs the icount/exit-request check (only when the TB has the check
+and starts with BTYPE 0).  The trace stays one TB: per-instruction gen_insn_data rows and a
+tb->size covering [start, highest end) on the start page keep unwinding and invalidation
+exact.  QEMU_MACL_STATS prints MACL-T2 tbs/traces/edges/loops.  Unset: no effect.
+
+The exit hooks macl_trace_exit_goto/macl_trace_exit_cc are called from macl-dispatch.c
+(owned by the dispatch seam; sent separately).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-trace.c | 203 +++++++++++++++++++++++++++++++
+ target/arm/tcg/macl/macl-trace.h |  30 +++++
+ 2 files changed, 233 insertions(+)
+ create mode 100644 target/arm/tcg/macl/macl-trace.c
+ create mode 100644 target/arm/tcg/macl/macl-trace.h
+
+diff --git a/target/arm/tcg/macl/macl-trace.c b/target/arm/tcg/macl/macl-trace.c
+new file mode 100644
+index 0000000..4d49b11
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-trace.c
+@@ -0,0 +1,203 @@
++/*
++ * MACL tier 2, step 3: trace formation at translation time (QEMU_MACL_T2=1).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * See macl-trace.h.  A trace is still one TranslationBlock: tb->pc is the start pc, every
++ * guest instruction has its own gen_insn_data row (pcs need not be contiguous), and tb->size
++ * covers [start, highest translated end) on the start page, so page invalidation and the
++ * unwinder see every instruction.  Side exits and the final exit are tier-1 exits.
++ */
++#include "macl.h"
++#include "macl-trace.h"
++
++#define TRACE_MAX_RUNS   32
++#define TRACE_CODE_LIMIT 0x6000     /* stop following edges past this much host code */
++#define TRACE_INSN_SLACK 8
++
++typedef struct MaclTrace {
++    bool on;            /* this translation forms a trace */
++    bool loop_ok;       /* a branch to the start pc may jump back to the hot entry */
++    bool have_next;
++    bool closed;
++    bool back_edge;     /* a back-edge was emitted (counted at close) */
++    uint8_t side_pending;
++    int head;           /* x_here handle of the hot entry */
++    int max_insns;
++    int nruns;
++    uint64_t start, next, end;
++    uint64_t lo[TRACE_MAX_RUNS], hi[TRACE_MAX_RUNS];
++} MaclTrace;
++
++static __thread MaclTrace tr;
++static uint64_t st_tbs, st_traces, st_edges, st_back_edges;
++
++bool macl_trace_enabled(void)
++{
++    static int en = -1;
++    if (en < 0) {
++        const char *e = getenv("QEMU_MACL_T2");
++        en = e && *e == '1';
++    }
++    return en;
++}
++
++static bool direct_branch(uint32_t insn)
++{
++    return (insn & 0x7c000000) == 0x14000000 ||     /* b / bl */
++           (insn & 0xff000000) == 0x54000000 ||     /* b.cond / bc.cond */
++           (insn & 0x7e000000) == 0x34000000 ||     /* cbz / cbnz */
++           (insn & 0x7e000000) == 0x36000000 ||     /* tbz / tbnz */
++           (insn & 0x7e000000) == 0x74000000;       /* CB<cc> */
++}
++
++void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
++{
++    memset(&tr, 0, sizeof(tr));
++    if (!macl_trace_enabled()) {
++        return;
++    }
++    tr.on = true;
++    tr.loop_ok = irq_check && c->dc.btype == 0;
++    tr.head = x_here(c);
++    tr.max_insns = max_insns;
++    tr.start = tr.end = c->pc_first;
++    qatomic_inc(&st_tbs);
++    tr.lo[0] = tr.hi[0] = c->pc_first;
++    tr.nruns = 1;
++}
++
++void macl_trace_insn_begin(MaclCtx *c)
++{
++    if (!tr.on || tr.closed) {
++        return;
++    }
++    tr.have_next = false;
++    tr.side_pending = 0;
++    tr.hi[tr.nruns - 1] = c->pc + 4;
++    if (c->pc + 4 > tr.end) {
++        tr.end = c->pc + 4;
++    }
++}
++
++bool macl_trace_next(MaclCtx *c, uint64_t *next)
++{
++    if (!tr.on || tr.closed || !tr.have_next) {
++        return false;
++    }
++    tr.have_next = false;
++    qatomic_inc(&st_edges);
++    tr.lo[tr.nruns] = tr.hi[tr.nruns] = tr.next;
++    tr.nruns++;
++    *next = tr.next;
++    return true;
++}
++
++void macl_trace_close(MaclCtx *c)
++{
++    tr.have_next = false;
++    tr.side_pending = 0;
++    if (tr.on && !tr.closed) {
++        if (tr.nruns > 1 || tr.back_edge) {
++            qatomic_inc(&st_traces);
++        }
++        if (tr.back_edge) {
++            qatomic_inc(&st_back_edges);
++        }
++    }
++    tr.closed = true;
++}
++
++void macl_trace_summary(void)
++{
++    if (!macl_trace_enabled()) {
++        return;
++    }
++    fprintf(stderr, "MACL-T2 stats: tbs=%" PRIu64 " traces=%" PRIu64 " edges-followed=%" PRIu64
++            " loops=%" PRIu64 "\n", qatomic_read(&st_tbs), qatomic_read(&st_traces),
++            qatomic_read(&st_edges), qatomic_read(&st_back_edges));
++}
++
++uint32_t macl_trace_size(MaclCtx *c, uint32_t straight_size)
++{
++    if (!tr.on) {
++        return straight_size;
++    }
++    return MAX(straight_size, (uint32_t)(tr.end - tr.start));
++}
++
++static bool translated(uint64_t pc)
++{
++    for (int i = 0; i < tr.nruns; i++) {
++        if (pc >= tr.lo[i] && pc < tr.hi[i]) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* can translation continue at dest (a forward or skipping edge onto untranslated code)? */
++static bool can_continue(MaclCtx *c, uint64_t dest)
++{
++    return !tr.closed && tr.nruns < TRACE_MAX_RUNS &&
++           ((dest ^ tr.start) & TARGET_PAGE_MASK) == 0 && dest > tr.start && !(dest & 3) &&
++           !translated(dest) &&
++           c->idx + 1 + TRACE_INSN_SLACK < tr.max_insns &&
++           c->p - c->buf < TRACE_CODE_LIMIT;
++}
++
++static bool is_back_edge(uint64_t dest)
++{
++    return !tr.closed && tr.loop_ok && dest == tr.start;
++}
++
++static void emit_back_edge(MaclCtx *c)
++{
++    /* the hot-entry contract, as a linked tier-1 exit to this TB would establish it */
++    macl_sync_local(c);
++    macl_pin_repair(c);
++    x_patch_to(c, x_jmp(c), tr.head);
++    tr.back_edge = true;
++    c->ended = true;
++}
++
++bool macl_trace_exit_goto(MaclCtx *c, uint64_t dest)
++{
++    bool side;
++
++    if (!tr.on || !direct_branch(c->insn)) {
++        return false;
++    }
++    side = tr.side_pending;
++    tr.side_pending = 0;
++    if (is_back_edge(dest)) {
++        emit_back_edge(c);
++        return true;
++    }
++    if (!side && can_continue(c, dest)) {
++        tr.next = dest;
++        tr.have_next = true;
++        c->ended = true;
++        return true;
++    }
++    return false;
++}
++
++/*
++ * macl_exit_cc emits jcc(xcc) -> [not_taken exit] -> taken exit, so the direction the trace
++ * continues on must be "taken" (emitted last, falling through into the next run).  Swap the
++ * targets and negate the condition when the trace continues on the fall-through, and mark the
++ * first exit as a side exit (it may still be a back-edge, which ends its own path).
++ */
++void macl_trace_exit_cc(MaclCtx *c, int *xcc, uint64_t *taken, uint64_t *not_taken)
++{
++    if (!tr.on || *xcc >= XC_ALWAYS || !direct_branch(c->insn)) {
++        return;
++    }
++    if (can_continue(c, *not_taken)) {          /* prefer the fall-through as the main path */
++        uint64_t t = *taken;
++        *taken = *not_taken;
++        *not_taken = t;
++        *xcc ^= 1;
++    }
++    tr.side_pending = 1;
++}
+diff --git a/target/arm/tcg/macl/macl-trace.h b/target/arm/tcg/macl/macl-trace.h
+new file mode 100644
+index 0000000..cfe74bb
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-trace.h
+@@ -0,0 +1,30 @@
++/*
++ * MACL tier 2, step 3: trace formation at translation time (QEMU_MACL_T2=1).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * With QEMU_MACL_T2=1 a MACL TB keeps translating across direct branches (b, bl, b.cond,
++ * cbz/cbnz, tbz/tbnz, CB<cc>) whose target lies on the start page at or after the start pc
++ * and has not been translated into this TB yet.  The register cache and lazy NZCV carry over
++ * the edge exactly as for straight-line code.  The other direction of a conditional branch is
++ * a side exit through the normal tier-1 exit (macl_exit_goto_tb).  A direct branch back to the
++ * start pc becomes a back-edge: the hot-edge spill (macl_sync_local + macl_pin_repair) and a
++ * jmp to the TB's hot entry, which re-runs the interrupt check.  Unset, nothing changes.
++ */
++#ifndef MACL_TRACE_H
++#define MACL_TRACE_H
++
++bool macl_trace_enabled(void);
++void macl_trace_summary(void);    /* with QEMU_MACL_STATS */
++
++/* driver (macl-core.c) */
++void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check);  /* at the hot entry */
++void macl_trace_insn_begin(MaclCtx *c);                            /* c->pc set */
++bool macl_trace_next(MaclCtx *c, uint64_t *next);  /* insn ended the block: continue at *next? */
++void macl_trace_close(MaclCtx *c);                 /* no more edges are followed */
++uint32_t macl_trace_size(MaclCtx *c, uint32_t straight_size);      /* guest bytes covered */
++
++/* exits (macl-dispatch.c) */
++bool macl_trace_exit_goto(MaclCtx *c, uint64_t dest);  /* true: the edge was consumed */
++void macl_trace_exit_cc(MaclCtx *c, int *xcc, uint64_t *taken, uint64_t *not_taken);
++
++#endif
+-- 
+2.56.1
+

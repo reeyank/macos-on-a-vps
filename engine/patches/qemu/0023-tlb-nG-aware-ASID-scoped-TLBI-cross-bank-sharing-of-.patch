@@ -1,0 +1,743 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:23:42 +0000
+Subject: [PATCH 023/225] tlb: nG-aware ASID-scoped TLBI, cross-bank sharing of
+ global entries, no full flush on SCTLR PAC-enable flips
+
+- CPUTLBEntryFull.global records stage-1 nG == 0 in two-range regimes.
+- TLBI ASIDE1{,IS,OS} drops only non-global entries of the named ASID:
+  the live tables when it is current, otherwise its inactive bank is retired.
+- TLBI VAE1/VALE1 use the ASID operand: inactive banks of other ASIDs are
+  skipped for TTBR0-half VAs unless they hold a global TTBR0-half entry.
+- A miss in the live bank refills global (kernel) entries from other banks
+  without a walk, so kernel translations survive context switches.
+- SCTLR writes that only change PAC enables, MTE TCF, BTI and trap bits no
+  longer flush the TLB; Linux flips EnIB/EnDA/EnDB on every kernel entry.
+- Bank range flushes no longer decrement n_used_entries for victim entries.
+- New QEMU_TLBSTAT counters: bank skip, asidflush, ngdrop, gshare.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c         | 276 +++++++++++++++++++++++++++++++++++--
+ include/exec/cputlb.h      |  37 +++++
+ include/hw/core/cpu.h      |   9 ++
+ target/arm/helper.c        |  25 +++-
+ target/arm/ptw.c           |   6 +-
+ target/arm/tcg/tlb-insns.c |  87 ++++++++++--
+ 6 files changed, 415 insertions(+), 25 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index c7fb153..dd1df44 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -281,11 +281,12 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+ /* host-mmu: TLB statistics, QEMU_TLBSTAT=<seconds> */
+ uint64_t tlbstat_fill[16], tlbstat_fullflush[16], tlbstat_lpflush, tlbstat_rangeflush,
+          tlbstat_pageflush, tlbstat_victim, tlbstat_synced, tlbstat_asid, tlbstat_resetdirty;
+-extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale;
++extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip;
++uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare;
+ static void *tlbstat_thread(void *arg)
+ {
+     int secs = (intptr_t)arg;
+-    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0;
++    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0;
+     for (;;) {
+         char buf[1024]; int n = 0;
+         sleep(secs);
+@@ -303,10 +304,12 @@ static void *tlbstat_thread(void *arg)
+         }
+ #define D(x, p) ({ uint64_t _v = qatomic_read(&x); uint64_t _d = _v - p; p = _v; (unsigned long)_d; })
+         n += snprintf(buf + n, sizeof(buf) - n,
+-                      " | lp %lu range %lu page %lu victim %lu synced %lu asid %lu rdirty %lu bank sw %lu hit %lu stale %lu\n",
++                      " | lp %lu range %lu page %lu victim %lu synced %lu asid %lu rdirty %lu bank sw %lu hit %lu stale %lu"
++                      " skip %lu | asidflush %lu ngdrop %lu gshare %lu\n",
+                       D(tlbstat_lpflush, plp), D(tlbstat_rangeflush, prf), D(tlbstat_pageflush, ppg),
+                       D(tlbstat_victim, pv), D(tlbstat_synced, ps), D(tlbstat_asid, pa), D(tlbstat_resetdirty, prd),
+-                      D(tlbstat_bswitch, pbs), D(tlbstat_bhit, pbh), D(tlbstat_bstale, pbst));
++                      D(tlbstat_bswitch, pbs), D(tlbstat_bhit, pbh), D(tlbstat_bstale, pbst),
++                      D(tlbstat_bskip, pbsk), D(tlbstat_asidflush, paf), D(tlbstat_ngdrop, png), D(tlbstat_gshare, pgs));
+         fputs(buf, stderr);
+     }
+     return NULL;
+@@ -356,6 +359,7 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+     desc->large_page_addr = -1;
+     desc->large_page_mask = -1;
+     desc->small_bits = 0;
++    desc->user_global = false;
+     desc->vindex = 0;
+     memset(fast->table, -1, sizeof_tlb(fast));
+     memset(desc->vtable, -1, sizeof(desc->vtable));
+@@ -388,7 +392,8 @@ typedef struct TLBBanks {
+ } TLBBanks;
+ static TLBBanks *tlbbanks[256];
+ static int asid_banks = -1;
+-uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale;
++uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip;
++uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare;
+ 
+ int tlb_asid_banks(void)
+ {
+@@ -421,8 +426,31 @@ static void tlb_banks_mark_stale_locked(CPUState *cpu, int mmu_idx)
+     }
+ }
+ 
++/*
++ * Can bank @b hold an entry for [addr, addr+len) that an invalidation
++ * scoped to @asid must remove?  Entries of other ASIDs only matter when
++ * they are global, and globals in the TTBR0 half are tracked per table.
++ */
++static bool tlb_bank_affected(TLBBank *b, MMUIdxMap idxmap, vaddr addr,
++                              vaddr len, int asid)
++{
++    if (asid < 0 || b->asid == asid) {
++        return true;
++    }
++    if (extract64(addr, 55, 1) || extract64(addr + len - 1, 55, 1)) {
++        return true;
++    }
++    for (int k = 0; k < BANK_NIDX; k++) {
++        if (((idxmap >> k) & 1) && b->d[k].user_global) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+-                                         vaddr addr, vaddr len, unsigned bits)
++                                         vaddr addr, vaddr len, unsigned bits,
++                                         int asid)
+ {
+     TLBBanks *B = tlb_banks(cpu);
+     vaddr mask = bits >= 64 ? -1 : MAKE_64BIT_MASK(0, bits);
+@@ -436,6 +464,10 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+         if (i == B->cur || b->asid < 0 || b->tlb_stale) {
+             continue;
+         }
++        if (!tlb_bank_affected(b, idxmap, addr, len, asid)) {
++            TLBSTAT(tlbstat_bskip);
++            continue;
++        }
+         for (int k = 0; k < BANK_NIDX; k++) {
+             CPUTLBDesc *d = &b->d[k];
+             CPUTLBDescFast *f = &b->f[k];
+@@ -461,9 +493,7 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+                     d->n_used_entries--;
+                 }
+                 for (int v = 0; v < CPU_VTLB_SIZE; v++) {
+-                    if (tlb_flush_entry_mask_locked(&d->vtable[v], page, mask)) {
+-                        d->n_used_entries--;
+-                    }
++                    tlb_flush_entry_mask_locked(&d->vtable[v], page, mask);
+                 }
+             }
+             if (!b->jc_stale && b->jc) {
+@@ -859,7 +889,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+             tlb_flush_page_locked(cpu, mmu_idx, addr);
+         }
+     }
+-    tlb_banks_flush_range_locked(cpu, idxmap, addr, TARGET_PAGE_SIZE, 64);
++    tlb_banks_flush_range_locked(cpu, idxmap, addr, TARGET_PAGE_SIZE, 64, -1);
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ 
+     /*
+@@ -1053,6 +1083,7 @@ typedef struct {
+     vaddr len;
+     MMUIdxMap idxmap;
+     unsigned bits;
++    int asid;
+ } TLBFlushRangeData;
+ 
+ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+@@ -1073,7 +1104,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+             tlb_flush_range_locked(cpu, mmu_idx, d.addr, d.len, d.bits);
+         }
+     }
+-    tlb_banks_flush_range_locked(cpu, d.idxmap, d.addr, d.len, d.bits);
++    tlb_banks_flush_range_locked(cpu, d.idxmap, d.addr, d.len, d.bits, d.asid);
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+     if (sb > TARGET_PAGE_BITS) {
+         vaddr end = d.addr + d.len;
+@@ -1137,6 +1168,7 @@ void tlb_flush_range_by_mmuidx(CPUState *cpu, vaddr addr,
+     d.len = len;
+     d.idxmap = idxmap;
+     d.bits = bits;
++    d.asid = -1;
+ 
+     tlb_flush_range_by_mmuidx_async_0(cpu, d);
+ }
+@@ -1175,6 +1207,7 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+     d.len = len;
+     d.idxmap = idxmap;
+     d.bits = bits;
++    d.asid = -1;
+ 
+     /* Allocate a separate data block for each destination cpu.  */
+     CPU_FOREACH(dst_cpu) {
+@@ -1199,6 +1232,182 @@ void tlb_flush_page_bits_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                               idxmap, bits);
+ }
+ 
++/*
++ * MACL: ASID-scoped invalidation.
++ *
++ * Live tables hold only entries filled under the current address space
++ * (an ASID change either swaps in that ASID's bank or flushes), plus
++ * global entries.  So TLBI ASIDE1 <asid> drops the non-global entries of
++ * the live tables when <asid> is current, and otherwise just retires the
++ * inactive bank of <asid>.  Global (kernel) entries survive both.
++ */
++static vaddr tlb_entry_page(const CPUTLBEntry *te)
++{
++    uint64_t a = te->addr_read;
++    if (a == -1) {
++        a = te->addr_write;
++    }
++    if (a == -1) {
++        a = te->addr_code;
++    }
++    return a & TARGET_PAGE_MASK;
++}
++
++/* Returns 1 if a TTBR0-half entry went, 2 if a TTBR1-half one did. */
++static int tlb_flush_nonglobal_locked(CPUState *cpu, int midx)
++{
++    CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
++    CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
++    size_t n = tlb_n_entries(f);
++    int r = 0;
++
++    for (size_t i = 0; i < n; i++) {
++        CPUTLBEntry *te = &f->table[i];
++        if (!d->fulltlb[i].global && !tlb_entry_is_empty(te)) {
++            r |= extract64(tlb_entry_page(te), 55, 1) ? 2 : 1;
++            memset(te, -1, sizeof(*te));
++            tlb_n_used_entries_dec(cpu, midx);
++            TLBSTAT(tlbstat_ngdrop);
++        }
++    }
++    for (int v = 0; v < CPU_VTLB_SIZE; v++) {
++        CPUTLBEntry *te = &d->vtable[v];
++        if (!d->vfulltlb[v].global && !tlb_entry_is_empty(te)) {
++            r |= extract64(tlb_entry_page(te), 55, 1) ? 2 : 1;
++            memset(te, -1, sizeof(*te));
++        }
++    }
++    return r;
++}
++
++/* Clear the live jump cache: everything, or only TBs in the TTBR0 half. */
++static void tlb_jmp_cache_clear_live(CPUState *cpu, bool user_only)
++{
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++
++    if (!jc) {
++        return;
++    }
++    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
++        if (!user_only || !extract64(qatomic_read(&jc->array[i].pc), 55, 1)) {
++            qatomic_set(&jc->array[i].tb, NULL);
++        }
++    }
++}
++
++static void tlb_flush_asid_async_0(CPUState *cpu, MMUIdxMap idxmap, int asid)
++{
++    TLBBanks *B;
++    bool cur_match = true;
++    int r = 0;
++
++    assert_cpu_is_self(cpu);
++    TLBSTAT(tlbstat_asidflush);
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    B = tlb_banks(cpu);
++    if (B && (idxmap & BANK_MASK)) {
++        for (int i = 0; i < B->n; i++) {
++            TLBBank *b = &B->b[i];
++            if (i != B->cur && b->asid == asid) {
++                b->asid = -1;
++                b->tlb_stale = b->jc_stale = true;
++            }
++        }
++        cur_match = B->b[B->cur].asid == asid || B->b[B->cur].asid < 0;
++    }
++    for (int midx = 0; midx < NB_MMU_MODES; midx++) {
++        if (!((idxmap >> midx) & 1)) {
++            continue;
++        }
++        if (B && midx < BANK_NIDX && !cur_match) {
++            continue;
++        }
++        r |= tlb_flush_nonglobal_locked(cpu, midx);
++    }
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++    if (r) {
++        tlb_jmp_cache_clear_live(cpu, !(r & 2));
++    }
++}
++
++static void tlb_flush_asid_async_1(CPUState *cpu, run_on_cpu_data data)
++{
++    uint64_t v = data.host_ulong;
++    tlb_flush_asid_async_0(cpu, (MMUIdxMap)v, (int)(v >> 32));
++}
++
++void tlb_flush_asid_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap, int asid)
++{
++    if (asid < 0 || !tlb_fix()) {
++        tlb_flush_by_mmuidx(cpu, idxmap);
++        return;
++    }
++    tlb_flush_asid_async_0(cpu, idxmap, asid);
++}
++
++void tlb_flush_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
++                                              MMUIdxMap idxmap, int asid)
++{
++    run_on_cpu_data d = RUN_ON_CPU_HOST_ULONG((uint64_t)asid << 32 | idxmap);
++
++    if (asid < 0 || !tlb_fix()) {
++        tlb_flush_by_mmuidx_all_cpus_synced(src_cpu, idxmap);
++        return;
++    }
++    flush_all_helper(src_cpu, tlb_flush_asid_async_1, d);
++    TLBSTAT(tlbstat_synced);
++    async_safe_run_on_cpu(src_cpu, tlb_flush_asid_async_1, d);
++}
++
++void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr, vaddr len,
++                                    MMUIdxMap idxmap, unsigned bits, int asid)
++{
++    TLBFlushRangeData d;
++
++    assert_cpu_is_self(cpu);
++    if (bits < TARGET_PAGE_BITS) {
++        tlb_flush_by_mmuidx(cpu, idxmap);
++        return;
++    }
++    d.addr = addr & TARGET_PAGE_MASK;
++    d.len = len;
++    d.idxmap = idxmap;
++    d.bits = bits;
++    d.asid = tlb_fix() ? asid : -1;
++    tlb_flush_range_by_mmuidx_async_0(cpu, d);
++}
++
++void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
++                                                    vaddr addr, vaddr len,
++                                                    MMUIdxMap idxmap,
++                                                    unsigned bits, int asid)
++{
++    TLBFlushRangeData d, *p;
++    CPUState *dst_cpu;
++
++    if (bits < TARGET_PAGE_BITS) {
++        tlb_flush_by_mmuidx_all_cpus_synced(src_cpu, idxmap);
++        return;
++    }
++    d.addr = addr & TARGET_PAGE_MASK;
++    d.len = len;
++    d.idxmap = idxmap;
++    d.bits = bits;
++    d.asid = tlb_fix() ? asid : -1;
++
++    CPU_FOREACH(dst_cpu) {
++        if (dst_cpu != src_cpu) {
++            p = g_memdup(&d, sizeof(d));
++            async_run_on_cpu(dst_cpu, tlb_flush_range_by_mmuidx_async_1,
++                             RUN_ON_CPU_HOST_PTR(p));
++        }
++    }
++    p = g_memdup(&d, sizeof(d));
++    TLBSTAT(tlbstat_synced);
++    async_safe_run_on_cpu(src_cpu, tlb_flush_range_by_mmuidx_async_1,
++                          RUN_ON_CPU_HOST_PTR(p));
++}
++
+ /* update the TLBs so that writes to code in the virtual page 'addr'
+    can be detected */
+ void tlb_protect_code(ram_addr_t ram_addr)
+@@ -1574,6 +1783,9 @@ static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
+      */
+     desc->fulltlb[index] = *full;
+     full = &desc->fulltlb[index];
++    if (full->global && !extract64(addr_page, 55, 1)) {
++        desc->user_global = true;
++    }
+     full->xlat_offset = iotlb - addr_page;
+     full->section = section;
+     full->phys_addr = paddr_page;
+@@ -1724,6 +1936,46 @@ static void io_failed(CPUState *cpu, CPUTLBEntryFull *full, vaddr addr,
+ 
+ /* Return true if ADDR is present in the victim tlb, and has been copied
+    back to the main tlb.  */
++/*
++ * MACL: kernel entries survive context switches.  A global entry is the
++ * same in every bank (all invalidations that can touch it reach every
++ * non-stale bank), so a miss in the live bank first looks for the page in
++ * the other banks and refills from there without a page-table walk.
++ */
++static bool tlb_bank_share_global(CPUState *cpu, size_t mmu_idx,
++                                  MMUAccessType access_type, vaddr page)
++{
++    TLBBanks *B = tlb_banks(cpu);
++    CPUTLBEntryFull full;
++    bool found = false;
++
++    if (!B || mmu_idx >= BANK_NIDX) {
++        return false;
++    }
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    for (int i = 0; i < B->n && !found; i++) {
++        TLBBank *b = &B->b[i];
++        CPUTLBDescFast *f = &b->f[mmu_idx];
++        uintptr_t idx;
++
++        if (i == B->cur || b->asid < 0 || b->tlb_stale || !f->table) {
++            continue;
++        }
++        idx = (page >> TARGET_PAGE_BITS) & (f->mask >> CPU_TLB_ENTRY_BITS);
++        if (tlb_read_idx(&f->table[idx], access_type) == page &&
++            b->d[mmu_idx].fulltlb[idx].global) {
++            full = b->d[mmu_idx].fulltlb[idx];
++            found = true;
++        }
++    }
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++    if (found) {
++        TLBSTAT(tlbstat_gshare);
++        tlb_set_page_full_1(cpu, mmu_idx, page, &full);
++    }
++    return found;
++}
++
+ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+                            MMUAccessType access_type, vaddr page)
+ {
+@@ -1752,7 +2004,7 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+             return true;
+         }
+     }
+-    return false;
++    return tlb_bank_share_global(cpu, mmu_idx, access_type, page);
+ }
+ 
+ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+diff --git a/include/exec/cputlb.h b/include/exec/cputlb.h
+index f7f7020..168bcce 100644
+--- a/include/exec/cputlb.h
++++ b/include/exec/cputlb.h
+@@ -226,7 +226,44 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *cpu,
+                                                vaddr len,
+                                                MMUIdxMap idxmap,
+                                                unsigned bits);
++/*
++ * ASID-scoped invalidation (MACL).  @asid >= 0 names one address space:
++ * tlb_flush_asid_* drops only entries that are not global (see
++ * CPUTLBEntryFull.global) and belong to @asid; the range variants drop
++ * global entries in the range plus the non-global ones of @asid.
++ * @asid < 0 means every address space (same as the plain functions).
++ */
++void tlb_flush_asid_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap, int asid);
++void tlb_flush_asid_by_mmuidx_all_cpus_synced(CPUState *cpu,
++                                              MMUIdxMap idxmap, int asid);
++void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr, vaddr len,
++                                    MMUIdxMap idxmap, unsigned bits,
++                                    int asid);
++void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *cpu,
++                                                    vaddr addr, vaddr len,
++                                                    MMUIdxMap idxmap,
++                                                    unsigned bits, int asid);
+ #else
++static inline void tlb_flush_asid_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap,
++                                            int asid)
++{
++}
++static inline void tlb_flush_asid_by_mmuidx_all_cpus_synced(CPUState *cpu,
++                                                            MMUIdxMap idxmap,
++                                                            int asid)
++{
++}
++static inline void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr,
++                                                  vaddr len, MMUIdxMap idxmap,
++                                                  unsigned bits, int asid)
++{
++}
++static inline void
++tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *cpu, vaddr addr,
++                                               vaddr len, MMUIdxMap idxmap,
++                                               unsigned bits, int asid)
++{
++}
+ static inline void tlb_flush_page(CPUState *cpu, vaddr addr)
+ {
+ }
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 33ed229..375854a 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -252,6 +252,13 @@ struct CPUTLBEntryFull {
+     /* Additional tlb flags requested by tlb_fill. */
+     uint8_t tlb_fill_flags;
+ 
++    /*
++     * @global: the translation is known not to be tagged with an address
++     * space identifier (ARM: stage 1, two VA ranges, nG == 0).  Entries
++     * with @global false are dropped by an ASID-scoped invalidation.
++     */
++    bool global;
++
+     /*
+      * Additional tlb flags for use by the slow path. If non-zero,
+      * the corresponding CPUTLBEntry comparator must have TLB_FORCE_SLOW.
+@@ -296,6 +303,8 @@ typedef struct CPUTLBDesc {
+     /* host-mmu: largest "small" leaf (> TARGET_PAGE_SIZE, <= 64K) in the tlb, log2; 0 if none */
+     int small_bits;
+     bool grow_pending;
++    /* MACL: some global entry maps a VA with bit 55 clear (the TTBR0 half) */
++    bool user_global;
+     /* host time (in ns) at the beginning of the time window */
+     int64_t window_begin_ns;
+     /* maximum number of entries observed in the window */
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index cb61f71..86ce21c 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -2991,10 +2991,11 @@ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+         !(arm_hcr_el2_eff(env) & HCR_E2H) && !arm_is_el2_enabled(env)) {
+         bool a1 = env->cp15.tcr_el[1] & TTBCR_A1;
+         bool is_t1 = ri->fieldoffset == offsetof(CPUARMState, cp15.ttbr1_el[1]);
+-        uint64_t old_asid = extract64(a1 ? env->cp15.ttbr1_el[1] : env->cp15.ttbr0_el[1], 48, 16);
++        uint64_t amask = extract64(env->cp15.tcr_el[1], 36, 1) ? 0xffff : 0xff;
++        uint64_t old_asid = extract64(a1 ? env->cp15.ttbr1_el[1] : env->cp15.ttbr0_el[1], 48, 16) & amask;
+         raw_write(env, ri, value);
+         if (is_t1 == a1) {
+-            uint64_t new_asid = extract64(value, 48, 16);
++            uint64_t new_asid = extract64(value, 48, 16) & amask;
+             if (new_asid != old_asid) {
+                 extern uint64_t tlbstat_asid;
+                 qatomic_inc(&tlbstat_asid);
+@@ -3522,7 +3523,25 @@ static void sctlr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+         return;
+     }
+ 
+-    raw_write(env, ri, value);
++    {
++        /*
++         * Bits that no TLB entry depends on: they are read when an
++         * instruction executes or when hflags are rebuilt.  Linux flips
++         * EnIB/EnDA/EnDB on every kernel entry and exit, which must not
++         * cost a full TLB flush.
++         */
++        const uint64_t no_tlb = SCTLR_EnIA | SCTLR_EnIB | SCTLR_EnDA |
++                                SCTLR_EnDB | SCTLR_TCF0 | SCTLR_TCF |
++                                SCTLR_DZE | SCTLR_UCT | SCTLR_UCI |
++                                SCTLR_nTWI | SCTLR_nTWE | SCTLR_BT0 |
++                                SCTLR_BT1 | SCTLR_DSSBS_64 | SCTLR_EnRCTX;
++        bool flush = (raw_read(env, ri) ^ value) & ~no_tlb;
++
++        raw_write(env, ri, value);
++        if (!flush) {
++            return;
++        }
++    }
+ 
+     /* This may enable/disable the MMU, so do a TLB flush.  */
+     tlb_flush(CPU(cpu));
+diff --git a/target/arm/ptw.c b/target/arm/ptw.c
+index e36d2ff..0f7cff2 100644
+--- a/target/arm/ptw.c
++++ b/target/arm/ptw.c
+@@ -2426,6 +2426,8 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
+                               xn, pxn, ptw->in_space, out_space);
+         }
+         result->f.prot = prot;
++        result->f.global = aarch64 && regime_has_2_ranges(mmu_idx) &&
++                           !extract64(attrs, 11, 1);
+ 
+         /* Index into MAIR registers for cache attributes */
+         attrindx = extract32(attrs, 2, 3);
+@@ -3715,7 +3717,7 @@ static bool get_phys_addr_twostage(CPUARMState *env, S1Translate *ptw,
+     hwaddr ipa;
+     int s1_prot, s1_lgpgsz;
+     ARMSecuritySpace in_space = ptw->in_space;
+-    bool ret, ipa_secure, s1_guarded;
++    bool ret, ipa_secure, s1_guarded, s1_global;
+     ARMCacheAttrs cacheattrs1;
+     ARMSecuritySpace ipa_space;
+     uint64_t hcr;
+@@ -3744,6 +3746,7 @@ static bool get_phys_addr_twostage(CPUARMState *env, S1Translate *ptw,
+     s1_prot = result->f.prot;
+     s1_lgpgsz = result->f.lg_page_size;
+     s1_guarded = result->f.extra.arm.guarded;
++    s1_global = result->f.global;
+     cacheattrs1 = result->cacheattrs;
+     memset(result, 0, sizeof(*result));
+ 
+@@ -3797,6 +3800,7 @@ static bool get_phys_addr_twostage(CPUARMState *env, S1Translate *ptw,
+ 
+     /* No BTI GP information in stage 2, we just use the S1 value */
+     result->f.extra.arm.guarded = s1_guarded;
++    result->f.global = s1_global;
+ 
+     /*
+      * Check if IPA translates to secure or non-secure PA space.
+diff --git a/target/arm/tcg/tlb-insns.c b/target/arm/tcg/tlb-insns.c
+index b24eb57..f77cd1f 100644
+--- a/target/arm/tcg/tlb-insns.c
++++ b/target/arm/tcg/tlb-insns.c
+@@ -463,6 +463,75 @@ static void tlbi_aa64_vae1_write(CPUARMState *env, const ARMCPRegInfo *ri,
+     }
+ }
+ 
++/*
++ * The ASID operand of TLBI ASIDE1 and VAE1/VALE1 (bits [63:48]); only the
++ * low 8 bits are significant when the regime uses 8-bit ASIDs.
++ */
++static int tlbi_aa64_asid(CPUARMState *env, uint64_t value)
++{
++    uint64_t hcr = arm_hcr_el2_eff(env);
++    uint64_t tcr = (hcr & (HCR_E2H | HCR_TGE)) == (HCR_E2H | HCR_TGE)
++                   ? env->cp15.tcr_el[2] : env->cp15.tcr_el[1];
++    int asid = extract64(value, 48, 16);
++
++    return extract64(tcr, 36, 1) ? asid : (asid & 0xff);  /* TCR.AS */
++}
++
++static void tlbi_aa64_aside1is_write(CPUARMState *env, const ARMCPRegInfo *ri,
++                                     uint64_t value)
++{
++    tlb_flush_asid_by_mmuidx_all_cpus_synced(env_cpu(env), vae1_tlbmask(env),
++                                             tlbi_aa64_asid(env, value));
++}
++
++static void tlbi_aa64_aside1_write(CPUARMState *env, const ARMCPRegInfo *ri,
++                                   uint64_t value)
++{
++    CPUState *cs = env_cpu(env);
++    int mask = vae1_tlbmask(env);
++    int asid = tlbi_aa64_asid(env, value);
++
++    if (tlb_force_broadcast(env)) {
++        tlb_flush_asid_by_mmuidx_all_cpus_synced(cs, mask, asid);
++    } else {
++        tlb_flush_asid_by_mmuidx(cs, mask, asid);
++    }
++}
++
++/* VAE1 and VALE1: one VA, global entries plus those of one ASID. */
++static void tlbi_aa64_vae1is_asid_write(CPUARMState *env,
++                                        const ARMCPRegInfo *ri, uint64_t value)
++{
++    CPUState *cs = env_cpu(env);
++    int mask = vae1_tlbmask(env);
++    uint64_t pageaddr = sextract64(value << 12, 0, 56);
++    int bits = vae1_tlbbits(env, pageaddr);
++
++    tlb_flush_range_asid_by_mmuidx_all_cpus_synced(cs, pageaddr,
++                                                   TARGET_PAGE_SIZE, mask,
++                                                   bits,
++                                                   tlbi_aa64_asid(env, value));
++}
++
++static void tlbi_aa64_vae1_asid_write(CPUARMState *env, const ARMCPRegInfo *ri,
++                                      uint64_t value)
++{
++    CPUState *cs = env_cpu(env);
++    int mask = vae1_tlbmask(env);
++    uint64_t pageaddr = sextract64(value << 12, 0, 56);
++    int bits = vae1_tlbbits(env, pageaddr);
++    int asid = tlbi_aa64_asid(env, value);
++
++    if (tlb_force_broadcast(env)) {
++        tlb_flush_range_asid_by_mmuidx_all_cpus_synced(cs, pageaddr,
++                                                       TARGET_PAGE_SIZE, mask,
++                                                       bits, asid);
++    } else {
++        tlb_flush_range_asid_by_mmuidx(cs, pageaddr, TARGET_PAGE_SIZE, mask,
++                                       bits, asid);
++    }
++}
++
+ static void tlbi_aa64_vae2is_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                                    uint64_t value)
+ {
+@@ -642,13 +711,13 @@ static const ARMCPRegInfo tlbi_v8_cp_reginfo[] = {
+       .access = PL1_W, .accessfn = access_ttlbis,
+       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+       .fgt = FGT_TLBIVAE1IS,
+-      .writefn = tlbi_aa64_vae1is_write },
++      .writefn = tlbi_aa64_vae1is_asid_write },
+     { .name = "TLBI_ASIDE1IS", .state = ARM_CP_STATE_AA64,
+       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 2,
+       .access = PL1_W, .accessfn = access_ttlbis,
+       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+       .fgt = FGT_TLBIASIDE1IS,
+-      .writefn = tlbi_aa64_vmalle1is_write },
++      .writefn = tlbi_aa64_aside1is_write },
+     { .name = "TLBI_VAAE1IS", .state = ARM_CP_STATE_AA64,
+       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 3,
+       .access = PL1_W, .accessfn = access_ttlbis,
+@@ -660,7 +729,7 @@ static const ARMCPRegInfo tlbi_v8_cp_reginfo[] = {
+       .access = PL1_W, .accessfn = access_ttlbis,
+       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+       .fgt = FGT_TLBIVALE1IS,
+-      .writefn = tlbi_aa64_vae1is_write },
++      .writefn = tlbi_aa64_vae1is_asid_write },
+     { .name = "TLBI_VAALE1IS", .state = ARM_CP_STATE_AA64,
+       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 3, .opc2 = 7,
+       .access = PL1_W, .accessfn = access_ttlbis,
+@@ -678,13 +747,13 @@ static const ARMCPRegInfo tlbi_v8_cp_reginfo[] = {
+       .access = PL1_W, .accessfn = access_ttlb,
+       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+       .fgt = FGT_TLBIVAE1,
+-      .writefn = tlbi_aa64_vae1_write },
++      .writefn = tlbi_aa64_vae1_asid_write },
+     { .name = "TLBI_ASIDE1", .state = ARM_CP_STATE_AA64,
+       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 7, .opc2 = 2,
+       .access = PL1_W, .accessfn = access_ttlb,
+       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+       .fgt = FGT_TLBIASIDE1,
+-      .writefn = tlbi_aa64_vmalle1_write },
++      .writefn = tlbi_aa64_aside1_write },
+     { .name = "TLBI_VAAE1", .state = ARM_CP_STATE_AA64,
+       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 7, .opc2 = 3,
+       .access = PL1_W, .accessfn = access_ttlb,
+@@ -696,7 +765,7 @@ static const ARMCPRegInfo tlbi_v8_cp_reginfo[] = {
+       .access = PL1_W, .accessfn = access_ttlb,
+       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+       .fgt = FGT_TLBIVALE1,
+-      .writefn = tlbi_aa64_vae1_write },
++      .writefn = tlbi_aa64_vae1_asid_write },
+     { .name = "TLBI_VAALE1", .state = ARM_CP_STATE_AA64,
+       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 7, .opc2 = 7,
+       .access = PL1_W, .accessfn = access_ttlb,
+@@ -1168,13 +1237,13 @@ static const ARMCPRegInfo tlbios_reginfo[] = {
+       .fgt = FGT_TLBIVAE1OS,
+       .access = PL1_W, .accessfn = access_ttlbos,
+       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+-      .writefn = tlbi_aa64_vae1is_write },
++      .writefn = tlbi_aa64_vae1is_asid_write },
+     { .name = "TLBI_ASIDE1OS", .state = ARM_CP_STATE_AA64,
+       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 1, .opc2 = 2,
+       .access = PL1_W, .accessfn = access_ttlbos,
+       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+       .fgt = FGT_TLBIASIDE1OS,
+-      .writefn = tlbi_aa64_vmalle1is_write },
++      .writefn = tlbi_aa64_aside1is_write },
+     { .name = "TLBI_VAAE1OS", .state = ARM_CP_STATE_AA64,
+       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 1, .opc2 = 3,
+       .access = PL1_W, .accessfn = access_ttlbos,
+@@ -1186,7 +1255,7 @@ static const ARMCPRegInfo tlbios_reginfo[] = {
+       .access = PL1_W, .accessfn = access_ttlbos,
+       .type = ARM_CP_NO_RAW | ARM_CP_ADD_TLBI_NXS,
+       .fgt = FGT_TLBIVALE1OS,
+-      .writefn = tlbi_aa64_vae1is_write },
++      .writefn = tlbi_aa64_vae1is_asid_write },
+     { .name = "TLBI_VAALE1OS", .state = ARM_CP_STATE_AA64,
+       .opc0 = 1, .opc1 = 0, .crn = 8, .crm = 1, .opc2 = 7,
+       .access = PL1_W, .accessfn = access_ttlbos,
+-- 
+2.56.1
+

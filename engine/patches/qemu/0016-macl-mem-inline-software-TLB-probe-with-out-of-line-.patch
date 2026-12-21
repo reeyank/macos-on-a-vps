@@ -1,0 +1,968 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:17:36 +0000
+Subject: [PATCH 016/225] macl-mem: inline software-TLB probe with out-of-line
+ slow stubs
+
+System-mode accesses probe CPUTLBDescFast/CPUTLBEntry inline exactly as
+TCG's x86 backend does (page-crossing check by size, any TLB flag misses).
+Misses jump to a stub emitted after the block that replays slow_begin from
+a register-cache snapshot taken at the access, calls the softmmu helper
+through a YMM-preserving thunk with the inline resume address as retaddr,
+reloads caller-saved cache registers, writes the destinations and jumps
+back. Adds pair, vector (1..16 bytes via XMM) and RMW host-address entry
+points; QEMU_MACL_MEM=slow keeps the helper-per-access path for A/B.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 898 +++++++++++++++++++++++++++++++--
+ 1 file changed, 846 insertions(+), 52 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index 9ad22d6..f426769 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -1,16 +1,355 @@
+ /*
+- * MACL engine: guest memory access (seam: mem). Skeleton: helper call per access in system mode, guest_base in user mode. See spec/20-seam-mem.md.
++ * MACL engine: guest memory access (seam: mem).
+  * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * System mode: every access is an inline software-TLB probe that reads QEMU's CPUTLBDescFast {mask, table}
++ * and CPUTLBEntry {addr_read, addr_write, addend} exactly as TCG's x86 backend does, followed by the host
++ * access.  Anything the probe does not accept (miss, page crossing, MMIO, watchpoints, code pages with
++ * TLB_NOTDIRTY, Device memory alignment, any TLB flag) jumps to an out-of-line slow stub emitted after the
++ * block body by macl_mem_block_end().
++ *
++ * Stub/snapshot mechanism: at each access the register-cache state is copied (with the access's own
++ * destinations treated as not yet written).  The stub replays macl_slow_begin from that copy (dirty guest
++ * registers to env; live NZCV were already put in env before the probe), calls the softmmu helper through
++ * a thunk that preserves YMM0-15, with the inline resume address as retaddr so faults unwind to the right
++ * guest instruction, reloads caller-saved cache registers, writes the destinations and jumps back.  The
++ * fast path and the stub leave the cache in the same state, so callers never see the difference.
++ *
++ * User mode: guest_base addressing, no probe.
+  */
+ #include "macl.h"
+ #include "tcg/tcg-ldst.h"
+ #include "accel/tcg/cpu-ldst.h"
+ #ifdef CONFIG_USER_ONLY
+ #include "user/guest-base.h"
++#else
++#include "accel/tcg/probe.h"
++#include "accel/tcg/cpu-loop.h"
++#include "exec/tlb-common.h"
++#endif
++
++enum { MK_LD, MK_ST, MK_LDP, MK_STP, MK_LDV, MK_STV, MK_HOST };
++
++/* store sources: a host register, or one of these */
++#define SRC_ZERO  (-1)
++#define SRC_SLOT0 (-2)          /* value parked in the TCG frame's temp area (RDX source, no free reg) */
++#define SRC_SLOT1 (-3)
++#define SLOT_OFF(s) (TCG_STATIC_CALL_ARGS_SIZE + ((-(s)) - 2) * 8)
++
++typedef struct MemAcc {
++    uint8_t kind;
++    MemOp mop;
++    int memidx;
++    int8_t r1, r2;              /* LD/LDP: destination host regs (-1 discard); ST/STP: sources; V: xmm */
++    bool sign, ext64;
++} MemAcc;
++
++#ifndef CONFIG_USER_ONLY
++int macl_mem_index(MaclCtx *c, bool unpriv)
++{
++    ARMMMUIdx idx = c->dc.mmu_idx;
++
++    if (unpriv && c->dc.unpriv) {
++        switch (idx) {
++        case ARMMMUIdx_E10_1:
++        case ARMMMUIdx_E10_1_PAN:
++            idx = ARMMMUIdx_E10_0;
++            break;
++        case ARMMMUIdx_E20_2:
++        case ARMMMUIdx_E20_2_PAN:
++            idx = ARMMMUIdx_E20_0;
++            break;
++        default:
++            g_assert_not_reached();
++        }
++    }
++    return arm_to_core_mmu_idx(idx);
++}
+ #endif
+ 
++/* ---- VEX moves (x86-64-v3 host baseline) ---- */
++static void v_movd_x_r(MaclCtx *c, int x, int r) { x_vex_rr(c, 1, 1, 0, 0, 0x6e, x, 0, r); }   /* vmovd x, r32 */
+ #ifndef CONFIG_USER_ONLY
+-/* Clean the address in RAX as QEMU's gen_top_byte_ignore does.  EFLAGS are dead here. */
++
++static void v_movq_x_r(MaclCtx *c, int x, int r) { x_vex_rr(c, 1, 1, 1, 0, 0x6e, x, 0, r); }   /* vmovq x, r64 */
++static void v_movq_r_x(MaclCtx *c, int r, int x) { x_vex_rr(c, 1, 1, 1, 0, 0x7e, x, 0, r); }   /* vmovq r64, x */
++static void v_pinsrq1(MaclCtx *c, int x, int r) { x_vex_rr(c, 1, 3, 1, 0, 0x22, x, x, r); x_e8(c, 1); }
++static void v_pextrq1(MaclCtx *c, int r, int x) { x_vex_rr(c, 1, 3, 1, 0, 0x16, x, 0, r); x_e8(c, 1); }
++
++static void *const ld_fn[2][5] = {
++    { helper_ldub_mmu, helper_lduw_mmu, helper_ldul_mmu, helper_ldq_mmu, helper_ld16_mmu },
++    { helper_ldsb_mmu, helper_ldsw_mmu, helper_ldsl_mmu, helper_ldq_mmu, helper_ld16_mmu },
++};
++static void *const st_fn[5] = { helper_stb_mmu, helper_stw_mmu, helper_stl_mmu, helper_stq_mmu, helper_st16_mmu };
++
++#define CALLER_SAVED ((1 << HR_RSI) | (1 << HR_RDI) | (1 << HR_R8) | (1 << HR_R9) | \
++                      (1 << HR_R10) | (1 << HR_R11))
++static const int8_t cache_regs[] = {
++    HR_RBX, HR_R13, HR_R14, HR_R15, HR_R12, HR_RSI, HR_RDI, HR_R8, HR_R9, HR_R10, HR_R11,
++};
++
++/*
++ * Calls RAX with the C argument registers already set, preserving YMM0-15 (seams keep XMM values live
++ * across an access, e.g. a multi-register LD1).  Entered with RSP = 8 mod 16.
++ */
++void macl_mem_thunk(void);
++asm(".text\n"
++    ".p2align 4\n"
++    ".globl macl_mem_thunk\n"
++    ".type macl_mem_thunk, @function\n"
++    "macl_mem_thunk:\n"
++    "  sub $520, %rsp\n"
++    "  vmovdqu %ymm0, 0(%rsp)\n  vmovdqu %ymm1, 32(%rsp)\n  vmovdqu %ymm2, 64(%rsp)\n"
++    "  vmovdqu %ymm3, 96(%rsp)\n  vmovdqu %ymm4, 128(%rsp)\n  vmovdqu %ymm5, 160(%rsp)\n"
++    "  vmovdqu %ymm6, 192(%rsp)\n  vmovdqu %ymm7, 224(%rsp)\n  vmovdqu %ymm8, 256(%rsp)\n"
++    "  vmovdqu %ymm9, 288(%rsp)\n  vmovdqu %ymm10, 320(%rsp)\n  vmovdqu %ymm11, 352(%rsp)\n"
++    "  vmovdqu %ymm12, 384(%rsp)\n  vmovdqu %ymm13, 416(%rsp)\n  vmovdqu %ymm14, 448(%rsp)\n"
++    "  vmovdqu %ymm15, 480(%rsp)\n"
++    "  vzeroupper\n"
++    "  call *%rax\n"
++    "  vmovdqu 0(%rsp), %ymm0\n  vmovdqu 32(%rsp), %ymm1\n  vmovdqu 64(%rsp), %ymm2\n"
++    "  vmovdqu 96(%rsp), %ymm3\n  vmovdqu 128(%rsp), %ymm4\n  vmovdqu 160(%rsp), %ymm5\n"
++    "  vmovdqu 192(%rsp), %ymm6\n  vmovdqu 224(%rsp), %ymm7\n  vmovdqu 256(%rsp), %ymm8\n"
++    "  vmovdqu 288(%rsp), %ymm9\n  vmovdqu 320(%rsp), %ymm10\n  vmovdqu 352(%rsp), %ymm11\n"
++    "  vmovdqu 384(%rsp), %ymm12\n  vmovdqu 416(%rsp), %ymm13\n  vmovdqu 448(%rsp), %ymm14\n"
++    "  vmovdqu 480(%rsp), %ymm15\n"
++    "  add $520, %rsp\n"
++    "  ret\n"
++    ".size macl_mem_thunk, .-macl_mem_thunk\n");
++
++/*
++ * Slow path of macl_mem_host: the same checks, in the same order, as TCG's atomic_mmu_lookup.
++ * Returns a host pointer valid for a read-modify-write of the whole access, or leaves through the
++ * exception path / cpu_loop_exit_atomic.
++ */
++static void *macl_mem_host_slow(CPUARMState *env, uint64_t addr, MemOpIdx oi, uintptr_t ra)
++{
++    CPUState *cs = env_cpu(env);
++    MemOp mop = get_memop(oi);
++    int idx = get_mmuidx(oi), size = memop_size(mop);
++    void *h;
++
++    if (addr & ((1 << memop_alignment_bits(mop)) - 1)) {
++        arm_cpu_do_unaligned_access(cs, addr, MMU_DATA_STORE, idx, ra);
++    }
++    if (((addr ^ (addr + size - 1)) & TARGET_PAGE_MASK) || ((addr ^ (addr + size - 1)) & ~15ull)) {
++        cpu_loop_exit_atomic(cs, ra);
++    }
++    h = probe_access(env, addr, size, MMU_DATA_STORE, idx, ra);
++    if (!h || !probe_access(env, addr, size, MMU_DATA_LOAD, idx, ra)) {
++        cpu_loop_exit_atomic(cs, ra);
++    }
++    return h;
++}
++
++/* ---- stub bookkeeping ---- */
++
++#define MAX_STUBS 512
++#define STUB_EST  224           /* upper bound of one stub's code size */
++
++typedef struct MemStub {
++    MemAcc a;
++    MaclRegState st;
++    int16_t idx;
++    int8_t njcc;
++    int jcc_off[2];
++    int ra_off;
++} MemStub;
++
++static __thread MemStub *stubs;
++static __thread int n_stubs;
++static int mem_mode = -1;       /* 0: inline probe + stubs; 1: QEMU_MACL_MEM=slow, helper call per access */
++
++void macl_mem_block_begin(MaclCtx *c)
++{
++    if (!stubs) {
++        stubs = g_new(MemStub, MAX_STUBS);
++    }
++    if (mem_mode < 0) {
++        const char *m = getenv("QEMU_MACL_MEM");
++        mem_mode = m && !strcmp(m, "slow");
++    }
++    n_stubs = 0;
++}
++
++static void emit_call_thunk(MaclCtx *c, void *fn)
++{
++    int64_t rel;
++
++    x_mov_ri(c, HR_RAX, (uintptr_t)fn);
++    rel = (const uint8_t *)macl_mem_thunk - (c->p + 5);
++    if (rel == (int32_t)rel) {
++        x_e8(c, 0xe8);
++        x_e32(c, rel);
++    } else {
++        x_mov_ri(c, HR_R11, (uintptr_t)macl_mem_thunk);
++        x_opc(c, 0xff, 0, 0, 0, HR_R11);
++        x_e8(c, 0xd0 | (HR_R11 & 7));
++    }
++}
++
++/* lea reg, [rip + disp32]; returns the offset of disp32 */
++static int emit_lea_rip(MaclCtx *c, int reg)
++{
++    x_opc(c, 0x8d, 1, reg, 0, 0);
++    x_e8(c, ((reg & 7) << 3) | 5);
++    x_e32(c, 0);
++    return c->p - c->buf - 4;
++}
++
++static void read_src(MaclCtx *c, int dst, int src, bool w)
++{
++    if (src == SRC_ZERO) {
++        x_mov_ri(c, dst, 0);
++    } else if (src <= SRC_SLOT0) {
++        x_ld(c, 1, dst, HR_RSP, SLOT_OFF(src));
++    } else {
++        x_mov_rr(c, w, dst, src);
++    }
++}
++
++/*
++ * The slow path of one access, valid with register-cache state *s and guest address in RAX.
++ * ra_off: retaddr (an offset inside the instruction's inline code), or -1 = the end of this sequence.
++ */
++static void emit_slow(MaclCtx *c, const MemAcc *a, const MaclRegState *s, int ra_off)
++{
++    int size = a->mop & MO_SIZE, ra_reg, ra_disp, keep = 0;
++    MemOpIdx oi = make_memop_idx(a->mop, a->memidx);
++    void *fn;
++
++    for (int g = 0; g < 32; g++) {
++        if (s->dirty & (1u << g)) {
++            x_st(c, 1, s->g2h[g], HR_ENV, MOFF_X(g));
++        }
++    }
++    /* sources first: they may live in argument registers */
++    switch (a->kind) {
++    case MK_ST:
++        read_src(c, HR_RDX, a->r1, true);
++        break;
++    case MK_STP:
++        if (size == MO_64) {        /* 32-bit pair as one 8-byte store */
++            read_src(c, HR_RCX, a->r2, false);
++            x_shift_ri(c, XS_SHL, 1, HR_RCX, 32);
++            read_src(c, HR_RDX, a->r1, false);
++            x_mov_rr(c, 0, HR_RDX, HR_RDX);
++            x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RCX);
++        } else {
++            read_src(c, HR_RDX, a->r1, true);
++            read_src(c, HR_RCX, a->r2, true);
++        }
++        break;
++    case MK_STV:
++        v_movq_r_x(c, HR_RDX, a->r1);
++        if (size == MO_128) {
++            v_pextrq1(c, HR_RCX, a->r1);
++        }
++        break;
++    }
++    x_mov_rr(c, 1, HR_RSI, HR_RAX);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    switch (a->kind) {
++    case MK_ST: case MK_STP: case MK_STV:
++        fn = st_fn[size];
++        x_mov_ri(c, size == MO_128 ? HR_R8 : HR_RCX, oi);
++        ra_reg = size == MO_128 ? HR_R9 : HR_R8;
++        break;
++    case MK_HOST:
++        fn = macl_mem_host_slow;
++        x_mov_ri(c, HR_RDX, oi);
++        ra_reg = HR_RCX;
++        break;
++    default:
++        fn = ld_fn[a->kind == MK_LD && (a->mop & MO_SIGN) && size < MO_64][size];
++        x_mov_ri(c, HR_RDX, oi);
++        ra_reg = HR_RCX;
++        break;
++    }
++    ra_disp = emit_lea_rip(c, ra_reg);
++    emit_call_thunk(c, fn);
++    if ((a->kind == MK_LD || a->kind == MK_LDP)) {
++        if (a->r1 >= 0) {
++            keep |= 1 << a->r1;
++        }
++        if (a->kind == MK_LDP && a->r2 >= 0) {
++            keep |= 1 << a->r2;
++        }
++    }
++    for (int h = 0; h < 16; h++) {
++        if ((CALLER_SAVED & (1 << h)) && s->h2g[h] >= 0 && !(keep & (1 << h))) {
++            x_ld(c, 1, h, HR_ENV, MOFF_X(s->h2g[h]));
++        }
++    }
++    switch (a->kind) {
++    case MK_LD:
++        if (a->r1 >= 0) {
++            x_mov_rr(c, size == MO_64 || ((a->mop & MO_SIGN) && a->ext64), a->r1, HR_RAX);
++        }
++        break;
++    case MK_LDP:
++        if (size == MO_64) {
++            if (a->r2 >= 0) {
++                x_mov_rr(c, 1, a->r2, HR_RAX);
++                x_shift_ri(c, a->sign ? XS_SAR : XS_SHR, 1, a->r2, 32);
++            }
++            if (a->r1 >= 0) {
++                if (a->sign) {
++                    x_movsx32(c, a->r1, HR_RAX);
++                } else {
++                    x_mov_rr(c, 0, a->r1, HR_RAX);
++                }
++            }
++        } else {
++            if (a->r1 >= 0) {
++                x_mov_rr(c, 1, a->r1, HR_RAX);
++            }
++            if (a->r2 >= 0) {
++                x_mov_rr(c, 1, a->r2, HR_RDX);
++            }
++        }
++        break;
++    case MK_LDV:
++        v_movq_x_r(c, a->r1, HR_RAX);
++        if (size == MO_128) {
++            v_pinsrq1(c, a->r1, HR_RDX);
++        }
++        break;
++    }
++    if (ra_off < 0) {
++        ra_off = c->p - c->buf;
++    }
++    x_patch_to(c, ra_disp, ra_off);
++}
++
++bool macl_mem_block_end(MaclCtx *c, int n_insns)
++{
++    uint8_t *hw = tcg_ctx->code_gen_highwater;
++
++    for (int i = 0; i < n_stubs; i++) {
++        MemStub *t = &stubs[i];
++        int j;
++
++        if (t->idx >= n_insns) {
++            continue;           /* belonged to a declined instruction that was rolled back */
++        }
++        if (c->p + STUB_EST > hw) {
++            return false;
++        }
++        for (j = 0; j < t->njcc; j++) {
++            x_patch_here(c, t->jcc_off[j]);
++        }
++        emit_slow(c, &t->a, &t->st, t->ra_off);
++        j = x_jmp(c);
++        x_patch_to(c, j, t->ra_off);
++    }
++    n_stubs = 0;
++    return true;
++}
++
++/* ---- the inline part ---- */
++
++/* Clean the address in RAX as gen_top_byte_ignore does.  EFLAGS are dead here. */
+ static void clean_tbi(MaclCtx *c)
+ {
+     int tbi = c->dc.tbid;
+@@ -28,77 +367,532 @@ static void clean_tbi(MaclCtx *c)
+     }
+ }
+ 
+-static MemOpIdx oi_for(MaclCtx *c, int size)
++/* Common entry: flags out of EFLAGS, TBI, default mmu index. */
++static void acc_begin(MaclCtx *c, MemAcc *a, int kind, MemOp mop, int memidx)
+ {
+-    return make_memop_idx(size | MO_LE, arm_to_core_mmu_idx(c->dc.mmu_idx));
++    memset(a, 0, sizeof(*a));
++    a->kind = kind;
++    a->mop = mop;
++    a->memidx = memidx < 0 ? macl_mem_index(c, false) : memidx;
++    a->r1 = a->r2 = -1;
++    macl_flags_clobber(c);
++    clean_tbi(c);
+ }
+-#else
++
++static bool use_stub(MaclCtx *c)
++{
++    return !mem_mode && n_stubs < MAX_STUBS &&
++           (c->p - c->buf) + (n_stubs + 1) * STUB_EST < 0xf000;
++}
++
++/*
++ * Inline TLB probe for the access in RAX (n bytes).  On a hit RCX = addend and falls through; otherwise
++ * jumps to the stub recorded in *t.  Clobbers RDX.
++ */
++static void emit_probe(MaclCtx *c, MemStub *t, int n, bool is_write, bool rmw, unsigned a_mask)
++{
++    int fast = (int)offsetof(CPUNegativeOffsetState, tlb.f[mmuidx_to_fast_index(t->a.memidx)]) -
++               (int)sizeof(CPUNegativeOffsetState);
++
++    t->njcc = 0;
++    if (a_mask) {
++        x_test_ri(c, 0, HR_RAX, a_mask);
++        t->jcc_off[t->njcc++] = x_jcc(c, XC_NE);
++    }
++    x_mov_rr(c, 1, HR_RCX, HR_RAX);
++    x_shift_ri(c, XS_SHR, 1, HR_RCX, TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
++    x_alu_rm(c, XA_AND, 1, HR_RCX, HR_ENV, fast + offsetof(CPUTLBDescFast, mask));
++    x_alu_rm(c, XA_ADD, 1, HR_RCX, HR_ENV, fast + offsetof(CPUTLBDescFast, table));
++    if (n > 1) {
++        x_lea(c, 1, HR_RDX, HR_RAX, n - 1);
++    } else {
++        x_mov_rr(c, 1, HR_RDX, HR_RAX);
++    }
++    x_alu_ri(c, XA_AND, 1, HR_RDX, (int32_t)TARGET_PAGE_MASK);
++    x_alu_rm(c, XA_CMP, 1, HR_RDX, HR_RCX,
++             is_write ? offsetof(CPUTLBEntry, addr_write) : offsetof(CPUTLBEntry, addr_read));
++    if (rmw) {
++        int j = x_jcc(c, XC_NE);
++        x_alu_rm(c, XA_CMP, 1, HR_RDX, HR_RCX, offsetof(CPUTLBEntry, addr_read));
++        t->jcc_off[t->njcc++] = x_jcc(c, XC_NE);
++        t->jcc_off[t->njcc++] = j;
++    } else {
++        t->jcc_off[t->njcc++] = x_jcc(c, XC_NE);
++    }
++    x_ld(c, 1, HR_RCX, HR_RCX, offsetof(CPUTLBEntry, addend));
++}
++
++/* Begin an access: either a stub record + inline probe, or NULL = emit the slow path inline. */
++static MemStub *acc_probe(MaclCtx *c, const MemAcc *a, uint32_t keep_clean, uint32_t dirty_before,
++                          bool is_write, bool rmw, unsigned a_mask)
++{
++    MemStub *t;
++    MaclRegState snap = c->st;
++
++    /* destinations allocated for this access are not written yet: keep their old dirtiness */
++    snap.dirty &= ~keep_clean | dirty_before;
++    if (!use_stub(c)) {
++        emit_slow(c, a, &snap, -1);
++        return NULL;
++    }
++    t = &stubs[n_stubs++];
++    t->a = *a;
++    t->st = snap;
++    t->idx = c->idx;
++    emit_probe(c, t, 1 << (a->mop & MO_SIZE), is_write, rmw, a_mask);
++    return t;
++}
++
++static void acc_end(MaclCtx *c, MemStub *t)
++{
++    if (t) {
++        t->ra_off = c->p - c->buf;
++    }
++}
++
++#define HOSTMEM HR_RAX, HR_RCX, 0   /* [rax + rcx] */
++
++static int pick_free_reg(MaclCtx *c)
++{
++    for (int i = 0; i < ARRAY_SIZE(cache_regs); i++) {
++        int h = cache_regs[i];
++        if (c->st.h2g[h] < 0 && !(c->pinned & (1 << h))) {
++            return h;
++        }
++    }
++    return -1;
++}
++
++/* RDX is the probe's scratch: move an RDX store source somewhere else */
++static int park_rdx(MaclCtx *c, int src, int slot)
++{
++    int h;
++
++    if (src != HR_RDX) {
++        return src;
++    }
++    h = pick_free_reg(c);
++    if (h >= 0) {
++        x_mov_rr(c, 1, h, HR_RDX);
++        c->pinned |= 1 << h;
++        return h;
++    }
++    x_st(c, 1, HR_RDX, HR_RSP, SLOT_OFF(slot));
++    return slot;
++}
++
++static void fast_store(MaclCtx *c, int src, int size, int disp)
++{
++    static const int st[] = { 0x88 | X_B8, 0x89 | X_66, 0x89, 0x89 };
++    static const int sti[] = { 0xc6, 0xc7 | X_66, 0xc7, 0xc7 };
++
++    if (src == SRC_ZERO) {
++        x_rmx(c, sti[size], size == 3, 0, HOSTMEM, disp);
++        if (size == 0) {
++            x_e8(c, 0);
++        } else if (size == 1) {
++            x_e8(c, 0); x_e8(c, 0);
++        } else {
++            x_e32(c, 0);
++        }
++        return;
++    }
++    if (src <= SRC_SLOT0) {
++        x_ld(c, 1, HR_RDX, HR_RSP, SLOT_OFF(src));
++        src = HR_RDX;
++    }
++    x_rmx(c, st[size], size == 3, src, HOSTMEM, disp);
++}
++
++static void fast_load(MaclCtx *c, int dst, int size, bool sign, bool ext64, int disp)
++{
++    static const int zx[] = { 0xb6 | X_0F, 0xb7 | X_0F, 0x8b, 0x8b };
++    static const int sx[] = { 0xbe | X_0F, 0xbf | X_0F, 0x63, 0x8b };
++
++    if (sign && size < 3) {
++        if (size == 2 && !ext64) {
++            x_rmx(c, 0x8b, 0, dst, HOSTMEM, disp);
++        } else {
++            x_rmx(c, sx[size], ext64 || size == 2, dst, HOSTMEM, disp);
++        }
++    } else {
++        x_rmx(c, zx[size], size == 3, dst, HOSTMEM, disp);
++    }
++}
++
++void macl_mem_ld(MaclCtx *c, int rt, MemOp mop, int memidx, bool ext64)
++{
++    MemAcc a;
++    MemStub *t;
++    uint32_t db = 0, kc = 0;
++    int size = mop & MO_SIZE;
++
++    g_assert(size <= MO_64);
++    acc_begin(c, &a, MK_LD, mop, memidx);
++    a.sign = (mop & MO_SIGN) != 0;
++    a.ext64 = ext64;
++    if (rt >= 0) {
++        db = c->st.dirty & (1u << rt);
++        kc = 1u << rt;
++        a.r1 = macl_wx(c, rt);
++    }
++    t = acc_probe(c, &a, kc, db, false, false, 0);
++    if (t) {
++        fast_load(c, rt >= 0 ? a.r1 : HR_RDX, size, a.sign, ext64, 0);
++    }
++    acc_end(c, t);
++}
++
++void macl_mem_st(MaclCtx *c, int src, MemOp mop, int memidx)
++{
++    MemAcc a;
++    MemStub *t;
++
++    g_assert(src != HR_RCX && src != HR_RAX);
++    g_assert((mop & MO_SIZE) <= MO_64);
++    acc_begin(c, &a, MK_ST, mop, memidx);
++    a.r1 = use_stub(c) ? park_rdx(c, src, SRC_SLOT0) : src;
++    t = acc_probe(c, &a, 0, 0, true, false, 0);
++    if (t) {
++        fast_store(c, a.r1, mop & MO_SIZE, 0);
++    }
++    acc_end(c, t);
++}
++
++void macl_mem_ldp(MaclCtx *c, int rt, int rt2, MemOp mop, int memidx, bool sign)
++{
++    MemAcc a;
++    MemStub *t;
++    uint32_t db = 0, kc = 0;
++    int size = mop & MO_SIZE;
++
++    g_assert(size == MO_64 || size == MO_128);
++    if (rt >= 0 && rt == rt2) {
++        /* as TCG: the 32-bit form writes rt last, the 64-bit form rt2 */
++        if (size == MO_64) {
++            rt2 = -1;
++        } else {
++            rt = -1;
++        }
++    }
++    acc_begin(c, &a, MK_LDP, mop, memidx);
++    a.sign = sign;
++    if (rt >= 0) {
++        db |= c->st.dirty & (1u << rt);
++        kc |= 1u << rt;
++    }
++    if (rt2 >= 0) {
++        db |= c->st.dirty & (1u << rt2);
++        kc |= 1u << rt2;
++    }
++    if (rt >= 0) {
++        a.r1 = macl_wx(c, rt);
++    }
++    if (rt2 >= 0) {
++        a.r2 = macl_wx(c, rt2);
++    }
++    t = acc_probe(c, &a, kc, db, false, false, 0);
++    if (t) {
++        if (size == MO_64) {
++            x_rmx(c, 0x8b, 1, HR_RDX, HOSTMEM, 0);
++            if (a.r2 >= 0) {
++                x_mov_rr(c, 1, a.r2, HR_RDX);
++                x_shift_ri(c, sign ? XS_SAR : XS_SHR, 1, a.r2, 32);
++            }
++            if (a.r1 >= 0) {
++                if (sign) {
++                    x_movsx32(c, a.r1, HR_RDX);
++                } else {
++                    x_mov_rr(c, 0, a.r1, HR_RDX);
++                }
++            }
++        } else {
++            x_rmx(c, 0x8b, 1, a.r1 >= 0 ? a.r1 : HR_RDX, HOSTMEM, 0);
++            x_rmx(c, 0x8b, 1, a.r2 >= 0 ? a.r2 : HR_RDX, HOSTMEM, 8);
++        }
++    }
++    acc_end(c, t);
++}
++
++void macl_mem_stp(MaclCtx *c, int s1, int s2, MemOp mop, int memidx)
++{
++    MemAcc a;
++    MemStub *t;
++    int size = mop & MO_SIZE;
++
++    g_assert(size == MO_64 || size == MO_128);
++    g_assert(s1 != HR_RCX && s1 != HR_RAX && s2 != HR_RCX && s2 != HR_RAX);
++    acc_begin(c, &a, MK_STP, mop, memidx);
++    if (use_stub(c)) {
++        s1 = park_rdx(c, s1, SRC_SLOT0);
++        s2 = park_rdx(c, s2, SRC_SLOT1);
++    }
++    a.r1 = s1;
++    a.r2 = s2;
++    t = acc_probe(c, &a, 0, 0, true, false, 0);
++    if (t) {
++        fast_store(c, s1, size - 1, 0);
++        fast_store(c, s2, size - 1, 4 << (size - MO_64));
++    }
++    acc_end(c, t);
++}
++
++void macl_mem_ldv(MaclCtx *c, int xmm, MemOp mop, int memidx)
++{
++    MemAcc a;
++    MemStub *t;
++    int size = mop & MO_SIZE;
++
++    acc_begin(c, &a, MK_LDV, mop, memidx);
++    a.r1 = xmm;
++    t = acc_probe(c, &a, 0, 0, false, false, 0);
++    if (t) {
++        if (size < MO_32) {
++            x_rmx(c, size ? 0xb7 | X_0F : 0xb6 | X_0F, 0, HR_RDX, HOSTMEM, 0);
++            v_movd_x_r(c, xmm, HR_RDX);
++        } else {
++            x_leax(c, 1, HR_RCX, HR_RAX, HR_RCX, 0, 0);
++            if (size == MO_32) {
++                x_vex_rm(c, 1, 1, 0, 0, 0x6e, xmm, 0, HR_RCX, 0);        /* vmovd x, m32 */
++            } else if (size == MO_64) {
++                x_vex_rm(c, 2, 1, 0, 0, 0x7e, xmm, 0, HR_RCX, 0);        /* vmovq x, m64 */
++            } else {
++                x_vex_rm(c, 2, 1, 0, 0, 0x6f, xmm, 0, HR_RCX, 0);        /* vmovdqu x, m128 */
++            }
++        }
++    }
++    acc_end(c, t);
++}
++
++void macl_mem_stv(MaclCtx *c, int xmm, MemOp mop, int memidx)
++{
++    MemAcc a;
++    MemStub *t;
++    int size = mop & MO_SIZE;
++
++    acc_begin(c, &a, MK_STV, mop, memidx);
++    a.r1 = xmm;
++    t = acc_probe(c, &a, 0, 0, true, false, 0);
++    if (t) {
++        if (size < MO_32) {
++            x_vex_rr(c, 1, 1, 0, 0, 0x7e, xmm, 0, HR_RDX);                /* vmovd edx, x */
++            fast_store(c, HR_RDX, size, 0);
++        } else {
++            x_leax(c, 1, HR_RCX, HR_RAX, HR_RCX, 0, 0);
++            if (size == MO_32) {
++                x_vex_rm(c, 1, 1, 0, 0, 0x7e, xmm, 0, HR_RCX, 0);        /* vmovd m32, x */
++            } else if (size == MO_64) {
++                x_vex_rm(c, 1, 1, 0, 0, 0xd6, xmm, 0, HR_RCX, 0);        /* vmovq m64, x */
++            } else {
++                x_vex_rm(c, 2, 1, 0, 0, 0x7f, xmm, 0, HR_RCX, 0);        /* vmovdqu m128, x */
++            }
++        }
++    }
++    acc_end(c, t);
++}
++
++void macl_mem_host(MaclCtx *c, MemOp mop, int memidx)
++{
++    MemAcc a;
++    MemStub *t;
++
++    acc_begin(c, &a, MK_HOST, mop, memidx);
++    t = acc_probe(c, &a, 0, 0, true, true, (1u << memop_tlb_alignment_bits(mop, false)) - 1);
++    if (t) {
++        x_alu_rr(c, XA_ADD, 1, HR_RAX, HR_RCX);
++    }
++    acc_end(c, t);
++}
++
++#else /* CONFIG_USER_ONLY */
++
++void macl_mem_block_begin(MaclCtx *c) { }
++bool macl_mem_block_end(MaclCtx *c, int n_insns) { return true; }
++
++int macl_mem_index(MaclCtx *c, bool unpriv)
++{
++    return MMU_USER_IDX;
++}
++
++/* linux-user runs with TBI0: drop the tag byte without touching EFLAGS (BMI2).  RCX = guest_base. */
+ static void user_addr(MaclCtx *c)
+ {
+-    /* linux-user runs with TBI0: drop the tag byte without touching EFLAGS (BMI2) */
+     x_mov_ri(c, HR_RCX, 8);
+     x_vex_rr(c, 1, 2, 1, 0, 0xf7, HR_RAX, HR_RCX, HR_RAX);   /* shlx rax, rax, rcx */
+     x_vex_rr(c, 3, 2, 1, 0, 0xf7, HR_RAX, HR_RCX, HR_RAX);   /* shrx rax, rax, rcx */
+     x_mov_ri(c, HR_RCX, guest_base);
+ }
+-#endif
+ 
+-void macl_mem_load(MaclCtx *c, int rt, int size, bool sign, bool ext64)
++#define HOSTMEM HR_RCX, HR_RAX, 0
++
++static void u_load(MaclCtx *c, int dst, int size, bool sign, bool ext64, int disp)
+ {
+-    int dst;
+-#ifdef CONFIG_USER_ONLY
+     static const int zx[] = { 0xb6 | X_0F, 0xb7 | X_0F, 0x8b, 0x8b };
+     static const int sx[] = { 0xbe | X_0F, 0xbf | X_0F, 0x63, 0x8b };
+-    user_addr(c);
+-    dst = rt < 0 ? HR_RDX : macl_wx(c, rt);
+-    if (sign) {
+-        x_rmx(c, sx[size], ext64 || size == 3, dst, HR_RCX, HR_RAX, 0, 0);
+-    } else {
+-        x_rmx(c, zx[size], size == 3, dst, HR_RCX, HR_RAX, 0, 0);
+-    }
+-#else
+-    static void *const fn[] = { helper_ldub_mmu, helper_lduw_mmu, helper_ldul_mmu, helper_ldq_mmu };
+-    macl_slow_begin(c);
+-    clean_tbi(c);
+-    x_mov_rr(c, 1, HR_RSI, HR_RAX);
+-    x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-    x_mov_ri(c, HR_RDX, oi_for(c, size));
+-    x_e8(c, 0x48); x_e8(c, 0x8d); x_e8(c, 0x0d); x_e32(c, 0);     /* lea rcx, [rip] = retaddr */
+-    x_call_abs(c, fn[size]);
+-    macl_slow_end(c, -1);
+-    /* allocate the destination only now: slow_begin must not see it as dirty */
+-    dst = rt < 0 ? HR_RDX : macl_wx(c, rt);
+-    if (sign) {
+-        switch (size) {
+-        case 0: x_movsx8(c, ext64, dst, HR_RAX); break;
+-        case 1: x_movsx16(c, ext64, dst, HR_RAX); break;
+-        case 2: if (ext64) { x_movsx32(c, dst, HR_RAX); } else { x_mov_rr(c, 0, dst, HR_RAX); } break;
+-        default: x_mov_rr(c, 1, dst, HR_RAX); break;
++
++    if (sign && size < 3) {
++        if (size == 2 && !ext64) {
++            x_rmx(c, 0x8b, 0, dst, HOSTMEM, disp);
++        } else {
++            x_rmx(c, sx[size], ext64 || size == 2, dst, HOSTMEM, disp);
+         }
+     } else {
+-        x_mov_rr(c, 1, dst, HR_RAX);
++        x_rmx(c, zx[size], size == 3, dst, HOSTMEM, disp);
+     }
+-#endif
+ }
+ 
+-void macl_mem_store(MaclCtx *c, int src, int size)
++static void u_store(MaclCtx *c, int src, int size, int disp)
+ {
+-#ifdef CONFIG_USER_ONLY
+     static const int st[] = { 0x88 | X_B8, 0x89 | X_66, 0x89, 0x89 };
+-    g_assert(src != HR_RCX && src != HR_RAX);
++    static const int sti[] = { 0xc6, 0xc7 | X_66, 0xc7, 0xc7 };
++
++    if (src < 0) {
++        x_rmx(c, sti[size], size == 3, 0, HOSTMEM, disp);
++        if (size == 0) {
++            x_e8(c, 0);
++        } else if (size == 1) {
++            x_e8(c, 0); x_e8(c, 0);
++        } else {
++            x_e32(c, 0);
++        }
++        return;
++    }
++    x_rmx(c, st[size], size == 3, src, HOSTMEM, disp);
++}
++
++void macl_mem_ld(MaclCtx *c, int rt, MemOp mop, int memidx, bool ext64)
++{
++    macl_flags_clobber(c);
+     user_addr(c);
+-    x_rmx(c, st[size], size == 3, src, HR_RCX, HR_RAX, 0, 0);
+-#else
+-    static void *const fn[] = { helper_stb_mmu, helper_stw_mmu, helper_stl_mmu, helper_stq_mmu };
++    u_load(c, rt < 0 ? HR_RDX : macl_wx(c, rt), mop & MO_SIZE, mop & MO_SIGN, ext64, 0);
++}
++
++void macl_mem_st(MaclCtx *c, int src, MemOp mop, int memidx)
++{
+     g_assert(src != HR_RCX && src != HR_RAX);
+-    macl_slow_begin(c);
+-    clean_tbi(c);
+-    x_mov_rr(c, 1, HR_RDX, src);
+-    x_mov_rr(c, 1, HR_RSI, HR_RAX);
+-    x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-    x_mov_ri(c, HR_RCX, oi_for(c, size));
+-    x_e8(c, 0x4c); x_e8(c, 0x8d); x_e8(c, 0x05); x_e32(c, 0);     /* lea r8, [rip] = retaddr */
+-    x_call_abs(c, fn[size]);
+-    macl_slow_end(c, -1);
++    macl_flags_clobber(c);
++    user_addr(c);
++    u_store(c, src, mop & MO_SIZE, 0);
++}
++
++void macl_mem_ldp(MaclCtx *c, int rt, int rt2, MemOp mop, int memidx, bool sign)
++{
++    int size = mop & MO_SIZE, r1, r2;
++
++    if (rt >= 0 && rt == rt2) {
++        if (size == MO_64) {
++            rt2 = -1;
++        } else {
++            rt = -1;
++        }
++    }
++    macl_flags_clobber(c);
++    user_addr(c);
++    if (size == MO_64) {
++        x_rmx(c, 0x8b, 1, HR_RDX, HOSTMEM, 0);
++        if (rt2 >= 0) {
++            r2 = macl_wx(c, rt2);
++            x_mov_rr(c, 1, r2, HR_RDX);
++            x_shift_ri(c, sign ? XS_SAR : XS_SHR, 1, r2, 32);
++        }
++        if (rt >= 0) {
++            r1 = macl_wx(c, rt);
++            if (sign) {
++                x_movsx32(c, r1, HR_RDX);
++            } else {
++                x_mov_rr(c, 0, r1, HR_RDX);
++            }
++        }
++    } else {
++        x_rmx(c, 0x8b, 1, HR_RDX, HOSTMEM, 0);
++        if (rt2 >= 0) {
++            x_rmx(c, 0x8b, 1, macl_wx(c, rt2), HOSTMEM, 8);
++        } else {
++            x_rmx(c, 0x8b, 1, HR_RCX, HOSTMEM, 8);      /* access for the fault; result discarded */
++        }
++        if (rt >= 0) {
++            x_mov_rr(c, 1, macl_wx(c, rt), HR_RDX);
++        }
++    }
++}
++
++void macl_mem_stp(MaclCtx *c, int s1, int s2, MemOp mop, int memidx)
++{
++    int size = mop & MO_SIZE;
++
++    g_assert(s1 != HR_RCX && s1 != HR_RAX && s2 != HR_RCX && s2 != HR_RAX);
++    macl_flags_clobber(c);
++    user_addr(c);
++    u_store(c, s1, size - 1, 0);
++    u_store(c, s2, size - 1, 4 << (size - MO_64));
++}
++
++void macl_mem_ldv(MaclCtx *c, int xmm, MemOp mop, int memidx)
++{
++    int size = mop & MO_SIZE;
++
++    macl_flags_clobber(c);
++    user_addr(c);
++    if (size < MO_32) {
++        x_rmx(c, size ? 0xb7 | X_0F : 0xb6 | X_0F, 0, HR_RDX, HOSTMEM, 0);
++        v_movd_x_r(c, xmm, HR_RDX);
++        return;
++    }
++    x_leax(c, 1, HR_RCX, HR_RAX, HR_RCX, 0, 0);
++    if (size == MO_32) {
++        x_vex_rm(c, 1, 1, 0, 0, 0x6e, xmm, 0, HR_RCX, 0);
++    } else if (size == MO_64) {
++        x_vex_rm(c, 2, 1, 0, 0, 0x7e, xmm, 0, HR_RCX, 0);
++    } else {
++        x_vex_rm(c, 2, 1, 0, 0, 0x6f, xmm, 0, HR_RCX, 0);
++    }
++}
++
++void macl_mem_stv(MaclCtx *c, int xmm, MemOp mop, int memidx)
++{
++    int size = mop & MO_SIZE;
++
++    macl_flags_clobber(c);
++    user_addr(c);
++    if (size < MO_32) {
++        x_vex_rr(c, 1, 1, 0, 0, 0x7e, xmm, 0, HR_RDX);
++        u_store(c, HR_RDX, size, 0);
++        return;
++    }
++    x_leax(c, 1, HR_RCX, HR_RAX, HR_RCX, 0, 0);
++    if (size == MO_32) {
++        x_vex_rm(c, 1, 1, 0, 0, 0x7e, xmm, 0, HR_RCX, 0);
++    } else if (size == MO_64) {
++        x_vex_rm(c, 1, 1, 0, 0, 0xd6, xmm, 0, HR_RCX, 0);
++    } else {
++        x_vex_rm(c, 2, 1, 0, 0, 0x7f, xmm, 0, HR_RCX, 0);
++    }
++}
++
++void macl_mem_host(MaclCtx *c, MemOp mop, int memidx)
++{
++    macl_flags_clobber(c);
++    user_addr(c);
++    x_leax(c, 1, HR_RAX, HR_RAX, HR_RCX, 0, 0);
++}
++
++#endif /* CONFIG_USER_ONLY */
++
++/* the original two-entry interface */
++void macl_mem_load(MaclCtx *c, int rt, int size, bool sign, bool ext64)
++{
++    MemOp mop = size | (sign ? MO_SIGN : 0) | MO_LE;
++#ifndef CONFIG_USER_ONLY
++    mop |= MO_ALIGN | MO_ALIGN_TLB_ONLY | (c->dc.lse2 ? MO_ATOM_WITHIN16 : MO_ATOM_IFALIGN);
++#endif
++    macl_mem_ld(c, rt, mop, -1, ext64);
++}
++
++void macl_mem_store(MaclCtx *c, int src_hr, int size)
++{
++    MemOp mop = size | MO_LE;
++#ifndef CONFIG_USER_ONLY
++    mop |= MO_ALIGN | MO_ALIGN_TLB_ONLY | (c->dc.lse2 ? MO_ATOM_WITHIN16 : MO_ATOM_IFALIGN);
+ #endif
++    macl_mem_st(c, src_hr, mop, -1);
+ }
+-- 
+2.56.1
+

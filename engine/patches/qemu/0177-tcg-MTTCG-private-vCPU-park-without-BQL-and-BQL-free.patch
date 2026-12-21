@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:31:25 +0000
+Subject: [PATCH 177/225] tcg: MTTCG private vCPU park without BQL and BQL-free
+ drain of deferred work
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/tcg-accel-ops-mttcg.c | 138 ++++++++++++++++++++++++--------
+ cpu-common.c                    |  42 +++++++++-
+ include/hw/core/cpu.h           |   1 +
+ include/system/cpus.h           |   8 ++
+ include/system/wakestat.h       |   3 +
+ system/cpus.c                   | 133 +++++++++++++++++++++++++++++-
+ system/runstate.c               |   6 +-
+ util/qemu-timer.c               |   7 +-
+ 8 files changed, 298 insertions(+), 40 deletions(-)
+
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index 1198ec3..a279106 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -36,6 +36,7 @@
+ #include "tcg/startup.h"
+ #include "tcg-accel-ops.h"
+ #include "system/wakestat.h"
++#include "system/cpus.h"
+ #include "tcg-accel-ops-mttcg.h"
+ 
+ typedef struct MttcgForceRcuNotifier {
+@@ -87,51 +88,121 @@ static void *mttcg_cpu_thread_fn(void *arg)
+     cpu_thread_signal_created(cpu);
+     qemu_guest_random_seed_thread_part2(cpu->random_seed);
+ 
+-    do {
+-        WakeStatCPU *ws = wake_stat_for_idx(cpu->cpu_index);
++    if (!cpu_wake_ready(cpu)) {
++        /* vCPU beyond the private-wake table: keep the halt_cond loop */
++        do {
++            WakeStatCPU *ws = wake_stat_for_idx(cpu->cpu_index);
+ 
+-        qemu_process_cpu_events(cpu);
++            qemu_process_cpu_events(cpu);
+ 
+-        if (cpu_can_run(cpu)) {
+-            int excp;
++            if (cpu_can_run(cpu)) {
++                int excp;
+ 
+-            bql_unlock();
+-            if (unlikely(wake_stat_on)) {
+-                qatomic_inc(&ws->execs);
+-            }
+-            excp = tcg_cpu_exec(cpu);
+-            if (unlikely(wake_stat_on)) {
+-                if (excp == EXCP_INTERRUPT) {
+-                    qatomic_inc(&ws->ex_interrupt);
+-                } else {
+-                    qatomic_inc(&ws->ex_other);
++                bql_unlock();
++                if (unlikely(wake_stat_on)) {
++                    qatomic_inc(&ws->execs);
++                }
++                excp = tcg_cpu_exec(cpu);
++                if (unlikely(wake_stat_on)) {
++                    if (excp == EXCP_INTERRUPT) {
++                        qatomic_inc(&ws->ex_interrupt);
++                    } else {
++                        qatomic_inc(&ws->ex_other);
++                    }
++                }
++                bql_lock();
++                if (unlikely(wake_stat_on)) {
++                    qatomic_inc(&ws->mt_bql_lock);
++                }
++                switch (excp) {
++                case EXCP_DEBUG:
++                    cpu_handle_guest_debug(cpu);
++                    break;
++                case EXCP_HALTED:
++                    break;
++                case EXCP_ATOMIC:
++                    bql_unlock();
++                    cpu_exec_step_atomic(cpu);
++                    bql_lock();
++                default:
++                    break;
+                 }
+             }
++        } while (!cpu->unplug || cpu_can_run(cpu));
++
++        tcg_cpu_destroy(cpu);
++        bql_unlock();
++        rcu_remove_force_rcu_notifier(&force_rcu.notifier);
++        rcu_unregister_thread();
++        return NULL;
++    }
++
++    bql_unlock();
++    for (;;) {
++        WakeStatCPU *ws = wake_stat_for_idx(cpu->cpu_index);
++        int excp;
++        bool dying;
++
++        qatomic_set(&cpu->exit_request, false);
++        process_queued_cpu_work_nobql(cpu);
++
++        if (unlikely(qatomic_read(&cpu->stop)) || !cpu_work_list_empty(cpu)) {
+             bql_lock();
+             if (unlikely(wake_stat_on)) {
+                 qatomic_inc(&ws->mt_bql_lock);
++                if (qatomic_read(&cpu->stop)) {
++                    qatomic_inc(&ws->slow_stop);
++                }
++                if (!cpu_work_list_empty(cpu)) {
++                    qatomic_inc(&ws->slow_work);
++                }
+             }
+-            switch (excp) {
+-            case EXCP_DEBUG:
+-                cpu_handle_guest_debug(cpu);
+-                break;
+-            case EXCP_HALTED:
+-                /*
+-                 * Usually cpu->halted is set, but may have already been
+-                 * reset by another thread by the time we arrive here.
+-                 */
+-                break;
+-            case EXCP_ATOMIC:
+-                bql_unlock();
+-                cpu_exec_step_atomic(cpu);
+-                bql_lock();
+-            default:
+-                /* Ignore everything else? */
++            qemu_process_cpu_events_common(cpu);
++            dying = qatomic_read(&cpu->unplug) && !cpu_can_run(cpu);
++            bql_unlock();
++            if (dying) {
+                 break;
+             }
++            if (unlikely(qatomic_read(&cpu->stop)) ||
++                !cpu_work_list_empty(cpu)) {
++                continue;
++            }
++        } else if (unlikely(qatomic_read(&cpu->unplug)) && !cpu_can_run(cpu)) {
++            break;
++        }
++
++        if (mttcg_cpu_should_park(cpu)) {
++            mttcg_cpu_wake_park(cpu);
++            continue;
+         }
+-    } while (!cpu->unplug || cpu_can_run(cpu));
+ 
++        if (unlikely(wake_stat_on)) {
++            qatomic_inc(&ws->execs);
++        }
++        excp = tcg_cpu_exec(cpu);
++        if (unlikely(wake_stat_on)) {
++            if (excp == EXCP_INTERRUPT) {
++                qatomic_inc(&ws->ex_interrupt);
++            } else {
++                qatomic_inc(&ws->ex_other);
++            }
++        }
++        switch (excp) {
++        case EXCP_DEBUG:
++            bql_lock();
++            cpu_handle_guest_debug(cpu);
++            bql_unlock();
++            break;
++        case EXCP_HALTED:
++            break;
++        case EXCP_ATOMIC:
++            cpu_exec_step_atomic(cpu);
++            break;
++        default:
++            break;
++        }
++    }
++    bql_lock();
+     tcg_cpu_destroy(cpu);
+     bql_unlock();
+     rcu_remove_force_rcu_notifier(&force_rcu.notifier);
+@@ -150,6 +221,9 @@ void mttcg_start_vcpu_thread(CPUState *cpu)
+     snprintf(thread_name, VCPU_THREAD_NAME_SIZE, "CPU %d/TCG",
+              cpu->cpu_index);
+ 
++    if (!cpu_wake_legacy()) {
++        cpu_wake_init(cpu);
++    }
+     qemu_thread_create(cpu->thread, thread_name, mttcg_cpu_thread_fn,
+                        cpu, QEMU_THREAD_JOINABLE);
+ }
+diff --git a/cpu-common.c b/cpu-common.c
+index d5a2d6c..988cb6a 100644
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -23,6 +23,7 @@
+ #include "hw/core/cpu.h"
+ #include "qemu/lockable.h"
+ #include "trace/trace-root.h"
++#include "system/wakestat.h"
+ 
+ QemuMutex qemu_cpu_list_lock;
+ static QemuCond exclusive_cond;
+@@ -127,7 +128,7 @@ struct qemu_work_item {
+     QSIMPLEQ_ENTRY(qemu_work_item) node;
+     run_on_cpu_func func;
+     run_on_cpu_data data;
+-    bool free, exclusive, done;
++    bool free, exclusive, done, nobql;
+ };
+ 
+ static void queue_work_on_cpu_impl(CPUState *cpu, struct qemu_work_item *wi,
+@@ -166,6 +167,7 @@ void do_run_on_cpu(CPUState *cpu, run_on_cpu_func func, run_on_cpu_data data,
+     wi.done = false;
+     wi.free = false;
+     wi.exclusive = false;
++    wi.nobql = false;
+ 
+     queue_work_on_cpu(cpu, &wi);
+     while (!qatomic_load_acquire(&wi.done)) {
+@@ -197,10 +199,48 @@ void async_run_on_cpu_deferred(CPUState *cpu, run_on_cpu_func func,
+     wi->func = func;
+     wi->data = data;
+     wi->free = true;
++    wi->nobql = true;
+ 
+     queue_work_on_cpu_impl(cpu, wi, false);
+ }
+ 
++/*
++ * Drain queued work items that run on the vCPU itself without the BQL.
++ * Stops at the first item that needs the BQL so work-list order is kept.
++ */
++void process_queued_cpu_work_nobql(CPUState *cpu)
++{
++    for (;;) {
++        struct qemu_work_item *wi;
++
++        if (QSIMPLEQ_EMPTY_ATOMIC(&cpu->work_list)) {
++            return;
++        }
++        qemu_mutex_lock(&cpu->work_mutex);
++        wi = QSIMPLEQ_FIRST(&cpu->work_list);
++        if (wi && wi->nobql) {
++            QSIMPLEQ_REMOVE_HEAD(&cpu->work_list, node);
++        } else {
++            wi = NULL;
++        }
++        qemu_mutex_unlock(&cpu->work_mutex);
++        if (!wi) {
++            return;
++        }
++        extern bool wake_stat_on;
++        extern WakeStatCPU wake_stat_cpu[64];
++        if (unlikely(wake_stat_on) && cpu->cpu_index < 64) {
++            qatomic_inc(&wake_stat_cpu[cpu->cpu_index].nobql_items);
++        }
++        wi->func(cpu, wi->data);
++        if (wi->free) {
++            g_free(wi);
++        } else {
++            qatomic_store_release(&wi->done, true);
++        }
++    }
++}
++
+ /* Wait for pending exclusive operations to complete.  The CPU list lock
+    must be held.  */
+ static inline void exclusive_idle(void)
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index a35dd20..87117c4 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -514,6 +514,7 @@ struct CPUState {
+     int thread_id;
+     bool running, has_waiter;
+     struct QemuCond *halt_cond;
++    void *wake;                    /* MTTCG private park state (system/cpus.c) */
+     bool thread_kicked;
+     bool created;
+     bool stop;
+diff --git a/include/system/cpus.h b/include/system/cpus.h
+index bf36b82..b0127cf 100644
+--- a/include/system/cpus.h
++++ b/include/system/cpus.h
+@@ -33,6 +33,14 @@ void cpu_stop_current(void);
+ /* Unblock cpu */
+ void qemu_cpu_kick_self(void);
+ 
++/* MTTCG private park state (system/cpus.c) */
++bool cpu_wake_init(CPUState *cpu);
++bool cpu_wake_ready(CPUState *cpu);
++bool cpu_wake_legacy(void);
++bool mttcg_cpu_should_park(CPUState *cpu);
++void mttcg_cpu_wake_park(CPUState *cpu);
++void process_queued_cpu_work_nobql(CPUState *cpu);
++
+ bool cpus_are_resettable(void);
+ 
+ void cpu_synchronize_all_states(void);
+diff --git a/include/system/wakestat.h b/include/system/wakestat.h
+index 25ebcc8..dac8239 100644
+--- a/include/system/wakestat.h
++++ b/include/system/wakestat.h
+@@ -24,6 +24,9 @@ typedef struct WakeStatCPU {
+     uint64_t ex_interrupt;
+     uint64_t ex_other;
+     uint64_t mt_bql_lock;
++    uint64_t slow_stop;
++    uint64_t slow_work;
++    uint64_t nobql_items;
+     uint64_t parked;
+ } WakeStatCPU;
+ 
+diff --git a/system/cpus.c b/system/cpus.c
+index ddeef91..192c5e0 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -367,6 +367,133 @@ static void qemu_init_sigbus(void)
+ 
+ static QemuThread io_thread;
+ 
++/*
++ * MTTCG private park state: an idle vCPU waits on its own mutex/condition
++ * instead of cpu->halt_cond with the BQL, so a kick wakes it without making
++ * it (and the kicker) pay a BQL handoff, and deferred work (which does not
++ * need the vCPU to run yet) does not wake it at all.
++ */
++typedef struct CPUWakeState {
++    QemuMutex lock;
++    QemuCond cond;
++    bool parked;                 /* protected by lock */
++} CPUWakeState;
++
++static inline CPUWakeState *cpu_wake_state(CPUState *cpu)
++{
++    return cpu->wake;
++}
++
++bool cpu_wake_init(CPUState *cpu)
++{
++    CPUWakeState *s;
++
++    if (cpu->wake) {
++        return true;
++    }
++    s = g_new0(CPUWakeState, 1);
++    qemu_mutex_init(&s->lock);
++    qemu_cond_init(&s->cond);
++    cpu->wake = s;
++    return true;
++}
++
++bool cpu_wake_ready(CPUState *cpu)
++{
++    return cpu->wake != NULL;
++}
++
++/* Measurement/debug knob: QEMU_MTTCG_LEGACY=1 runs the old BQL park loop. */
++bool cpu_wake_legacy(void)
++{
++    static int on = -1;
++    if (unlikely(qatomic_read(&on) < 0)) {
++        const char *e = getenv("QEMU_MTTCG_LEGACY");
++        qatomic_set(&on, e && *e == '1');
++    }
++    return qatomic_read(&on);
++}
++
++static bool cpu_defer_enabled(void)
++{
++    static int on = -1;
++    if (unlikely(qatomic_read(&on) < 0)) {
++        const char *e = getenv("QEMU_MTTCG_DEFER");
++        qatomic_set(&on, !(e && *e == '0'));
++    }
++    return qatomic_read(&on);
++}
++
++static void cpu_wake_kick(CPUState *cpu)
++{
++    CPUWakeState *s = cpu_wake_state(cpu);
++
++    if (!s) {
++        return;
++    }
++    qemu_mutex_lock(&s->lock);
++    if (s->parked) {
++        qemu_cond_signal(&s->cond);
++    }
++    qemu_mutex_unlock(&s->lock);
++}
++
++/*
++ * Stay parked while there is nothing for this vCPU to do.  Called without the
++ * BQL; predicate state is written by the kicker before it takes s->lock and
++ * wakes a parked vCPU, so a kick racing with entry is never lost.
++ */
++bool mttcg_cpu_should_park(CPUState *cpu)
++{
++    if (qatomic_read(&cpu->stop) || qatomic_read(&cpu->unplug) ||
++        !cpu_work_list_empty(cpu)) {
++        return false;
++    }
++    if (qatomic_read(&cpu->stopped) || !runstate_is_running()) {
++        return true;
++    }
++    return qatomic_read(&cpu->halted) && !cpu_has_work(cpu);
++}
++
++void mttcg_cpu_wake_park(CPUState *cpu)
++{
++    CPUWakeState *s = cpu_wake_state(cpu);
++    WakeStatCPU *ws = wake_stat_for_idx(cpu->cpu_index);
++    bool slept = false;
++
++    assert(s);
++    for (;;) {
++        if (!mttcg_cpu_should_park(cpu)) {
++            break;
++        }
++        if (!slept) {
++            slept = true;
++            qemu_plugin_vcpu_idle_cb(cpu);
++        }
++        qemu_mutex_lock(&s->lock);
++        s->parked = true;
++        if (!mttcg_cpu_should_park(cpu)) {
++            s->parked = false;
++            qemu_mutex_unlock(&s->lock);
++            break;
++        }
++        if (unlikely(wake_stat_on)) {
++            qatomic_inc(&ws->wait_enter);
++            qatomic_set(&ws->parked, 1);
++        }
++        qemu_cond_wait(&s->cond, &s->lock);
++        if (unlikely(wake_stat_on)) {
++            qatomic_set(&ws->parked, 0);
++            qatomic_inc(&ws->wait_wake);
++        }
++        s->parked = false;
++        qemu_mutex_unlock(&s->lock);
++    }
++    if (slept) {
++        qemu_plugin_vcpu_resume_cb(cpu);
++    }
++}
++
+ /* cpu creation */
+ static QemuCond qemu_cpu_cond;
+ /* system init */
+@@ -465,12 +592,13 @@ void qemu_cpu_kick(CPUState *cpu)
+             qatomic_inc(&ws->kick_awake);
+         }
+     }
+-    qemu_cond_broadcast(cpu->halt_cond);
+     if (cpus_accel->kick_vcpu_thread) {
+         cpus_accel->kick_vcpu_thread(cpu);
+     } else { /* default */
+         cpus_kick_thread(cpu);
+     }
++    cpu_wake_kick(cpu);
++    qemu_cond_broadcast(cpu->halt_cond);
+ }
+ 
+ /*
+@@ -484,7 +612,8 @@ void qemu_cpu_kick(CPUState *cpu)
+  */
+ void cpu_exit_deferred(CPUState *cpu)
+ {
+-    if (!tcg_enabled() || !qemu_tcg_mttcg_enabled()) {
++    if (!tcg_enabled() || !qemu_tcg_mttcg_enabled() ||
++        !cpu_defer_enabled()) {
+         cpu_exit(cpu);
+         return;
+     }
+diff --git a/system/runstate.c b/system/runstate.c
+index b83f02f..6de35fd 100644
+--- a/system/runstate.c
++++ b/system/runstate.c
+@@ -197,7 +197,7 @@ static bool runstate_valid_transitions[RUN_STATE__MAX][RUN_STATE__MAX];
+ 
+ bool runstate_check(RunState state)
+ {
+-    return current_run_state == state;
++    return qatomic_read(&current_run_state) == state;
+ }
+ 
+ static void transitions_set_valid(const RunStateTransition *rst)
+@@ -250,12 +250,12 @@ void runstate_set(RunState new_state)
+         abort();
+     }
+ 
+-    current_run_state = new_state;
++    qatomic_set(&current_run_state, new_state);
+ }
+ 
+ RunState runstate_get(void)
+ {
+-    return current_run_state;
++    return qatomic_read(&current_run_state);
+ }
+ 
+ bool runstate_is_running(void)
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 0a2b39f..9bb501a 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -808,7 +808,7 @@ void wake_stat_maybe_print(bool force)
+         fprintf(stderr,
+                 "WAKESTAT cpu%d: exec=%llu ex_int=%llu ex_other=%llu bql=%llu "
+                 "kick=%llu(parked=%llu awake=%llu) irq=%llu(skip=%llu halted=%llu running=%llu) "
+-                "wait=%llu wake=%llu\n",
++                "wait=%llu wake=%llu slow_stop=%llu slow_work=%llu nobql=%llu\n",
+                 i,
+                 (unsigned long long)WS_DELTA(n->execs, o->execs),
+                 (unsigned long long)WS_DELTA(n->ex_interrupt, o->ex_interrupt),
+@@ -822,7 +822,10 @@ void wake_stat_maybe_print(bool force)
+                 (unsigned long long)WS_DELTA(n->irq_halted, o->irq_halted),
+                 (unsigned long long)WS_DELTA(n->irq_running, o->irq_running),
+                 (unsigned long long)WS_DELTA(n->wait_enter, o->wait_enter),
+-                (unsigned long long)WS_DELTA(n->wait_wake, o->wait_wake));
++                (unsigned long long)WS_DELTA(n->wait_wake, o->wait_wake),
++                (unsigned long long)WS_DELTA(n->slow_stop, o->slow_stop),
++                (unsigned long long)WS_DELTA(n->slow_work, o->slow_work),
++                (unsigned long long)WS_DELTA(n->nobql_items, o->nobql_items));
+     }
+     wake_stat_prev = cur;
+     memcpy(wake_stat_prev_cpu, wake_stat_cpu, sizeof(wake_stat_prev_cpu));
+-- 
+2.56.1
+

@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:26:30 +0000
+Subject: [PATCH 197/225] core: macl.h: declare macl_pac_aut (a64-pac.c) for
+ the sys and branch AUT forms
+
+One shared inline AUT* under QEMU_PAUTH_FAST so PAC hints (a64-sys.c) and
+RETAA/BRAA/BLRAA (a64-branch.c) need no env sync on the identity path.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl.h b/target/arm/tcg/macl/macl.h
+index e86ebfa..f9547dd 100644
+--- a/target/arm/tcg/macl/macl.h
++++ b/target/arm/tcg/macl/macl.h
+@@ -149,6 +149,8 @@ bool macl_tr_fp(MaclCtx *c);      /* a64-fp.c     */
+ bool macl_tr_simd(MaclCtx *c);    /* a64-simd.c   */
+ bool macl_tr_sys(MaclCtx *c);     /* a64-sys.c    */
+ bool macl_tr_pac(MaclCtx *c);     /* a64-pac.c: PACIA..XPACD (0xdac1xxxx) */
++/* a64-pac.c: AUT* under QEMU_PAUTH_FAST on host reg hv (RAX, or guest gd's cache reg); mod -1 = zero */
++void macl_pac_aut(MaclCtx *c, int hv, int gd, int mod, const void *fn);
+ bool macl_tr_simd_ldst(MaclCtx *c);  /* a64-simd.c: LD1..ST4 structure forms */
+ bool macl_tr_simd_fp(MaclCtx *c); /* a64-simd-fp.c: tried when macl_tr_simd declines */
+ void macl_dispatch_init(void);    /* macl-dispatch.c */
+-- 
+2.56.1
+

@@ -1,0 +1,702 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:22:45 +0000
+Subject: [PATCH 061/225] hle: add native adapters and call-out TB emitter for
+ listed guest routines
+
+a64-hle.c implements the QEMU_MACL_HLE=<file> seam: a translation-time table
+of guest routine entry addresses, a call-out TB that materialises state to
+env, calls macl_hle_dispatch() and exits indirectly to guest x30, plus the
+libc/zlib adapters over user-mode direct addressing and system-mode
+probe_access/softmmu helpers.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-hle.c  | 653 +++++++++++++++++++++++++++++++++
+ target/arm/tcg/macl/macl-hle.h |  14 +
+ 2 files changed, 667 insertions(+)
+ create mode 100644 target/arm/tcg/macl/a64-hle.c
+ create mode 100644 target/arm/tcg/macl/macl-hle.h
+
+diff --git a/target/arm/tcg/macl/a64-hle.c b/target/arm/tcg/macl/a64-hle.c
+new file mode 100644
+index 0000000..6c8396b
+--- /dev/null
++++ b/target/arm/tcg/macl/a64-hle.c
+@@ -0,0 +1,653 @@
++/*
++ * MACL engine: host-level emulation of hot guest library routines (seam: hle, hle).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * A TB whose start pc is listed in QEMU_MACL_HLE=<file> becomes a call-out TB: the full guest
++ * state is materialised to env (macl_slow_begin), a C adapter runs the native implementation
++ * (host libc string/memory routines, zlib crc32/adler32) on the guest addresses through the
++ * accessors below, writes x0, and the block exits indirectly to env->xregs[30] exactly like the
++ * routine's own RET.  Only AAPCS leaf routines are supported: x1-x18 and NZCV are left untouched
++ * (UNKNOWN after a call under AAPCS, so leaving them alone is sound); x19-x29, SP, FPCR/FPSR and
++ * all V registers are preserved.  Off by default; QEMU_MACL_HLE unset changes nothing.
++ * Contract: engine/spec/hle.md.
++ */
++#include "macl.h"
++#include "macl-hle.h"
++#include <zlib.h>
++#ifdef CONFIG_USER_ONLY
++#include "user/guest-base.h"
++#else
++#include "accel/tcg/probe.h"
++#include "tcg/tcg-ldst.h"
++#endif
++
++typedef struct HleCtx {
++    CPUARMState *env;
++    uint32_t meta;          /* system mode: core mmu index; user mode: dc->tbid */
++    uintptr_t ra;           /* host address inside the call-out TB, for fault unwinding */
++} HleCtx;
++
++typedef uint64_t (*HleFn)(CPUARMState *env, HleCtx *m);
++typedef struct HleImpl {
++    const char *name;
++    HleFn fn;
++} HleImpl;
++
++static uint64_t hle_memcpy(CPUARMState *env, HleCtx *m);
++static uint64_t hle_memmove(CPUARMState *env, HleCtx *m);
++static uint64_t hle_memset(CPUARMState *env, HleCtx *m);
++static uint64_t hle_bzero(CPUARMState *env, HleCtx *m);
++static uint64_t hle_memcmp(CPUARMState *env, HleCtx *m);
++static uint64_t hle_strlen(CPUARMState *env, HleCtx *m);
++static uint64_t hle_strnlen(CPUARMState *env, HleCtx *m);
++static uint64_t hle_strcmp(CPUARMState *env, HleCtx *m);
++static uint64_t hle_strncmp(CPUARMState *env, HleCtx *m);
++static uint64_t hle_memchr(CPUARMState *env, HleCtx *m);
++static uint64_t hle_strchr(CPUARMState *env, HleCtx *m);
++static uint64_t hle_strrchr(CPUARMState *env, HleCtx *m);
++static uint64_t hle_crc32(CPUARMState *env, HleCtx *m);
++static uint64_t hle_adler32(CPUARMState *env, HleCtx *m);
++
++#define HLE(n) { #n, hle_##n },
++static const HleImpl hle_impls[] = {
++    HLE(memcpy) HLE(memmove) HLE(memset) HLE(bzero) HLE(memcmp)
++    HLE(strlen) HLE(strnlen) HLE(strcmp) HLE(strncmp)
++    HLE(memchr) HLE(strchr) HLE(strrchr) HLE(crc32) HLE(adler32)
++};
++#undef HLE
++
++typedef struct HleEnt {
++    uint64_t addr;
++    const HleImpl *impl;
++} HleEnt;
++
++static HleEnt *hle_tab;
++static int hle_n;
++static bool hle_parsed;
++
++static void hle_parse(void)
++{
++    const char *path = getenv("QEMU_MACL_HLE");
++    FILE *f;
++    char line[512];
++    int cap = 0;
++
++    hle_parsed = true;
++    if (!path || !*path) {
++        return;
++    }
++    f = fopen(path, "r");
++    if (!f) {
++        fprintf(stderr, "MACL HLE: cannot open %s\n", path);
++        return;
++    }
++    while (fgets(line, sizeof(line), f)) {
++        char *p = line, *end, *name;
++        uint64_t addr;
++        int i;
++
++        while (*p == ' ' || *p == '\t') {
++            p++;
++        }
++        if (*p == '#' || *p == '\n' || *p == '\r' || *p == 0) {
++            continue;
++        }
++        addr = strtoull(p, &end, 16);
++        if (end == p) {
++            continue;
++        }
++        p = end;
++        while (*p == ' ' || *p == '\t') {
++            p++;
++        }
++        name = p;
++        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '#') {
++            p++;
++        }
++        *p = 0;
++        if (!*name) {
++            continue;
++        }
++        for (i = 0; i < ARRAY_SIZE(hle_impls); i++) {
++            if (!strcmp(name, hle_impls[i].name)) {
++                break;
++            }
++        }
++        if (i == ARRAY_SIZE(hle_impls)) {
++            fprintf(stderr, "MACL HLE: no implementation for '%s' at 0x%" PRIx64 ", skipping\n",
++                    name, addr);
++            continue;
++        }
++        if (hle_n == cap) {
++            cap = cap ? cap * 2 : 64;
++            hle_tab = g_renew(HleEnt, hle_tab, cap);
++        }
++        hle_tab[hle_n].addr = addr;
++        hle_tab[hle_n].impl = &hle_impls[i];
++        hle_n++;
++    }
++    fclose(f);
++    if (hle_n) {
++        fprintf(stderr, "MACL HLE: %d routine addresses from %s\n", hle_n, path);
++    }
++}
++
++static const HleImpl *hle_lookup(uint64_t addr)
++{
++    if (!hle_parsed) {
++        hle_parse();
++    }
++    for (int i = 0; i < hle_n; i++) {
++        if (hle_tab[i].addr == addr) {
++            return hle_tab[i].impl;
++        }
++    }
++    return NULL;
++}
++
++/* ------------------------------------------------------------ accessors */
++
++#ifdef CONFIG_USER_ONLY
++
++/*
++ * Address cleaning exactly as the tier's user-mode TBI path (clean_tbi in macl-mem.c):
++ * tbi 0 = tag ignored, 1 = sign bit 55 only when positive, 2 = only when negative,
++ * 3 = always sign-extend bit 55.
++ */
++static inline uint64_t hle_clean_tbi(uint64_t a, int tbi)
++{
++    uint64_t s = (a & (1ull << 55)) ? (a | 0xff00000000000000ull) : (a & 0x00ffffffffffffffull);
++
++    switch (tbi) {
++    case 0: return a;
++    case 1: return a & s;
++    case 2: return a | s;
++    default: return s;
++    }
++}
++
++static inline void *hle_host(HleCtx *m, uint64_t ga)
++{
++    return (void *)(uintptr_t)(guest_base + hle_clean_tbi(ga, m->meta));
++}
++
++/* User mode: any range is directly addressable; one run covers the whole request. */
++static inline void *hle_map(HleCtx *m, uint64_t ga, uint64_t n, bool write, uint64_t *len)
++{
++    *len = n;
++    return hle_host(m, ga);
++}
++
++static inline uint8_t hle_ld8(HleCtx *m, uint64_t ga)
++{
++    return *(const uint8_t *)hle_host(m, ga);
++}
++
++static inline void hle_st8(HleCtx *m, uint64_t ga, uint8_t v)
++{
++    *(uint8_t *)hle_host(m, ga) = v;
++}
++
++#else /* !CONFIG_USER_ONLY */
++
++static inline uint64_t hle_page_left(uint64_t ga, uint64_t n)
++{
++    uint64_t left = TARGET_PAGE_SIZE - (ga & ~TARGET_PAGE_MASK);
++    return n < left ? n : left;
++}
++
++/* System mode: probe one page run; NULL means MMIO / slow page, caller uses the helpers. */
++static inline void *hle_map(HleCtx *m, uint64_t ga, uint64_t n, bool write, uint64_t *len)
++{
++    uint64_t l = hle_page_left(ga, n);
++
++    *len = l;
++    return probe_access(m->env, ga, l, write ? MMU_DATA_STORE : MMU_DATA_LOAD,
++                        m->meta, m->ra);
++}
++
++static inline uint8_t hle_ld8(HleCtx *m, uint64_t ga)
++{
++    return (uint8_t)helper_ldub_mmu(m->env, ga, make_memop_idx(MO_UB | MO_LE, m->meta),
++                                    m->ra);
++}
++
++static inline void hle_st8(HleCtx *m, uint64_t ga, uint8_t v)
++{
++    helper_stb_mmu(m->env, ga, v, make_memop_idx(MO_UB | MO_LE, m->meta), m->ra);
++}
++
++#endif /* !CONFIG_USER_ONLY */
++
++/* ----------------------------------------------------------- adaptations */
++
++/* Comparisons: AArch64 C code leaves an int in w0, i.e. zero-extended in x0. */
++static inline uint64_t hle_int_return(int r)
++{
++    return (uint64_t)(uint32_t)r;
++}
++
++static uint64_t hle_copy(CPUARMState *env, HleCtx *m, bool move)
++{
++    uint64_t d = env->xregs[0], s = env->xregs[1], n = env->xregs[2];
++
++#ifdef CONFIG_USER_ONLY
++    if (move) {
++        memmove(hle_host(m, d), hle_host(m, s), n);
++    } else {
++        memcpy(hle_host(m, d), hle_host(m, s), n);
++    }
++    return d;
++#else
++    bool backward = move && d > s && (d - s) < n;
++    uint64_t pos = backward ? n : 0;
++
++    while (backward ? pos > 0 : pos < n) {
++        uint64_t rem = backward ? pos : n - pos;
++        uint64_t da = d + (backward ? pos - rem : pos);
++        uint64_t sa = s + (backward ? pos - rem : pos);
++        uint64_t dl, sl, chunk;
++        void *dh;
++        const void *sh;
++
++        if (backward) {
++            uint64_t de = da + rem - 1, se = sa + rem - 1;
++            uint64_t avail_d = (de & ~TARGET_PAGE_MASK) + 1;
++            uint64_t avail_s = (se & ~TARGET_PAGE_MASK) + 1;
++            chunk = rem;
++            if (avail_d < chunk) chunk = avail_d;
++            if (avail_s < chunk) chunk = avail_s;
++            dh = hle_map(m, da + rem - chunk, chunk, true, &dl);
++            sh = hle_map(m, sa + rem - chunk, chunk, false, &sl);
++        } else {
++            dh = hle_map(m, da, rem, true, &dl);
++            sh = hle_map(m, sa, rem, false, &sl);
++            chunk = dl < sl ? dl : sl;
++        }
++        if (dh && sh) {
++            if (move) {
++                memmove(dh, sh, chunk);
++            } else {
++                memcpy(dh, sh, chunk);
++            }
++        } else if (!backward) {
++            for (uint64_t i = 0; i < chunk; i++) {
++                hle_st8(m, da + i, hle_ld8(m, sa + i));
++            }
++        } else {
++            for (uint64_t i = chunk; i > 0; i--) {
++                hle_st8(m, da + rem - chunk + i - 1, hle_ld8(m, sa + rem - chunk + i - 1));
++            }
++        }
++        pos = backward ? pos - chunk : pos + chunk;
++    }
++    return d;
++#endif
++}
++
++static uint64_t hle_memcpy(CPUARMState *env, HleCtx *m)
++{
++    return hle_copy(env, m, false);
++}
++
++static uint64_t hle_memmove(CPUARMState *env, HleCtx *m)
++{
++    return hle_copy(env, m, true);
++}
++
++static uint64_t hle_memset_run(HleCtx *m, uint64_t d, uint64_t n, int c)
++{
++    uint64_t done = 0;
++
++    while (done < n) {
++        uint64_t len;
++        void *h = hle_map(m, d + done, n - done, true, &len);
++
++        if (h) {
++            memset(h, c, len);
++        } else {
++            for (uint64_t i = 0; i < len; i++) {
++                hle_st8(m, d + done + i, (uint8_t)c);
++            }
++        }
++        done += len;
++    }
++    return d;
++}
++
++static uint64_t hle_memset(CPUARMState *env, HleCtx *m)
++{
++    return hle_memset_run(m, env->xregs[0], env->xregs[2], (int)env->xregs[1]);
++}
++
++static uint64_t hle_bzero(CPUARMState *env, HleCtx *m)
++{
++    /* void: leave x0 as it was on entry (unspecified by the ABI) */
++    hle_memset_run(m, env->xregs[0], env->xregs[1], 0);
++    return env->xregs[0];
++}
++
++static uint64_t hle_memcmp(CPUARMState *env, HleCtx *m)
++{
++    uint64_t a = env->xregs[0], b = env->xregs[1], n = env->xregs[2];
++    uint64_t off = 0;
++    int r = 0;
++
++    while (off < n && !r) {
++        uint64_t alen, blen, len;
++        const void *ah, *bh;
++
++#ifdef CONFIG_USER_ONLY
++        return hle_int_return(memcmp(hle_host(m, a), hle_host(m, b), n));
++#else
++        ah = hle_map(m, a + off, n - off, false, &alen);
++        bh = hle_map(m, b + off, n - off, false, &blen);
++        if (ah && bh) {
++            len = alen < blen ? alen : blen;
++            r = memcmp(ah, bh, len);
++        } else {
++            len = alen < blen ? alen : blen;
++            for (uint64_t i = 0; i < len; i++) {
++                int x = hle_ld8(m, a + off + i), y = hle_ld8(m, b + off + i);
++                if (x != y) {
++                    r = x - y;
++                    break;
++                }
++            }
++        }
++        off += len;
++#endif
++    }
++    return hle_int_return(r);
++}
++
++static uint64_t hle_strlen(CPUARMState *env, HleCtx *m)
++{
++    uint64_t s = env->xregs[0], off = 0;
++
++#ifdef CONFIG_USER_ONLY
++    return strlen(hle_host(m, s));
++#else
++    for (;;) {
++        uint64_t len;
++        const char *h = hle_map(m, s + off, TARGET_PAGE_SIZE, false, &len);
++
++        if (h) {
++            const char *z = memchr(h, 0, len);
++            if (z) {
++                return off + (uint64_t)(z - h);
++            }
++        } else {
++            for (uint64_t i = 0; i < len; i++) {
++                if (!hle_ld8(m, s + off + i)) {
++                    return off + i;
++                }
++            }
++        }
++        off += len;
++    }
++#endif
++}
++
++static uint64_t hle_strnlen(CPUARMState *env, HleCtx *m)
++{
++    uint64_t s = env->xregs[0], max = env->xregs[1], off = 0;
++
++#ifdef CONFIG_USER_ONLY
++    return strnlen(hle_host(m, s), max);
++#else
++    while (off < max) {
++        uint64_t len;
++        const char *h = hle_map(m, s + off, max - off, false, &len);
++
++        if (h) {
++            const char *z = memchr(h, 0, len);
++            if (z) {
++                return off + (uint64_t)(z - h);
++            }
++        } else {
++            for (uint64_t i = 0; i < len; i++) {
++                if (!hle_ld8(m, s + off + i)) {
++                    return off + i;
++                }
++            }
++        }
++        off += len;
++    }
++    return max;
++#endif
++}
++
++static uint64_t hle_strcmp_common(CPUARMState *env, HleCtx *m, bool limited)
++{
++    uint64_t a = env->xregs[0], b = env->xregs[1], max = limited ? env->xregs[2] : 0;
++    uint64_t off = 0;
++
++#ifdef CONFIG_USER_ONLY
++    return hle_int_return(limited ? strncmp(hle_host(m, a), hle_host(m, b), max)
++                                  : strcmp(hle_host(m, a), hle_host(m, b)));
++#else
++    while (!limited || off < max) {
++        uint64_t rem = limited ? max - off : TARGET_PAGE_SIZE;
++        uint64_t alen, blen, len;
++        const uint8_t *ah = hle_map(m, a + off, rem, false, &alen);
++        const uint8_t *bh = hle_map(m, b + off, rem, false, &blen);
++
++        if (ah && bh) {
++            len = alen < blen ? alen : blen;
++            for (uint64_t i = 0; i < len; i++) {
++                int x = ah[i], y = bh[i];
++                if (x != y) {
++                    return hle_int_return(x - y);
++                }
++                if (!x) {
++                    return 0;
++                }
++            }
++            off += len;
++        } else {
++            len = alen < blen ? alen : blen;
++            for (uint64_t i = 0; i < len; i++) {
++                int x = hle_ld8(m, a + off + i), y = hle_ld8(m, b + off + i);
++                if (x != y) {
++                    return hle_int_return(x - y);
++                }
++                if (!x) {
++                    return 0;
++                }
++            }
++            off += len;
++        }
++    }
++    return 0;
++#endif
++}
++
++static uint64_t hle_strcmp(CPUARMState *env, HleCtx *m)
++{
++    return hle_strcmp_common(env, m, false);
++}
++
++static uint64_t hle_strncmp(CPUARMState *env, HleCtx *m)
++{
++    return hle_strcmp_common(env, m, true);
++}
++
++static uint64_t hle_memchr(CPUARMState *env, HleCtx *m)
++{
++    uint64_t s = env->xregs[0], n = env->xregs[2], off = 0;
++    int c = (int)env->xregs[1];
++
++#ifdef CONFIG_USER_ONLY
++    const char *h = hle_host(m, s);
++    const char *z = memchr(h, c, n);
++    return z ? s + (uint64_t)(z - h) : 0;
++#else
++    while (off < n) {
++        uint64_t len;
++        const char *h = hle_map(m, s + off, n - off, false, &len);
++
++        if (h) {
++            const char *z = memchr(h, c, len);
++            if (z) {
++                return s + off + (uint64_t)(z - h);
++            }
++        } else {
++            for (uint64_t i = 0; i < len; i++) {
++                if (hle_ld8(m, s + off + i) == (uint8_t)c) {
++                    return s + off + i;
++                }
++            }
++        }
++        off += len;
++    }
++    return 0;
++#endif
++}
++
++static uint64_t hle_strchr(CPUARMState *env, HleCtx *m)
++{
++    uint64_t s = env->xregs[0], off = 0;
++    int c = (int)env->xregs[1];
++
++#ifdef CONFIG_USER_ONLY
++    const char *h = hle_host(m, s);
++    const char *z = strchr(h, c);
++    return z ? s + (uint64_t)(z - h) : 0;
++#else
++    for (;;) {
++        uint64_t len;
++        const char *h = hle_map(m, s + off, TARGET_PAGE_SIZE, false, &len);
++
++        if (h) {
++            for (uint64_t i = 0; i < len; i++) {
++                if ((uint8_t)h[i] == (uint8_t)c) {
++                    return s + off + i;
++                }
++                if (!h[i]) {
++                    return 0;
++                }
++            }
++        } else {
++            for (uint64_t i = 0; i < len; i++) {
++                uint8_t x = hle_ld8(m, s + off + i);
++                if (x == (uint8_t)c) {
++                    return s + off + i;
++                }
++                if (!x) {
++                    return 0;
++                }
++            }
++        }
++        off += len;
++    }
++#endif
++}
++
++static uint64_t hle_strrchr(CPUARMState *env, HleCtx *m)
++{
++    uint64_t s = env->xregs[0];
++    int c = (int)env->xregs[1];
++
++#ifdef CONFIG_USER_ONLY
++    const char *h = hle_host(m, s);
++    const char *z = strrchr(h, c);
++    return z ? s + (uint64_t)(z - h) : 0;
++#else
++    uint64_t len = hle_strlen(env, m);
++
++    for (uint64_t i = len + 1; i > 0; i--) {
++        if (hle_ld8(m, s + i - 1) == (uint8_t)c) {
++            return s + i - 1;
++        }
++    }
++    return 0;
++#endif
++}
++
++static uint64_t hle_checksum(CPUARMState *env, HleCtx *m, bool crc)
++{
++    uint64_t init = env->xregs[0], s = env->xregs[1], n = env->xregs[2];
++    uint64_t off = 0;
++    uLong v;
++
++    if (s == 0) {
++        return crc ? 0 : 1;             /* zlib's NULL-buffer rule */
++    }
++    v = (uLong)init;
++    if (n == 0) {
++        return (uint64_t)(uint32_t)init;
++    }
++    while (off < n) {
++        uint64_t len;
++        const void *h = hle_map(m, s + off, n - off, false, &len);
++
++        if (h) {
++            v = crc ? crc32(v, h, len) : adler32(v, h, len);
++        } else {
++            for (uint64_t i = 0; i < len; i++) {
++                uint8_t b = hle_ld8(m, s + off + i);
++                v = crc ? crc32(v, &b, 1) : adler32(v, &b, 1);
++            }
++        }
++        off += len;
++    }
++    return (uint64_t)(uint32_t)v;
++}
++
++static uint64_t hle_crc32(CPUARMState *env, HleCtx *m)
++{
++    return hle_checksum(env, m, true);
++}
++
++static uint64_t hle_adler32(CPUARMState *env, HleCtx *m)
++{
++    return hle_checksum(env, m, false);
++}
++
++/* ------------------------------------------------------------- dispatch */
++
++uint64_t macl_hle_dispatch(CPUARMState *env, const HleImpl *impl, uint32_t meta);
++uint64_t macl_hle_dispatch(CPUARMState *env, const HleImpl *impl, uint32_t meta)
++{
++    HleCtx m = {
++        .env = env,
++        .meta = meta,
++        .ra = (uintptr_t)__builtin_return_address(0),
++    };
++    uint64_t r = impl->fn(env, &m);
++
++    env->xregs[0] = r;
++    return r;
++}
++
++/* Emit the call-out TB body; called by tr_insn() at block start. */
++bool macl_hle_try(MaclCtx *c)
++{
++    const HleImpl *impl = hle_lookup(c->pc_first);
++    uint32_t meta = 0;
++
++    if (!impl) {
++        return false;
++    }
++#ifdef CONFIG_USER_ONLY
++    meta = c->dc.tbid;
++#else
++    meta = (uint32_t)arm_to_core_mmu_idx(c->dc.mmu_idx);
++#endif
++
++    c->fl_live_after = true;
++    macl_slow_begin(c);                     /* full guest state -> env; EFLAGS dead */
++    x_mov_ri(c, HR_RAX, c->pc_first);
++    x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);    /* env->pc = routine entry while in C */
++
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_mov_ri(c, HR_RSI, (uintptr_t)impl);
++    x_mov_ri(c, HR_RDX, meta);
++    x_call_abs(c, macl_hle_dispatch);
++
++    /* Return like the routine's own RET: target is guest X30. */
++    x_ld(c, 1, HR_RAX, HR_ENV, MOFF_X(30));
++    macl_exit_indirect(c, HR_RAX);
++    return true;
++}
+diff --git a/target/arm/tcg/macl/macl-hle.h b/target/arm/tcg/macl/macl-hle.h
+new file mode 100644
+index 0000000..d1d4bfe
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-hle.h
+@@ -0,0 +1,14 @@
++/*
++ * MACL engine: host-level emulation of hot guest library routines (seam: hle).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef MACL_HLE_H
++#define MACL_HLE_H
++
++/* Try to turn the TB starting at c->pc_first into a call-out to a native
++ * implementation of the guest routine listed for that address in QEMU_MACL_HLE.
++ * Returns false when the address is not listed or the regime is not suitable;
++ * the caller then translates the block normally. */
++bool macl_hle_try(MaclCtx *c);
++
++#endif
+-- 
+2.56.1
+

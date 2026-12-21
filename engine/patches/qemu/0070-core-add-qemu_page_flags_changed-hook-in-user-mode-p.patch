@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:01:35 +0000
+Subject: [PATCH 070/225] core: add qemu_page_flags_changed hook in user-mode
+ page_set_flags
+
+Target code that caches page protection bits outside the interval tree (the
+MACL BTI page-guard cache) needs a notification when page flags change.
+The hook runs after pageflags_set_clear and before TB invalidation and must
+only do an atomic update.  No functional change without a hook installed.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/user-exec.c | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/user-exec.c b/accel/tcg/user-exec.c
+index a35aca7..a651f55 100644
+--- a/accel/tcg/user-exec.c
++++ b/accel/tcg/user-exec.c
+@@ -459,6 +459,13 @@ static bool pageflags_set_clear(vaddr start, vaddr last,
+     return inval_tb;
+ }
+ 
++/*
++ * Optional notification for target code that caches page protection bits outside
++ * the interval tree (the MACL BTI page-guard cache).  Called after the flags change
++ * and before TB invalidation; must be a plain atomic update, no locking.
++ */
++void (*qemu_page_flags_changed)(vaddr start, vaddr last);
++
+ void page_set_flags(vaddr start, vaddr last, int set_flags, int clear_flags)
+ {
+     /*
+@@ -488,8 +495,14 @@ void page_set_flags(vaddr start, vaddr last, int set_flags, int clear_flags)
+         assert(!(set_flags & PAGE_ANON));
+     }
+ 
+-    if (pageflags_set_clear(start, last, set_flags, clear_flags)) {
+-        tb_invalidate_phys_range(NULL, start, last);
++    {
++        bool inval = pageflags_set_clear(start, last, set_flags, clear_flags);
++        if (qemu_page_flags_changed) {
++            qemu_page_flags_changed(start, last);
++        }
++        if (inval) {
++            tb_invalidate_phys_range(NULL, start, last);
++        }
+     }
+ }
+ 
+-- 
+2.56.1
+

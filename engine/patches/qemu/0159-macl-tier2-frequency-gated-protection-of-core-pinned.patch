@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:08:39 +0000
+Subject: [PATCH 159/225] macl tier2: frequency-gated protection of core pinned
+ homes in loop traces
+
+Within a predicted loop trace, keep a core pinned register in its home for every
+instruction of the trace (out of reg_alloc()'s victim choice) when its predicted
+loop-body register frequency is at least QEMU_MACL_T2_PIN_FREQ (default 8),
+matching the trace-fixed registers' protection.  This removes the repeated
+pin spill/reload cycle on register-heavy loops (sha 0.258 -> 0.224 s) while
+leaving lower-frequency pins evictable so high-pressure loops do not lose the
+local pool (u128 0.280 -> 0.246 s).  Uses the register-field histogram already
+collected by the loop predictor; no effect when QEMU_MACL_T2 is unset.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-trace.c | 39 ++++++++++++++++++++++++++------
+ 1 file changed, 32 insertions(+), 7 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-trace.c b/target/arm/tcg/macl/macl-trace.c
+index dfb4d35..019de0c 100644
+--- a/target/arm/tcg/macl/macl-trace.c
++++ b/target/arm/tcg/macl/macl-trace.c
+@@ -62,6 +62,7 @@ typedef struct MaclTrace {
+     uint64_t lo[TRACE_MAX_RUNS], hi[TRACE_MAX_RUNS];
+ 
+     uint32_t pin_gmask; /* guest regs pinned by the core at trace_begin */
++    uint16_t pin_prot_hmask; /* pinned homes hot enough to keep protected for this trace */
+     uint32_t tfs_gmask; /* trace-fixed guest regs beyond the core pins */
+     uint16_t tfs_hmask; /* host homes of the trace-fixed guest regs */
+     uint8_t tfs_n;
+@@ -196,7 +197,8 @@ static int8_t tfs_build(MaclCtx *c, int8_t *g_out, int8_t *h_out, uint32_t used)
+  * only to decide whether the trace-fixed-register prologue can pay for itself; a false
+  * negative just leaves TFS off.
+  */
+-static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *used)
++static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *used,
++                         uint32_t freq[32])
+ {
+     static int min_loop = -1;
+ 
+@@ -205,6 +207,7 @@ static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *us
+         min_loop = e ? atoi(e) : 16;
+     }
+     *used = 0;
++    memset(freq, 0, 32 * sizeof(uint32_t));
+     uint64_t page_end = (start & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
+     uint64_t pc = start;
+ 
+@@ -223,10 +226,20 @@ static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *us
+         }
+         if ((w & 0x7e000000) == 0x34000000 ||               /* cbz / cbnz */
+             (w & 0x7e000000) == 0x36000000) {               /* tbz / tbnz */
+-            *used |= 1u << (w & 31);
++            int r = w & 31;
++
++            *used |= 1u << r;
++            freq[r]++;
+         } else if ((w & 0x7c000000) != 0x14000000 && (w & 0xff000000) != 0x54000000 &&
+                    (w & 0x7e000000) != 0x34000000 && (w & 0x7e000000) != 0x36000000) {
+-            *used |= (1u << (w & 31)) | (1u << ((w >> 5) & 31)) | (1u << ((w >> 16) & 31));
++            static const int sh[3] = { 0, 5, 16 };
++
++            for (int i = 0; i < 3; i++) {
++                int r = (w >> sh[i]) & 31;
++
++                *used |= 1u << r;
++                freq[r]++;
++            }
+         }
+         if ((w & 0x7c000000) == 0x14000000) {               /* b / bl */
+             off = sextract32(w, 0, 26) * 4;
+@@ -290,10 +303,21 @@ void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
+     }
+     tr.tfs_hmask = 0;
+     {
+-        uint32_t used = 0;
++        uint32_t used = 0, freq[32];
++        static int pin_min = -1;
+ 
+-        if (tr.loop_ok && predict_loop(c, tr.start, MIN(max_insns, 256), &used)) {
++        if (pin_min < 0) {
++            const char *e = getenv("QEMU_MACL_T2_PIN_FREQ");
++
++            pin_min = e ? atoi(e) : 8;
++        }
++        if (tr.loop_ok && predict_loop(c, tr.start, MIN(max_insns, 256), &used, freq)) {
+             tr.tfs_n = (uint8_t)tfs_build(c, tr.tfs_g, tr.tfs_h, used);
++            for (int g = 0; g < 32; g++) {
++                if ((tr.pin_gmask & (1u << g)) && freq[g] >= (uint32_t)pin_min) {
++                    tr.pin_prot_hmask |= 1u << c->st.g2h[g];
++                }
++            }
+         }
+     }
+ }
+@@ -353,8 +377,9 @@ void macl_trace_insn_begin(MaclCtx *c)
+         tr.body_head = x_here(c);
+         tr.body_ready = true;
+     }
+-    /* keep the trace-fixed homes out of reg_alloc()'s victim choice for this instruction */
+-    c->pinned |= tr.tfs_hmask;
++    /* keep the hot core pinned homes and the trace-fixed homes out of reg_alloc()'s victim
++     * choice for this instruction: within a trace they carry loop-carried guest state */
++    c->pinned |= tr.pin_prot_hmask | tr.tfs_hmask;
+ }
+ 
+ void macl_trace_rollback(MaclCtx *c)
+-- 
+2.56.1
+

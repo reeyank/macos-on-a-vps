@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:18:03 +0000
+Subject: [PATCH 150/225] macl sys: zero env->exception.syndrome template
+ before sysreg helper calls
+
+The generic sysreg path runs readfn/writefn/accessfn helpers from the C
+macl_sys_exec/macl_cp_access wrappers rather than from JIT code. A helper
+that faults via GETPC() (e.g. dccvap_writefn's probe_read) cannot unwind to
+the TB, so cpu_restore_state fails and arm_deliver_fault reads a stale
+env->exception.syndrome left by an earlier exception. If that stale value has
+the DABORT_ISS VNCR bit set (as any sysreg-encoding trap syndrome does),
+a plain EL1 permission fault gets misrouted to EL2 and the guest loops at
+VBAR_EL2=0. TCG's translate-time template for sys instructions is 0; restore
+that before invoking the helpers.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 8607230..71e197a 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -386,6 +386,10 @@ static bool tr_pstate(MaclCtx *c)
+ static const void *macl_cp_access(CPUARMState *env, const ARMCPRegInfo *ri, uint32_t key,
+                                   uint32_t syndrome, uint32_t isread)
+ {
++    /* TCG's translate-time template syndrome for a sysreg insn is 0; an accessfn or
++     * readfn/writefn that faults via GETPC() from here cannot unwind to the TB, so
++     * arm_deliver_fault reads this template directly. */
++    env->exception.syndrome = 0;
+     if (is_a64(env) &&
+         (!ri->fgt || ((ri->access & ~PL3_RW) && !arm_fgt_active(env, arm_current_el(env)))) &&
+         (!ri->accessfn || ri->accessfn(env, ri, isread) == CP_ACCESS_OK)) {
+@@ -414,6 +418,9 @@ static uint64_t macl_sys_exec(CPUARMState *env, uint32_t insn, uint32_t el,
+     const void *tcg_ri = NULL;
+     uint64_t res = 0;
+ 
++    /* see macl_cp_access: readfn/writefn helpers that probe memory via GETPC() fault
++     * without restoring the template syndrome */
++    env->exception.syndrome = 0;
+     if (check) {
+         tcg_ri = macl_cp_access(env, ri, key, syndrome, isread);
+     }
+-- 
+2.56.1
+

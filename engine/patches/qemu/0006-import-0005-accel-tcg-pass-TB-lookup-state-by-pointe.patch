@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:36:36 +0000
+Subject: [PATCH 006/225] import:
+ 0005-accel-tcg-pass-TB-lookup-state-by-pointer-to-the-htable-slow-path.patch
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c | 28 +++++++++++++++-------------
+ 1 file changed, 15 insertions(+), 13 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 4497701..ab0d25b 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -195,8 +195,10 @@ static bool tb_lookup_cmp(const void *p, const void *d)
+     return false;
+ }
+ 
+-static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
++static TranslationBlock * __attribute__((noinline))
++tb_htable_lookup(CPUState *cpu, const TCGTBCPUState *sp)
+ {
++    TCGTBCPUState s = *sp;
+     tb_page_addr_t phys_pc;
+     struct tb_desc desc;
+     uint32_t h;
+@@ -227,24 +229,24 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
+  *
+  * Returns: an existing translation block or NULL.
+  */
+-static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
++static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+ {
+     TranslationBlock *tb;
+     CPUJumpCache *jc;
+     uint32_t hash;
+ 
+     /* we should never be trying to look up an INVALID tb */
+-    tcg_debug_assert(!(s.cflags & CF_INVALID));
++    tcg_debug_assert(!(s->cflags & CF_INVALID));
+ 
+-    hash = tb_jmp_cache_hash_func(s.pc);
++    hash = tb_jmp_cache_hash_func(s->pc);
+     jc = cpu->tb_jmp_cache;
+ 
+     tb = qatomic_read(&jc->array[hash].tb);
+     if (likely(tb &&
+-               jc->array[hash].pc == s.pc &&
+-               tb->cs_base == s.cs_base &&
+-               tb->flags == s.flags &&
+-               tb_cflags(tb) == s.cflags)) {
++               jc->array[hash].pc == s->pc &&
++               tb->cs_base == s->cs_base &&
++               tb->flags == s->flags &&
++               tb_cflags(tb) == s->cflags)) {
+         goto hit;
+     }
+ 
+@@ -253,7 +255,7 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+         return NULL;
+     }
+ 
+-    jc->array[hash].pc = s.pc;
++    jc->array[hash].pc = s->pc;
+     qatomic_set(&jc->array[hash].tb, tb);
+ 
+ hit:
+@@ -261,7 +263,7 @@ hit:
+      * As long as tb is not NULL, the contents are consistent.  Therefore,
+      * the virtual PC has to match for non-CF_PCREL translations.
+      */
+-    assert((tb_cflags(tb) & CF_PCREL) || tb->pc == s.pc);
++    assert((tb_cflags(tb) & CF_PCREL) || tb->pc == s->pc);
+     return tb;
+ }
+ 
+@@ -395,7 +397,7 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+         cpu_loop_exit(cpu);
+     }
+ 
+-    tb = tb_lookup(cpu, s);
++    tb = tb_lookup(cpu, &s);
+     if (tb == NULL) {
+         return tcg_code_gen_epilogue;
+     }
+@@ -576,7 +578,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
+          * Any breakpoint for this insn will have been recognized earlier.
+          */
+ 
+-        tb = tb_lookup(cpu, s);
++        tb = tb_lookup(cpu, &s);
+         if (tb == NULL) {
+             mmap_lock();
+             tb = tb_gen_code(cpu, s);
+@@ -971,7 +973,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                 break;
+             }
+ 
+-            tb = tb_lookup(cpu, s);
++            tb = tb_lookup(cpu, &s);
+             if (tb == NULL) {
+                 CPUJumpCache *jc;
+                 uint32_t h;
+-- 
+2.56.1
+

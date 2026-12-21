@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:15:48 +0000
+Subject: [PATCH 192/225] macl/int: ccmp/ccmn: 3-insn immediate form; constant
+ flags without popf
+
+Immediate (or XZR) second operand: pick A so that cmp A, #imm yields nzcv,
+then mov rax, A; cmov rax, Xn; cmp rax, #imm (was 6 insns with two cmovs).
+When no constant pair gives nzcv (Z=1 with C=0, e.g. ccmp x, #0, #4, ne),
+the false path now does cmp of constants for N/Z/V plus stc/clc instead of
+push imm; popf, and the true path compares Xn directly.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 102 ++++++++++++++++++++++++++++++----
+ 1 file changed, 91 insertions(+), 11 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index f9bdd21..797099f 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -1186,6 +1186,48 @@ static bool flag_pair(bool sub, int sf, int nzcv, uint64_t *pa, uint64_t *pb)
+     return false;
+ }
+ 
++/* the flags of x86 cmp (sub) or add of (a, b) for one fixed b */
++static void flags_of(bool sub, int sf, uint64_t a, uint64_t b, int *nzcv)
++{
++    uint64_t W = sf ? 64 : 32, top = 1ull << (W - 1), full = sf ? ~0ull : 0xffffffffull, r;
++    int n, z, cf, v;
++
++    a &= full;
++    b &= full;
++    if (sub) {
++        r = (a - b) & full;
++        cf = a >= b;
++        v = !!(((a ^ b) & (a ^ r)) & top);
++    } else {
++        r = (a + b) & full;
++        cf = r < a;
++        v = !!((~(a ^ b) & (a ^ r)) & top);
++    }
++    n = !!(r & top);
++    z = r == 0;
++    *nzcv = (n << 3) | (z << 2) | (cf << 1) | v;
++}
++
++/* a whose x86 cmp (sub) or add with the fixed b yields guest flags nzcv */
++static bool flag_pair_b(bool sub, int sf, int nzcv, uint64_t b, uint64_t *pa)
++{
++    uint64_t W = sf ? 64 : 32, top = 1ull << (W - 1), full = sf ? ~0ull : 0xffffffffull;
++    uint64_t nb = -b;
++    uint64_t cand[] = { 0, 1, 2, full, top, top + 1, top - 1, b, b + 1, b - 1, b + top, b + top - 1,
++                        b + top + 1, nb, nb + 1, nb - 1, nb + top, nb + top - 1, nb + top + 1,
++                        top - b, top - b - 1, full - b };
++
++    for (int i = 0; i < ARRAY_SIZE(cand); i++) {
++        int f;
++        flags_of(sub, sf, cand[i], b, &f);
++        if (f == nzcv) {
++            *pa = cand[i] & full;
++            return true;
++        }
++    }
++    return false;
++}
++
+ static bool tr_ccmp(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -1205,7 +1247,17 @@ static bool tr_ccmp(MaclCtx *c)
+     }
+     xcc = macl_cond(c, cond);
+ 
+-    if (xcc != XC_ALWAYS && flag_pair(sub, sf, nzcv, &A, &B)) {
++    if (xcc != XC_ALWAYS && hm < 0 && flag_pair_b(sub, sf, nzcv, y, &A)) {
++        /* immediate (or XZR) operand: compare (cond ? rn : A) with y */
++        if (xcc != XC_NEVER && hn < 0) {
++            x_mov_ri(c, HR_RCX, 0);
++        }
++        x_mov_ri(c, HR_RAX, A);
++        if (xcc != XC_NEVER) {
++            x_cmov(c, xcc, sf, HR_RAX, hn < 0 ? HR_RCX : hn);
++        }
++        x_alu_ri(c, sub ? XA_CMP : XA_ADD, sf, HR_RAX, y);
++    } else if (xcc != XC_ALWAYS && flag_pair(sub, sf, nzcv, &A, &B)) {
+         /* branch-free: compare (cond ? rn : A) with (cond ? op2 : B) */
+         x_mov_ri(c, HR_RAX, A);
+         x_mov_ri(c, HR_RDX, B);
+@@ -1226,15 +1278,23 @@ static bool tr_ccmp(MaclCtx *c)
+             if (xcc != XC_ALWAYS) {
+                 jf = x_jcc(c, xcc ^ 1);
+             }
+-            if (hn < 0) {
+-                zero_in(c, HR_RAX);
+-            } else {
+-                x_mov_rr(c, 1, HR_RAX, hn);
+-            }
+-            if (hm < 0) {
+-                x_alu_ri(c, xa, sf, HR_RAX, y);
++            if (sub && hn >= 0) {
++                if (hm < 0) {
++                    x_alu_ri(c, XA_CMP, sf, hn, y);
++                } else {
++                    x_alu_rr(c, XA_CMP, sf, hn, hm);
++                }
+             } else {
+-                x_alu_rr(c, xa, sf, HR_RAX, hm);
++                if (hn < 0) {
++                    zero_in(c, HR_RAX);
++                } else {
++                    x_mov_rr(c, 1, HR_RAX, hn);
++                }
++                if (hm < 0) {
++                    x_alu_ri(c, xa, sf, HR_RAX, y);
++                } else {
++                    x_alu_rr(c, xa, sf, HR_RAX, hm);
++                }
+             }
+             if (jf >= 0) {
+                 jd = x_jmp(c);
+@@ -1247,8 +1307,28 @@ static bool tr_ccmp(MaclCtx *c)
+             if (jf >= 0) {
+                 x_patch_here(c, jf);
+             }
+-            x_push_imm32(c, (int32_t)ef);
+-            x_popfq(c);
++            if (flag_pair(sub, sf, nzcv | 2, &A, &B) || flag_pair(sub, sf, nzcv & ~2, &A, &B)) {
++                /* N, Z, V from a cmp/add of constants, then CF set directly (Z=1 with C=0 is common) */
++                int got;
++                flags_of(sub, sf, A, B, &got);
++                x_mov_ri(c, HR_RAX, A);
++                if (!sf || (int64_t)B == (int32_t)B) {
++                    x_alu_ri(c, sub ? XA_CMP : XA_ADD, sf, HR_RAX, (int32_t)B);
++                } else {
++                    x_mov_ri(c, HR_RDX, B);
++                    x_alu_rr(c, sub ? XA_CMP : XA_ADD, sf, HR_RAX, HR_RDX);
++                }
++                if ((got ^ nzcv) & 2) {
++                    if (ef & 1) {
++                        x_flag_stc(c);
++                    } else {
++                        x_flag_clc(c);
++                    }
++                }
++            } else {
++                x_push_imm32(c, (int32_t)ef);
++                x_popfq(c);
++            }
+             if (jd >= 0) {
+                 x_patch_here(c, jd);
+             }
+-- 
+2.56.1
+

@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:19:56 +0000
+Subject: [PATCH 119/225] macl simd: QEMU_MACL_SIMDHIST execution counts of
+ helper-path AdvSIMD families
+
+Off by default (no code emitted). With QEMU_MACL_SIMDHIST=1 every C helper call emitted by
+a64-simd.c increments a per-opcode-family counter (insn & 0xffe0fc00) right at the call, where
+RAX and EFLAGS are dead; families are printed by execution count at exit (and every N seconds
+with QEMU_MACL_SIMDHIST=N, N > 1).  This is the priority list for inlining.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 108 +++++++++++++++++++++++++++++++++
+ 1 file changed, 108 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 94b6b6f..20d6ae8 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -12,6 +12,7 @@
+ #include "helper-a64.h"
+ #include "tcg/tcg-gvec-desc.h"
+ #include "qemu/host-utils.h"
++#include "qemu/thread.h"
+ 
+ /* ------------------------------------------------------------ local encoders */
+ 
+@@ -243,6 +244,113 @@ static void macl_h_ext(void *vd, const void *vn, const void *vm, uint32_t desc)
+     memset((uint8_t *)vd + (q ? 16 : 8), 0, simd_maxsz(desc) - (q ? 16 : 8));
+ }
+ 
++/* ------------------------------------------------------------ helper-path histogram */
++
++/*
++ * QEMU_MACL_SIMDHIST=1 (or N > 1: also every N seconds): count every execution of a C helper
++ * call emitted by this file, keyed by the instruction's opcode bits (registers masked), and print
++ * the families by execution count at exit.  Off: no code is emitted.  The counter increment sits
++ * at the call, after the spill, where EFLAGS and RAX are dead.
++ */
++#define SH_SLOTS 4096
++typedef struct SimdHist { uint32_t key, word; uint64_t n; } SimdHist;
++static SimdHist *sh_tab;
++static int sh_mode;
++
++static int sh_cmp(const void *a, const void *b)
++{
++    const SimdHist *x = a, *y = b;
++    return x->n < y->n ? 1 : x->n > y->n ? -1 : 0;
++}
++
++static void sh_dump(void)
++{
++    SimdHist *t = g_new(SimdHist, SH_SLOTS);
++    uint64_t tot = 0;
++    int n = 0;
++
++    for (int i = 0; i < SH_SLOTS; i++) {
++        if (qatomic_read(&sh_tab[i].key)) {
++            t[n] = sh_tab[i];
++            t[n].n = qatomic_read(&sh_tab[i].n);
++            tot += t[n++].n;
++        }
++    }
++    qsort(t, n, sizeof(*t), sh_cmp);
++    fprintf(stderr, "MACL simdhist: %d helper families, %" PRIu64 " helper calls executed\n", n, tot);
++    for (int i = 0; i < n && i < 60; i++) {
++        fprintf(stderr, "MACL simdhist: %08x %08x %12" PRIu64 "\n", t[i].key, t[i].word, t[i].n);
++    }
++    g_free(t);
++}
++
++void macl_simd_hist_exit(void);
++void macl_simd_hist_exit(void)
++{
++    if (sh_tab) {
++        sh_dump();
++    }
++}
++
++static void *sh_thread(void *arg)
++{
++    for (;;) {
++        g_usleep((gulong)sh_mode * G_USEC_PER_SEC);
++        sh_dump();
++    }
++    return NULL;
++}
++
++static uint64_t *sh_slot(uint32_t insn)
++{
++    uint32_t key = insn & 0xffe0fc00u, h = (key * 0x9e3779b1u) >> 20;
++
++    for (int i = 0; i < SH_SLOTS; i++, h = (h + 1) & (SH_SLOTS - 1)) {
++        uint32_t k = qatomic_read(&sh_tab[h].key);
++        if (k == 0) {
++            k = qatomic_cmpxchg(&sh_tab[h].key, 0, key);
++            if (k == 0) {
++                sh_tab[h].word = insn;
++                return &sh_tab[h].n;
++            }
++        }
++        if (k == key) {
++            return &sh_tab[h].n;
++        }
++    }
++    return NULL;
++}
++
++static void simd_call_abs(MaclCtx *c, const void *fn)
++{
++    static gsize once;
++    if (g_once_init_enter(&once)) {
++        const char *e = getenv("QEMU_MACL_SIMDHIST");
++        int m = e ? atoi(e) : 0;
++        if (m > 0) {
++            sh_tab = g_new0(SimdHist, SH_SLOTS);
++#ifndef CONFIG_USER_ONLY
++            atexit(sh_dump);
++#endif
++        }
++        sh_mode = m;
++        if (m > 1) {
++            QemuThread th;
++            qemu_thread_create(&th, "macl-simdhist", sh_thread, NULL, QEMU_THREAD_DETACHED);
++        }
++        g_once_init_leave(&once, 1);
++    }
++    if (sh_mode > 0) {
++        uint64_t *p = sh_slot(c->insn);
++        if (p) {
++            x_mov_ri(c, HR_RAX, (uintptr_t)p);
++            x_alu_mi(c, XA_ADD, 1, HR_RAX, 0, 1);
++        }
++    }
++    x_call_abs(c, fn);
++}
++#define x_call_abs(c, fn) simd_call_abs(c, fn)
++
+ /* ------------------------------------------------------------ call sites */
+ 
+ #define GV_MAXSZ(c) ((int32_t)(c)->dc.vl)
+-- 
+2.56.1
+

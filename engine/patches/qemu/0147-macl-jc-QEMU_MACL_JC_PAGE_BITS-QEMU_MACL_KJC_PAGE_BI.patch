@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:02:38 +0000
+Subject: [PATCH 147/225] macl jc: QEMU_MACL_JC_PAGE_BITS /
+ QEMU_MACL_KJC_PAGE_BITS geometry knobs
+
+Separates entries-per-page from cache size for both jump caches so the
+bank cache (QEMU_MACL_JC_BITS/PAGE_BITS) and the kernel cache
+(QEMU_MACL_KJC_BITS/PAGE_BITS, or KJC=2's shared one) can be swept
+independently on one binary.  DSTATS prints both geometries.
+
+Linux guest, DSTATS helper-lookups/jc-pc (kernel) over exec+pipe+psys:
+bank 14/7 kjc 17/9 (default) 460K/197K; kjc 19/7 1409K/1203K (worse:
+fewer entries per page); kjc 18/8 628K/341K; kjc 19/8 553K/288K;
+bank 12 460K/197K (user helper-lookups 78.5K -> 83.7K).  So 512 entries
+per kernel page is what matters on a small kernel; page-group count for
+a large one is left to the sweep.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c     | 23 +++++++++++++++++------
+ accel/tcg/tb-jmp-cache.h |  9 ++++++---
+ 2 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index b8d0934..0786ef0 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -266,10 +266,11 @@ static void macl_dstats_print(void)
+     {
+         extern uint64_t tlbstat_kjc_split;
+ 
+-        fprintf(stderr, "MACL dstats: kjc %s, jc bits %d, kjc bits %d/%d, split to per-bank %" PRIu64 "x\n",
++        fprintf(stderr, "MACL dstats: kjc %s, jc %d/%d, kjc %d/%d, split to per-bank %" PRIu64 "x\n",
+                 macl_kjc_mode == 0 ? "off" : macl_kjc_mode == 1 ? "auto" :
+                 macl_kjc_mode == 3 ? "per-bank" : "shared",
+-                macl_jc_bits, macl_kjc_bits, macl_kjc_page_bits, tlbstat_kjc_split);
++                macl_jc_bits, macl_jc_page_bits, macl_kjc_bits, macl_kjc_page_bits,
++                tlbstat_kjc_split);
+     }
+ #endif
+     macl_ds_insn_print();
+@@ -1270,7 +1271,10 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+          */
+         const char *e = getenv("QEMU_MACL");
+         if (e && *e == '1' && macl_kjc_mode) {
+-            cpu->tb_jmp_cache->kjc = tb_jmp_cache_alloc(macl_kjc_bits, macl_kjc_page_bits);
++            int pb = macl_kjc_page_bits >= 0 ? macl_kjc_page_bits
++                   : macl_kjc_bits >= TB_JMP_KCACHE_BITS ? macl_kjc_bits - 8 : macl_kjc_bits / 2;
++
++            cpu->tb_jmp_cache->kjc = tb_jmp_cache_alloc(macl_kjc_bits, pb);
+         }
+     }
+ #endif
+@@ -1284,9 +1288,10 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+ }
+ 
+ int macl_jc_bits = TB_JMP_CACHE_BITS;
++int macl_jc_page_bits = -1;         /* < 0: bits / 2 */
+ int macl_kjc_mode = 1;
+ int macl_kjc_bits = TB_JMP_KCACHE_BITS;
+-int macl_kjc_page_bits = TB_JMP_KPAGE_BITS;
++int macl_kjc_page_bits = -1;        /* < 0: bits - 8 when bits >= TCACHE_BITS, else bits / 2 */
+ 
+ #ifndef CONFIG_USER_ONLY
+ static void macl_jc_config(void)
+@@ -1302,6 +1307,10 @@ static void macl_jc_config(void)
+     if (e) {
+         macl_jc_bits = MIN(MAX(atoi(e), 6), 20);
+     }
++    e = getenv("QEMU_MACL_JC_PAGE_BITS");
++    if (e) {
++        macl_jc_page_bits = MIN(MAX(atoi(e), 0), 12);
++    }
+     e = getenv("QEMU_MACL_KJC");
+     if (e) {
+         macl_kjc_mode = MIN(MAX(atoi(e), 0), 3);
+@@ -1309,8 +1318,10 @@ static void macl_jc_config(void)
+     e = getenv("QEMU_MACL_KJC_BITS");
+     if (e) {
+         macl_kjc_bits = MIN(MAX(atoi(e), 6), 20);
+-        macl_kjc_page_bits = macl_kjc_bits >= TB_JMP_KCACHE_BITS ? macl_kjc_bits - 8
+-                                                                 : macl_kjc_bits / 2;
++    }
++    e = getenv("QEMU_MACL_KJC_PAGE_BITS");
++    if (e) {
++        macl_kjc_page_bits = MIN(MAX(atoi(e), 0), 12);
+     }
+ }
+ #endif
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index 839348e..6d1846a 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -65,9 +65,11 @@ typedef struct CPUJumpCache {
+  * QEMU_MACL_KJC=0 no separate kernel cache, 1 shared by the ASID banks until a non-global
+  * TTBR1 translation is seen, then one per bank (default), 2 always shared (cleared on every
+  * ASID switch once a non-global TTBR1 translation is seen), 3 one per bank from the first switch
+- * (testing); QEMU_MACL_KJC_BITS=n kernel cache.
++ * (testing); QEMU_MACL_KJC_BITS=n / QEMU_MACL_KJC_PAGE_BITS=n kernel cache geometry and
++ * QEMU_MACL_JC_BITS=n / QEMU_MACL_JC_PAGE_BITS=n bank geometry (2^n entries, 2^p per
++ * guest page; defaults: bits/2, and bits-8 when bits >= 17).
+  */
+-extern int macl_jc_bits, macl_kjc_mode, macl_kjc_bits, macl_kjc_page_bits;
++extern int macl_jc_bits, macl_jc_page_bits, macl_kjc_mode, macl_kjc_bits, macl_kjc_page_bits;
+ 
+ /* The cache to use for virtual pc (or page) @pc. */
+ static inline CPUJumpCache *tb_jmp_cache_for(CPUJumpCache *jc, vaddr pc)
+@@ -88,7 +90,8 @@ static inline CPUJumpCache *tb_jmp_cache_alloc(int bits, int page_bits)
+ 
+ static inline CPUJumpCache *tb_jmp_cache_new(void)
+ {
+-    return tb_jmp_cache_alloc(macl_jc_bits, macl_jc_bits / 2);
++    return tb_jmp_cache_alloc(macl_jc_bits, macl_jc_page_bits >= 0 ? macl_jc_page_bits
++                                                                  : macl_jc_bits / 2);
+ }
+ 
+ /* A cache with @jc's geometry. */
+-- 
+2.56.1
+

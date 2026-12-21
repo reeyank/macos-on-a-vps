@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:22:30 +0000
+Subject: [PATCH 132/225] macl simd: inline 16-bit SQRDMLAH/SQRDMLSH (vector
+ and by element)
+
+sat16(a + ((+/-n*m + 2^14) >> 15)) equals the architectural (a<<16 +/- 2nm + 2^15) >> 16 and
+fits 32-bit lanes: pmullw/pmulhw products interleaved to dwords, PACKSSDW saturates, QC from
+re-widening.  32-bit lanes keep the helper.  Checked with bench/qrdmlah.c against TCG.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 62 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 62 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 4e53123..3cd572e 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -2492,6 +2492,46 @@ static void e_sqdmulh_s(MaclCtx *c, int xd, int a, int b, bool round, int q)
+     x_vmov_xx(c, xd, SC_S0);
+ }
+ 
++/*
++ * SQRDMLAH / SQRDMLSH on 16-bit lanes: sat16(a + ((+/-n*m + 2^14) >> 15)), which equals the
++ * architectural (a << 16 +/- 2nm + 2^15) >> 16 without the 34-bit intermediate.  Products and
++ * sums in 32-bit lanes, PACKSSDW saturates, QC from re-widening.  m may be SC_S1 (by element).
++ * xd is written only after n, m and acc are dead, so it may alias any of them.
++ */
++static void e_sqrdmlah_h(MaclCtx *c, int xd, int n, int m, int acc, bool sub, int q)
++{
++    x_vpmull(c, 1, SC_S0, n, m);
++    x_vpmulhw(c, SC_S1, n, m);
++    x_vpunpckhwd(c, SC_S2, SC_S0, SC_S1);
++    x_vpunpcklwd(c, SC_S0, SC_S0, SC_S1);
++    if (sub) {
++        x_vpxor(c, SC_S1, SC_S1, SC_S1);
++        x_vpsub_bhsq(c, 2, SC_S0, SC_S1, SC_S0);
++        x_vpsub_bhsq(c, 2, SC_S2, SC_S1, SC_S2);
++    }
++    x_vmov_imm128(c, SC_S1, 0x0000400000004000ULL, 0x0000400000004000ULL);
++    x_vpadd_bhsq(c, 2, SC_S0, SC_S0, SC_S1);
++    x_vpadd_bhsq(c, 2, SC_S2, SC_S2, SC_S1);
++    x_vpsrad_i(c, SC_S0, SC_S0, 15);
++    x_vpsrad_i(c, SC_S2, SC_S2, 15);
++    x_vpmovsxwd(c, SC_S1, acc);
++    x_vpadd_bhsq(c, 2, SC_S0, SC_S0, SC_S1);
++    x_vpsrldq_i(c, SC_S1, acc, 8);
++    x_vpmovsxwd(c, SC_S1, SC_S1);
++    x_vpadd_bhsq(c, 2, SC_S2, SC_S2, SC_S1);
++    x_vpackssdw(c, SC_S1, SC_S0, SC_S2);                /* result */
++    x_vpmovsxwd(c, xd, SC_S1);
++    x_vpxor(c, SC_S0, SC_S0, xd);                       /* low lanes differ */
++    if (q) {
++        x_vpsrldq_i(c, xd, SC_S1, 8);
++        x_vpmovsxwd(c, xd, xd);
++        x_vpxor(c, SC_S2, SC_S2, xd);
++        x_vpor(c, SC_S0, SC_S0, SC_S2);
++    }
++    e_qc_or(c, SC_S0, SC_S2, true);
++    x_vmov_xx(c, xd, SC_S1);
++}
++
+ /* pairwise op over the concatenation Vn:Vm. kind: -1 add, 0..3 smax/umax/smin/umin */
+ static void inline_pairwise(MaclCtx *c, int kind, int esz, int q, int rd, int rn, int rm)
+ {
+@@ -4944,6 +4984,15 @@ static bool simd_v3extras(MaclCtx *c, int id)
+         if (!dc_isar_feature(aa64_rdm, &c->dc)) {
+             return false;
+         }
++        if (esz == 1) {
++            int xn = sc_get(c, rn);
++            int xm = (rm == rn) ? xn : sc_get(c, rm);
++            int acc = sc_get(c, rd);
++            int xd = sc_dst(c, rd);
++            e_sqrdmlah_h(c, xd, xn, xm, acc, id == SID_SQRDMLSH_v, q);
++            sc_put(c, rd, xd, q);
++            return true;
++        }
+         gv3p_env(c, (void *)(id == SID_SQRDMLAH_v
+                              ? (esz == 1 ? HELPER(gvec_qrdmlah_s16) : HELPER(gvec_qrdmlah_s32))
+                              : (esz == 1 ? HELPER(gvec_qrdmlsh_s16) : HELPER(gvec_qrdmlsh_s32))),
+@@ -5575,6 +5624,19 @@ static bool simd_idx(MaclCtx *c, int id)
+             sc_put(c, rd, xd, q);
+             return true;
+         }
++        if ((group == 5 || group == 6) && !s && dc_isar_feature(aa64_rdm, &c->dc)) {
++            int xn = sc_get(c, rn);
++            int xm = (rm == rn) ? xn : sc_get(c, rm);
++            int acc = sc_get(c, rd);
++            int xd = sc_dst(c, rd);
++            uint64_t b = (uint64_t)(idx * 2) | ((uint64_t)(idx * 2 + 1) << 8);
++            b *= 0x0001000100010001ULL;
++            x_vmov_imm128(c, SC_S1, b, b);
++            x_vpshufb(c, SC_S1, xm, SC_S1);
++            e_sqrdmlah_h(c, xd, xn, SC_S1, acc, group == 6, q);
++            sc_put(c, rd, xd, q);
++            return true;
++        }
+         if (group == 0) {
+             gv3(c, (void *)(s ? HELPER(gvec_mul_idx_s) : HELPER(gvec_mul_idx_h)), rd, rn, rm, q, idx);
+         } else if (group == 1 || group == 2) {
+-- 
+2.56.1
+

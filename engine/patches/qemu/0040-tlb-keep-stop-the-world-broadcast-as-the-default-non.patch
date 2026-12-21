@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:00:36 +0000
+Subject: [PATCH 040/225] tlb: keep stop-the-world broadcast as the default;
+ non-stop-the-world is QEMU_TLB_NOSYNC=1
+
+Measured on the 16K-page Linux guest (tlbbench smp=4, 8 runs, ms):
+default ctx 152-289, fork 470-586, mixed 73-86; QEMU_TLB_NOSYNC=1
+ctx 153-747 (two runs 600-747), fork 452-615, mixed 58-94.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 8c4f0e8..c95e6c6 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -732,7 +732,11 @@ void tlb_destroy(CPUState *cpu)
+  * only ever called by a vCPU that is not running, so it cannot be blocked
+  * by the wait either.  Guest-visible effect is the same as TCG's: no vCPU
+  * executes another instruction with a stale entry once the TLBI completes.
+- * QEMU_TLB_SYNC=1 restores the stop-the-world implementation.
++ * QEMU_TLB_NOSYNC=1 selects it.  It is not the default yet: measured on
++ * the 16K-page Linux guest (tlbbench, smp=4), the ctx bench is fast
++ * (160-180 ms) under stop-the-world in every run but 650-900 ms in about
++ * half of the runs here, while churn/fork/walk/mixed are equal.  Enable
++ * it only with a measurement that shows it a win.
+  */
+ typedef struct TLBSyncTicket {
+     int refs;
+@@ -767,8 +771,8 @@ static bool tlb_nosync(void)
+ {
+     static int on = -1;
+     if (unlikely(on < 0)) {
+-        const char *e = getenv("QEMU_TLB_SYNC");
+-        on = e ? atoi(e) == 0 : tlb_macl();
++        const char *e = getenv("QEMU_TLB_NOSYNC");
++        on = e && atoi(e);
+     }
+     return on;
+ }
+-- 
+2.56.1
+

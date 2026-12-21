@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:22:45 +0000
+Subject: [PATCH 046/225] macl sys: MRS/MSR generic path mirroring handle_sys
+ plus inline SP_EL0, TPIDR, DAIF, NZCV, CurrentEL
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 350 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 350 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index b7a7e8f..58ddd47 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -42,6 +42,14 @@ static void x_st8_i(MaclCtx *c, int base, int32_t disp, uint8_t imm)
+     x_e8(c, imm);
+ }
+ 
++/* test dword [base+disp], imm32 (sets EFLAGS) */
++static void x_test_mi(MaclCtx *c, int w, int base, int32_t disp, int32_t imm)
++{
++    x_opc(c, 0xf7, w, 0, 0, base);
++    x_mem(c, 0, base, disp);
++    x_e32(c, imm);
++}
++
+ /* full barrier as TCG's x86 backend emits for TCG_MO_ST_LD: lock or dword [rsp], 0 */
+ static void emit_mb_full(MaclCtx *c)
+ {
+@@ -362,6 +370,345 @@ static bool tr_pstate(MaclCtx *c)
+     return false;
+ }
+ 
++/* ------------------------------------------------------------------ MRS / MSR */
++
++/*
++ * Generic sysreg access.  TCG's handle_sys picks, at translation time, between a plain field
++ * load/store, a CONST, or a readfn/writefn helper, with an optional runtime access check
++ * (access_check_cp_reg) and a hflags rebuild + TB end on writes.  The translation-time decisions
++ * are mirrored in tr_sysreg; this function performs the runtime steps in C for the forms that
++ * are not worth an inline fast path.  Returns the value read (0 for writes).
++ */
++static uint64_t macl_sys_exec(CPUARMState *env, uint32_t insn, uint32_t el,
++                              const void *ri_p, uint64_t val, uint32_t check)
++{
++    const ARMCPRegInfo *ri = ri_p;
++    bool isread = extract32(insn, 21, 1);
++    int op0 = extract32(insn, 19, 2), op1 = extract32(insn, 16, 3);
++    int crn = extract32(insn, 12, 4), crm = extract32(insn, 8, 4), op2 = extract32(insn, 5, 3);
++    int rt = extract32(insn, 0, 5);
++    uint32_t key = ENCODE_AA64_CP_REG(op0, op1, crn, crm, op2);
++    uint32_t syndrome = syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread);
++    const void *tcg_ri = NULL;
++    uint64_t res = 0;
++
++    if (check) {
++        tcg_ri = HELPER(access_check_cp_reg)(env, key, syndrome, isread);
++    }
++    if (isread) {
++        if (ri->type & ARM_CP_CONST) {
++            res = ri->resetvalue;
++        } else if (ri->readfn) {
++            if (!tcg_ri) {
++                tcg_ri = HELPER(lookup_cp_reg)(env, key);
++            }
++            res = HELPER(get_cp_reg64)(env, tcg_ri);
++        } else {
++            memcpy(&res, (char *)env + ri->fieldoffset, 8);
++        }
++    } else if (!(ri->type & ARM_CP_CONST)) {
++        if (ri->writefn) {
++            if (!tcg_ri) {
++                tcg_ri = HELPER(lookup_cp_reg)(env, key);
++            }
++            HELPER(set_cp_reg64)(env, tcg_ri, val);
++        } else {
++            memcpy((char *)env + ri->fieldoffset, &val, 8);
++        }
++        if (!(ri->type & ARM_CP_SUPPRESS_TB_END)) {
++            HELPER(rebuild_hflags_a64)(env, el);
++        }
++    }
++    return res;
++}
++
++/* read: plain 64-bit field load into guest rt */
++static void emit_field_read(MaclCtx *c, int rt, int32_t off)
++{
++    if (rt != 31) {
++        x_ld(c, 1, macl_wx(c, rt), HR_ENV, off);
++    }
++}
++
++/* write: guest rt (31 = 0) into the field */
++static void emit_field_write(MaclCtx *c, int rt, int32_t off)
++{
++    if (rt == 31) {
++        x_st_i(c, 1, HR_ENV, off, 0);
++    } else {
++        x_st(c, 1, macl_rx(c, rt), HR_ENV, off);
++    }
++}
++
++/* literal 64-bit value into guest rt (31 = discarded) */
++static void emit_movi_gpr(MaclCtx *c, int rt, uint64_t v)
++{
++    if (rt != 31) {
++        x_mov_ri(c, macl_wx(c, rt), v);
++    }
++}
++
++static void tr_nzcv(MaclCtx *c, bool isread, int rt)
++{
++    macl_flags_to_env(c);
++    macl_flags_clobber(c);
++    if (isread) {
++        if (rt == 31) {
++            return;
++        }
++        /*
++         * env->ZF and env->NF are not canonical: cpsr_write stores ZF = ~val & CPSR_Z
++         * (0 or 0x40000000) and NF = val (low bits arbitrary), and TCG's flag code
++         * leaves the raw result word in ZF/NF.  Test them as gen_get_nzcv does.
++         */
++        x_ld(c, 0, HR_RAX, HR_ENV, MOFF_NF);
++        x_alu_ri(c, XA_AND, 0, HR_RAX, (int32_t)(1u << 31));
++        x_ld(c, 0, HR_RCX, HR_ENV, MOFF_ZF);
++        x_alu_ri(c, XA_CMP, 0, HR_RCX, 0);
++        x_setcc(c, XC_E, HR_RCX);
++        x_movzx8(c, HR_RCX, HR_RCX);
++        x_shift_ri(c, XS_SHL, 0, HR_RCX, 30);
++        x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RCX);
++        x_ld(c, 0, HR_RCX, HR_ENV, MOFF_CF);             /* 0/1 */
++        x_shift_ri(c, XS_SHL, 0, HR_RCX, 29);
++        x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RCX);
++        x_ld(c, 0, HR_RCX, HR_ENV, MOFF_VF);             /* 0 or 0x80000000 */
++        x_shift_ri(c, XS_SHR, 0, HR_RCX, 3);
++        x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RCX);
++        {
++            int h = macl_wx(c, rt);
++            x_mov_rr(c, 0, h, HR_RAX);                   /* zero-extends */
++        }
++    } else {
++        if (rt == 31) {
++            x_mov_ri(c, HR_RAX, 0);
++        } else {
++            x_mov_rr(c, 0, HR_RAX, macl_rx(c, rt));
++        }
++        x_mov_rr(c, 0, HR_RCX, HR_RAX);
++        x_alu_ri(c, XA_AND, 0, HR_RCX, (int32_t)(1u << 31));
++        x_st(c, 0, HR_RCX, HR_ENV, MOFF_NF);
++        x_mov_rr(c, 0, HR_RCX, HR_RAX);
++        x_shift_ri(c, XS_SHR, 0, HR_RCX, 30);
++        x_alu_ri(c, XA_AND, 0, HR_RCX, 1);
++        x_alu_ri(c, XA_XOR, 0, HR_RCX, 1);
++        x_st(c, 0, HR_RCX, HR_ENV, MOFF_ZF);
++        x_mov_rr(c, 0, HR_RCX, HR_RAX);
++        x_shift_ri(c, XS_SHR, 0, HR_RCX, 29);
++        x_alu_ri(c, XA_AND, 0, HR_RCX, 1);
++        x_st(c, 0, HR_RCX, HR_ENV, MOFF_CF);
++        x_mov_rr(c, 0, HR_RCX, HR_RAX);
++        x_alu_ri(c, XA_AND, 0, HR_RCX, 0x10000000);
++        x_shift_ri(c, XS_SHL, 0, HR_RCX, 3);
++        x_st(c, 0, HR_RCX, HR_ENV, MOFF_VF);
++    }
++}
++
++/* emit the generic runtime access for ri.  check: run accessfn/fgt check at runtime. */
++static void tr_sysreg_generic(MaclCtx *c, const ARMCPRegInfo *ri, bool isread, int rt,
++                              bool check, bool exit_tb)
++{
++    macl_slow_begin(c);
++    set_pc(c, c->pc);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_mov_ri(c, HR_RSI, c->insn);
++    x_mov_ri(c, HR_RDX, c->dc.current_el);
++    x_mov_ri(c, HR_RCX, (uintptr_t)ri);
++    if (!isread && rt != 31) {
++        macl_arg_gpr(c, HR_R8, rt);
++    } else {
++        x_mov_ri(c, HR_R8, 0);
++    }
++    x_mov_ri(c, HR_R9, check ? 1 : 0);
++    x_call_abs(c, macl_sys_exec);
++    macl_slow_end(c, -1);
++    if (isread && rt != 31) {
++        x_mov_rr(c, 1, macl_wx(c, rt), HR_RAX);
++    }
++    if (exit_tb) {
++        exit_to_loop(c, c->pc + 4);
++    }
++}
++
++/* raise UNDEF for an unknown or inaccessible sysreg, as gen_sysreg_undef does */
++static bool sysreg_undef(MaclCtx *c, bool isread, int op0, int op1, int op2,
++                         int crn, int crm, int rt)
++{
++    uint32_t syndrome;
++
++    if (isread && dc_isar_feature(aa64_idst, &c->dc) &&
++        arm_cpreg_encoding_in_idspace(op0, op1, op2, crn, crm)) {
++        syndrome = syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread);
++    } else {
++        syndrome = syn_uncategorized();
++    }
++    emit_exception(c, 0, EXCP_UDEF, syndrome, -1);
++    return true;
++}
++
++/* the MRS/MSR/SYS/SYSL family: instruction word has 1101 0101 00 in bits 31:22 */
++static bool tr_sysreg(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    bool isread = extract32(insn, 21, 1);
++    int op0 = extract32(insn, 19, 2), op1 = extract32(insn, 16, 3);
++    int crn = extract32(insn, 12, 4), crm = extract32(insn, 8, 4), op2 = extract32(insn, 5, 3);
++    int rt = extract32(insn, 0, 5);
++    uint32_t key = ENCODE_AA64_CP_REG(op0, op1, crn, crm, op2);
++    const ARMCPRegInfo *ri;
++    bool need_helper, exit_tb;
++    uint32_t syndrome;
++
++    if (crn == 11 || crn == 15) {
++        /* TIDCP trap takes precedence over "no such register" and access checks */
++        syndrome = syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread);
++        if (c->dc.current_el == 0) {
++            if (dc_isar_feature(aa64_tidcp1, &c->dc)) {
++                call_env_i32(c, HELPER(tidcp_el0), 2, syndrome);
++            }
++        } else if (c->dc.current_el == 1) {
++            call_env_i32(c, HELPER(tidcp_el1), 2, syndrome);
++        }
++    }
++
++    ri = get_arm_cp_reginfo(c->dc.cp_regs, key);
++    if (!ri) {
++        return sysreg_undef(c, isread, op0, op1, op2, crn, crm, rt);
++    }
++    if (c->dc.nv || c->dc.nv2) {
++        return false;
++    }
++    if (!cp_access_ok(c->dc.current_el, ri, isread)) {
++        return sysreg_undef(c, isread, op0, op1, op2, crn, crm, rt);
++    }
++    if (ri->vhe_redir_to_el2 && c->dc.current_el == 2 && c->dc.e2h) {
++        key = ri->vhe_redir_to_el2;
++        ri = get_arm_cp_reginfo(c->dc.cp_regs, key);
++        if (!ri || !cp_access_ok(c->dc.current_el, ri, isread)) {
++            return false;
++        }
++    } else if (ri->vhe_redir_to_el01 && c->dc.current_el >= 2) {
++        if (!c->dc.e2h) {
++            return sysreg_undef(c, isread, op0, op1, op2, crn, crm, rt);
++        }
++        key = ri->vhe_redir_to_el01;
++        ri = get_arm_cp_reginfo(c->dc.cp_regs, key);
++        if (!ri || !cp_access_ok(c->dc.current_el, ri, isread)) {
++            return false;
++        }
++    }
++    need_helper = ri->accessfn != NULL;
++    if (!need_helper && ri->fgt) {
++        if ((ri->access & ~PL3_RW) == 0) {
++            need_helper = dc_isar_feature(aa64_fgwte3, &c->dc);
++        } else {
++            need_helper = c->dc.fgt_active;
++        }
++    }
++    /* FP/SVE/SME/FPMR access traps are translation-time in TCG; let TCG emit them */
++    if (((ri->type & ARM_CP_FPU) && c->dc.fp_excp_el) ||
++        ((ri->type & ARM_CP_SVE) && c->dc.sve_excp_el) ||
++        ((ri->type & ARM_CP_FPMR) && c->dc.fpmr_el) ||
++        (ri->type & ARM_CP_SME)) {
++        return false;
++    }
++
++    switch (ri->type & ARM_CP_SPECIAL_MASK) {
++    case 0:
++        break;
++    case ARM_CP_NOP:
++        return true;
++    case ARM_CP_NZCV:
++        tr_nzcv(c, isread, rt);
++        return true;
++    case ARM_CP_CURRENTEL:
++        emit_movi_gpr(c, rt, (uint64_t)c->dc.current_el << 2);
++        return true;
++    default:
++        return false;                    /* DC ZVA, GCS ops, DC GVA: TCG */
++    }
++
++    /* ---- inline fast paths for the hot registers ---- */
++    if (op0 == 3 && crn == 4 && crm == 1 && op2 == 0 && op1 == 0) {
++        /*
++         * SP_EL0: UNDEF when PSTATE.SP == 0 (sp_el0_access).  The slow path is emitted
++         * out of line after the fast code with the register-cache state saved from before
++         * the fast path's cache mutations, as the x86 code there is only reachable from
++         * the branch: emit_exception() syncs whatever st says is dirty.
++         */
++        MaclRegState st0, st1;
++        int slow, done = -1;
++
++        macl_flags_clobber(c);
++        st0 = c->st;
++        x_test_mi(c, 0, HR_ENV, (int32_t)offsetof(CPUARMState, pstate), PSTATE_SP);
++        slow = x_jcc(c, XC_E);
++        if (isread) {
++            emit_field_read(c, rt, (int32_t)offsetof(CPUARMState, sp_el[0]));
++            done = x_jmp(c);
++        } else {
++            emit_field_write(c, rt, (int32_t)offsetof(CPUARMState, sp_el[0]));
++            exit_to_loop(c, c->pc + 4);
++        }
++        x_patch_here(c, slow);
++        st1 = c->st;
++        c->st = st0;
++        emit_exception(c, 0, EXCP_UDEF, syn_uncategorized(), -1);
++        c->st = st1;
++        if (isread) {
++            /* the exception path does not return; the fast path rejoins after it */
++            c->ended = false;
++            x_patch_here(c, done);
++        }
++        return true;
++    }
++    if (op0 == 3 && crn == 13 && crm == 0 && op1 == 3 && (op2 == 2 || op2 == 3)) {
++        /* TPIDR_EL0, TPIDRRO_EL0: plain field (access already checked) */
++        int32_t off = (int32_t)(op2 == 2 ? offsetof(CPUARMState, cp15.tpidr_el[0])
++                                         : offsetof(CPUARMState, cp15.tpidrro_el[0]));
++        if (isread) {
++            emit_field_read(c, rt, off);
++            return true;
++        }
++        emit_field_write(c, rt, off);
++        exit_to_loop(c, c->pc + 4);
++        return true;
++    }
++    if (op0 == 3 && crn == 13 && crm == 0 && op1 == 0 && op2 == 4) {
++        /* TPIDR_EL1 */
++        if (isread) {
++            emit_field_read(c, rt, (int32_t)offsetof(CPUARMState, cp15.tpidr_el[1]));
++            return true;
++        }
++        emit_field_write(c, rt, (int32_t)offsetof(CPUARMState, cp15.tpidr_el[1]));
++        exit_to_loop(c, c->pc + 4);
++        return true;
++    }
++    if (op0 == 3 && crn == 4 && crm == 2 && op2 == 1 && c->dc.current_el != 0) {
++        /* DAIF at EL >= 1 (at EL0 aa64_daif_access depends on SCTLR_EL1.UMA: generic) */
++        if (isread) {
++            emit_field_read(c, rt, (int32_t)offsetof(CPUARMState, daif));
++            return true;
++        }
++        if (rt == 31) {
++            x_st_i(c, 1, HR_ENV, (int32_t)offsetof(CPUARMState, daif), 0);
++        } else {
++            macl_flags_clobber(c);
++            x_mov_rr(c, 1, HR_RAX, macl_rx(c, rt));
++            x_alu_ri(c, XA_AND, 1, HR_RAX, (int32_t)PSTATE_DAIF);
++            x_st(c, 1, HR_RAX, HR_ENV, (int32_t)offsetof(CPUARMState, daif));
++        }
++        exit_to_loop(c, c->pc + 4);
++        return true;
++    }
++
++    /* ---- generic path ---- */
++    exit_tb = (ri->type & ARM_CP_IO) ||
++              (isread ? false : !(ri->type & (ARM_CP_CONST | ARM_CP_SUPPRESS_TB_END)));
++    tr_sysreg_generic(c, ri, isread, rt, need_helper, exit_tb);
++    return true;
++}
++
+ bool macl_tr_sys(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -375,5 +722,8 @@ bool macl_tr_sys(MaclCtx *c)
+     if ((insn & 0xfff8f01f) == 0xd500401f) {
+         return tr_pstate(c);
+     }
++    if ((insn & 0xffc00000) == 0xd5000000 && extract32(insn, 19, 2) != 0) {
++        return tr_sysreg(c);
++    }
+     return false;
+ }
+-- 
+2.56.1
+

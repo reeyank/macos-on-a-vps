@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:10:36 +0000
+Subject: [PATCH 148/225] macl jc: drop the redundant barrier per insertion;
+ DSTATS counts dispatch misses by kind
+
+tb_jmp_cache_set's qatomic_or is a seq-cst RMW, whose release side already
+orders the entry stores before the dirty bit, so the smp_mb() before it
+was a second fence on every jump-cache insertion (hundreds of millions
+per macOS run).
+
+DSTATS now prints the dispatch_miss calls by kind (direct, br/blr, ret,
+other), counted only when DSTATS is on.  Linux guest, one exec run:
+direct 116682, br/blr 11907, ret 124169, other 0.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c                | 6 ++++++
+ accel/tcg/tb-jmp-cache.h            | 6 ++++--
+ target/arm/tcg/macl/macl-dispatch.c | 6 ++++++
+ 3 files changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 0786ef0..317af4c 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -243,6 +243,8 @@ static const char *const ds_names[DS_N] = {
+ typedef struct { uint64_t v[2][DS_N]; char pad[64]; } MaclDStats;
+ static MaclDStats macl_dstats[64];
+ static int macl_dstats_on = -1;
++uint64_t macl_ds_kind[4];           /* dispatch_miss calls by kind (macl-dispatch.c) */
++bool macl_ds_kind_on;
+ 
+ static void macl_ds_insn_print(void);
+ static uint64_t macl_ds_irqbit[32];
+@@ -273,6 +275,9 @@ static void macl_dstats_print(void)
+                 tlbstat_kjc_split);
+     }
+ #endif
++    fprintf(stderr, "MACL dstats: dispatch-miss by kind    %12" PRIu64 " %12" PRIu64 " %12" PRIu64
++            " %12" PRIu64 " (direct,br/blr,ret,other)\n",
++            macl_ds_kind[0], macl_ds_kind[1], macl_ds_kind[2], macl_ds_kind[3]);
+     macl_ds_insn_print();
+     for (int b = 0; b < 32; b++) {
+         if (macl_ds_irqbit[b]) {
+@@ -323,6 +328,7 @@ static inline bool macl_ds_on(void)
+         macl_dstats_on = e && *e == '1';
+         if (macl_dstats_on) {
+             atexit(macl_dstats_print);
++            macl_ds_kind_on = true;
+         }
+     }
+     return macl_dstats_on;
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index 6d1846a..c745174 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -108,8 +108,10 @@ static inline void tb_jmp_cache_set(CPUJumpCache *jc, uint32_t h, vaddr pc,
+ 
+     jc->array[h].pc = pc;
+     qatomic_set(&jc->array[h].tb, tb);
+-    /* entry before bit: a concurrent clear that misses the entry leaves the bit set */
+-    smp_mb();
++    /*
++     * Entry before bit: a concurrent clear that misses the entry leaves the bit set.  qatomic_or
++     * is a seq-cst RMW, so its release side already orders the entry stores before the bit.
++     */
+     if (!(qatomic_read(w) & m)) {
+         qatomic_or(w, m);
+     }
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index c464e1c..ce2fd91 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -347,6 +347,12 @@ uint64_t macl_dispatch_stat_miss[4];
+ 
+ static const void *dispatch_miss(CPUArchState *env, int kind)
+ {
++    extern uint64_t macl_ds_kind[4];
++    extern bool macl_ds_kind_on;
++
++    if (unlikely(macl_ds_kind_on)) {
++        qatomic_inc(&macl_ds_kind[kind & 3]);
++    }
+     if (macl_stats_on) {
+         qatomic_inc(&macl_dispatch_stat_miss[kind & 3]);
+     }
+-- 
+2.56.1
+

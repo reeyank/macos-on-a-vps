@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:15:48 +0000
+Subject: [PATCH 193/225] macl/mem: TLB index with one rorx instead of mov +
+ shr
+
+rorx rcx, rax, PAGE_BITS - ENTRY_BITS leaves the rotated-in bits above any
+fast-table mask, so the following and gives the same index; -1 host insn per
+system-mode access, flag-neutral.  Coordinated with the tlb3 track (tlb3).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index e0feded..f2a9317 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -380,8 +380,11 @@ static void emit_probe(MaclCtx *c, MemStub *t, int n, bool is_write, bool rmw, u
+         x_test_ri(c, 0, HR_RAX, a_mask);
+         t->jcc_off[t->njcc++] = x_jcc(c, XC_NE);
+     }
+-    x_mov_rr(c, 1, HR_RCX, HR_RAX);
+-    x_shift_ri(c, XS_SHR, 1, HR_RCX, TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
++    /*
++     * rorx instead of mov+shr: the bits rotated in land at bit 64 - (PAGE_BITS - ENTRY_BITS) and up,
++     * above any fast mask (< 2^(32 - PAGE_BITS + ENTRY_BITS)), so the and clears them.
++     */
++    x_rorx_imm(c, 1, HR_RCX, HR_RAX, TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
+     x_alu_rm(c, XA_AND, 1, HR_RCX, HR_ENV, fast + offsetof(CPUTLBDescFast, mask));
+     x_alu_rm(c, XA_ADD, 1, HR_RCX, HR_ENV, fast + offsetof(CPUTLBDescFast, table));
+     if (n > 1) {
+-- 
+2.56.1
+

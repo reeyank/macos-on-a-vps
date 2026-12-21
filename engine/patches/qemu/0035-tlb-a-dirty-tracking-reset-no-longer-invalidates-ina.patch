@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:34:46 +0000
+Subject: [PATCH 035/225] tlb: a dirty-tracking reset no longer invalidates
+ inactive ASID banks
+
+tlb_reset_dirty marked every inactive bank stale, so each code-page
+protection threw away all other address spaces' translations. Mark them
+notdirty_pending instead and, on switch-in, set TLB_NOTDIRTY on every
+fast-path RAM write entry, which is what tlb_reset_dirty does over any range.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 41 +++++++++++++++++++++++++++++++++++------
+ 1 file changed, 35 insertions(+), 6 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index c48e4ba..8c4f0e8 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -281,12 +281,13 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+ /* host-mmu: TLB statistics, QEMU_TLBSTAT=<seconds> */
+ uint64_t tlbstat_fill[16], tlbstat_fullflush[16], tlbstat_lpflush, tlbstat_rangeflush,
+          tlbstat_pageflush, tlbstat_victim, tlbstat_synced, tlbstat_asid, tlbstat_resetdirty;
+-extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip;
++extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
++         tlbstat_bnotdirty;
+ extern uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_nosync, tlbstat_syncwait;
+ static void *tlbstat_thread(void *arg)
+ {
+     int secs = (intptr_t)arg;
+-    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0, pns = 0, psw = 0;
++    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0, pns = 0, psw = 0, pbnd = 0;
+     for (;;) {
+         char buf[1024]; int n = 0;
+         sleep(secs);
+@@ -305,11 +306,11 @@ static void *tlbstat_thread(void *arg)
+ #define D(x, p) ({ uint64_t _v = qatomic_read(&x); uint64_t _d = _v - p; p = _v; (unsigned long)_d; })
+         n += snprintf(buf + n, sizeof(buf) - n,
+                       " | lp %lu range %lu page %lu victim %lu synced %lu asid %lu rdirty %lu bank sw %lu hit %lu stale %lu"
+-                      " skip %lu | asidflush %lu ngdrop %lu gshare %lu | nosync %lu wait %lu\n",
++                      " skip %lu notdirty %lu | asidflush %lu ngdrop %lu gshare %lu | nosync %lu wait %lu\n",
+                       D(tlbstat_lpflush, plp), D(tlbstat_rangeflush, prf), D(tlbstat_pageflush, ppg),
+                       D(tlbstat_victim, pv), D(tlbstat_synced, ps), D(tlbstat_asid, pa), D(tlbstat_resetdirty, prd),
+                       D(tlbstat_bswitch, pbs), D(tlbstat_bhit, pbh), D(tlbstat_bstale, pbst),
+-                      D(tlbstat_bskip, pbsk), D(tlbstat_asidflush, paf), D(tlbstat_ngdrop, png), D(tlbstat_gshare, pgs),
++                      D(tlbstat_bskip, pbsk), D(tlbstat_bnotdirty, pbnd), D(tlbstat_asidflush, paf), D(tlbstat_ngdrop, png), D(tlbstat_gshare, pgs),
+                       D(tlbstat_nosync, pns), D(tlbstat_syncwait, psw));
+         fputs(buf, stderr);
+     }
+@@ -381,6 +382,12 @@ static bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry, vaddr page, vadd
+ typedef struct TLBBank {
+     int asid;                   /* -1: unused */
+     bool tlb_stale, jc_stale;
++    /*
++     * A dirty-tracking reset (tlb_reset_dirty) happened while the bank was
++     * inactive: on switch-in every fast-path RAM write gets TLB_NOTDIRTY,
++     * which is what tlb_reset_dirty does over any range.
++     */
++    bool notdirty_pending;
+     uint64_t lru;
+     CPUTLBDesc d[BANK_NIDX];
+     CPUTLBDescFast f[BANK_NIDX];
+@@ -393,7 +400,8 @@ typedef struct TLBBanks {
+ } TLBBanks;
+ static TLBBanks *tlbbanks[256];
+ static int asid_banks = -1;
+-uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip;
++uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
++         tlbstat_bnotdirty;
+ uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare;
+ 
+ int tlb_asid_banks(void)
+@@ -534,6 +542,8 @@ bool tlb_banks_flush_jmp_cache(CPUState *cpu)
+ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast);
+ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now);
+ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now);
++static void tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent,
++                                         uintptr_t start, uintptr_t length);
+ 
+ /* Switch the live EL1&0 tables to those tagged with @asid. */
+ void tlb_bank_switch(CPUState *cpu, int asid)
+@@ -601,6 +611,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+     cpu->tb_jmp_cache = nb->jc;
+     B->cur = nb - B->b;
+     if (nb->tlb_stale) {
++        nb->notdirty_pending = false;
+         qatomic_inc(&tlbstat_bstale);
+         for (int k = 0; k < BANK_NIDX; k++) {
+             tlb_mmu_resize_locked(&cpu->neg.tlb.d[k], cpu_tlb_fast(cpu, k), now);
+@@ -608,6 +619,24 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+         }
+         nb->tlb_stale = false;
+     }
++    if (nb->notdirty_pending) {
++        TLBSTAT(tlbstat_bnotdirty);
++        for (int k = 0; k < BANK_NIDX; k++) {
++            CPUTLBDesc *d = &cpu->neg.tlb.d[k];
++            CPUTLBDescFast *f = cpu_tlb_fast(cpu, k);
++            size_t n = tlb_n_entries(f);
++
++            for (size_t i = 0; i < n; i++) {
++                tlb_reset_dirty_range_locked(&d->fulltlb[i], &f->table[i],
++                                             0, UINTPTR_MAX);
++            }
++            for (int i = 0; i < CPU_VTLB_SIZE; i++) {
++                tlb_reset_dirty_range_locked(&d->vfulltlb[i], &d->vtable[i],
++                                             0, UINTPTR_MAX);
++            }
++        }
++    }
++    nb->notdirty_pending = false;
+     if (nb->jc_stale) {
+         for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+             qatomic_set(&nb->jc->array[i].tb, NULL);
+@@ -1623,7 +1652,7 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
+         if (B) {
+             for (int b = 0; b < B->n; b++) {
+                 if (b != B->cur && B->b[b].asid >= 0) {
+-                    B->b[b].tlb_stale = true;
++                    B->b[b].notdirty_pending = true;
+                 }
+             }
+         }
+-- 
+2.56.1
+

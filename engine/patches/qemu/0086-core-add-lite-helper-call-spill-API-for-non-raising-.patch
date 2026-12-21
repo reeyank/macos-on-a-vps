@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:40:08 +0000
+Subject: [PATCH 086/225] core: add lite helper-call spill API for non-raising
+ C helpers
+
+macl_slow_begin_lite/macl_slow_end_lite: for C helpers that never raise,
+longjmp or fault and never read guest GPRs/NZCV from env (gvec/SIMD and
+softfloat compute helpers).  Only dirty guest registers in caller-saved
+host homes are stored; dirty callee-saved homes (pinned RBX/R13-R15,
+R12) stay live across the call.  NZCV is materialised only when live
+after the instruction or read by it.
+
+macl_slow_prep_lite/macl_slow_save_lite: the same call behind a
+fast-path guard.  prep settles NZCV on every path, save stores dirty
+caller-saved registers at the slow label without changing the
+translation-time register state, so the state is valid at the join.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c | 66 +++++++++++++++++++++++++++++++++
+ target/arm/tcg/macl/macl.h      | 11 ++++++
+ 2 files changed, 77 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 4e7207b..9f6f5a7 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -324,6 +324,72 @@ void macl_slow_end(MaclCtx *c, int keep_hr)
+     }
+ }
+ 
++/*
++ * Lite helper call: for a C helper that can never raise or longjmp into cpu_loop_exit, never
++ * reads guest GPRs from env, and does not touch NZCV (the gvec/vector helpers).  Only dirty
++ * guest registers living in caller-saved host registers are stored to env; dirty registers in
++ * the callee-saved homes (RBX, R12-R15) stay live in their host registers across the call, and
++ * their env copies may stay stale until the next full spill.  Host NZCV is materialised only if
++ * the guest flags are live after this instruction.  GetPC-based fault attributions are not
++ * meaningful for a lite call, so it must not fault.  Uses only RCX like macl_slow_begin.
++ */
++/* NZCV must reach env if read later or by this very instruction (e.g. fccmp, fcsel) */
++static void lite_flags_settle(MaclCtx *c)
++{
++    MaclRegState *s = &c->st;
++
++    if (s->fl_state == MFL_HOST &&
++        (c->fl_live_after || (macl_flags_effect(c->insn) & MFE_READ))) {
++        flags_materialize(c);
++    }
++    s->fl_state = MFL_ENV;
++}
++
++void macl_slow_begin_lite(MaclCtx *c)
++{
++    MaclRegState *s = &c->st;
++
++    lite_flags_settle(c);
++    for (int g = 0; g < 32; g++) {
++        if (s->dirty & (1u << g)) {
++            int h = s->g2h[g];
++            if (h >= 0 && (CALLER_SAVED & (1 << h))) {
++                x_st(c, 1, h, HR_ENV, MOFF_X(g));
++                s->dirty &= ~(1u << g);
++            }
++        }
++    }
++}
++
++void macl_slow_end_lite(MaclCtx *c, int keep_hr)
++{
++    macl_slow_end(c, keep_hr);
++}
++
++/*
++ * Lite helper call on a conditional slow path (fast-path guard before the call).  Emit
++ * macl_slow_prep_lite on every path before the guard (the guard may clobber host EFLAGS), then
++ * macl_slow_save_lite at the slow label, the call, and macl_slow_end_lite.  The translation-time
++ * register state is left unchanged, so it stays valid at the join of both paths: dirty
++ * caller-saved registers are stored for the call and reloaded after it.
++ */
++void macl_slow_prep_lite(MaclCtx *c)
++{
++    lite_flags_settle(c);
++}
++
++void macl_slow_save_lite(MaclCtx *c)
++{
++    MaclRegState *s = &c->st;
++
++    for (int g = 0; g < 32; g++) {
++        int h = s->g2h[g];
++        if ((s->dirty & (1u << g)) && h >= 0 && (CALLER_SAVED & (1 << h))) {
++            x_st(c, 1, h, HR_ENV, MOFF_X(g));
++        }
++    }
++}
++
+ void macl_arg_gpr(MaclCtx *c, int argreg, int g)
+ {
+     x_ld(c, 1, argreg, HR_ENV, MOFF_X(g));
+diff --git a/target/arm/tcg/macl/macl.h b/target/arm/tcg/macl/macl.h
+index 120e7d7..79f518c 100644
+--- a/target/arm/tcg/macl/macl.h
++++ b/target/arm/tcg/macl/macl.h
+@@ -93,6 +93,17 @@ bool macl_flags_live_at(MaclCtx *c, uint64_t pc);  /* boundedly: is NZCV read be
+ void macl_slow_begin(MaclCtx *c);           /* flags+dirty regs -> env; EFLAGS dead afterwards */
+ void macl_slow_end(MaclCtx *c, int keep_hr);/* reload cached regs living in caller-saved hosts.
+                                              * Never hold a macl_wx() result across slow_begin. */
++/* Lite helper call for C helpers that cannot raise/longjmp, do not read guest GPRs or NZCV from
++ * env, and never fault (gvec/SIMD compute helpers): spills only dirty caller-saved host regs,
++ * keeps callee-saved dirty regs live, materialises flags only when c->fl_live_after. */
++void macl_slow_begin_lite(MaclCtx *c);
++void macl_slow_end_lite(MaclCtx *c, int keep_hr);
++/* Lite call behind a fast-path guard: prep on all paths before the guard, save at the slow
++ * label, then the call and macl_slow_end_lite.  Register state is unchanged at the join.
++ * After a lite begin/save, env holds stale guest GPRs: pass arguments with macl_rx, not
++ * macl_arg_gpr. */
++void macl_slow_prep_lite(MaclCtx *c);
++void macl_slow_save_lite(MaclCtx *c);
+ void macl_arg_gpr(MaclCtx *c, int argreg, int g);  /* after slow_begin: argreg = guest g */
+ 
+ /* block exits (each ends the block) */
+-- 
+2.56.1
+

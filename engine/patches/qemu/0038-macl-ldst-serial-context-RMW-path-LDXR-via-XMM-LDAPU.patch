@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:35:10 +0000
+Subject: [PATCH 038/225] macl ldst: serial-context RMW path, LDXR via XMM,
+ LDAPUR/STLUR routing
+
+- Serial TBs (system mode without CF_PARALLEL, i.e. smp=1 and the
+  cpu_exec_step_atomic TB) no longer decline LSE atomics, CAS/CASP and
+  store-exclusive: they do TCG's non-atomic load/op/store
+  (do_nonatomic_op_i64, nonatomic cmpxchg incl. 128-bit), keeping the old
+  value in XMM0 across the mem calls.  QEMU_MACL_LDST_SERIAL=1 forces this
+  path for differential testing in user mode.
+- Load-exclusive loads through macl_mem_ldv, so Rt == XZR, Rt == Rn and
+  Rt == Rt2 behave as TCG instead of declining.
+- LDAPUR*/STLUR* (bits 29:27 = 011) were never reached: route them.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-ldst.c | 295 +++++++++++++++++++++++++++------
+ 1 file changed, 245 insertions(+), 50 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-ldst.c b/target/arm/tcg/macl/a64-ldst.c
+index 2538954..bd1383a 100644
+--- a/target/arm/tcg/macl/a64-ldst.c
++++ b/target/arm/tcg/macl/a64-ldst.c
+@@ -70,6 +70,11 @@ static void x_mb_st_ld(MaclCtx *c)
+ static void x_vld(MaclCtx *c, int xmm, int base, int32_t disp) { x_vex_rm(c, 2, 1, 0, 0, 0x6f, xmm, 0, base, disp); }
+ static void x_vst(MaclCtx *c, int xmm, int base, int32_t disp) { x_vex_rm(c, 2, 1, 0, 0, 0x7f, xmm, 0, base, disp); }
+ static void x_vzero(MaclCtx *c, int xmm) { x_vex_rr(c, 1, 1, 0, 0, 0xef, xmm, xmm, xmm); }
++static void x_movq_rx(MaclCtx *c, int r, int xmm) { x_vex_rr(c, 1, 1, 1, 0, 0x7e, xmm, 0, r); }   /* vmovq r64, xmm */
++static void x_movq_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 1, 0, 0x6e, xmm, 0, r); }   /* vmovq xmm, r64 */
++static void x_pextrq1(MaclCtx *c, int r, int xmm) { x_vex_rr(c, 1, 3, 1, 0, 0x16, xmm, 0, r); x_e8(c, 1); }
++static void x_pinsrq1(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 3, 1, 0, 0x22, xmm, xmm, r); x_e8(c, 1); }
++static void x_vmov_xx(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 1, 0, 0, 0x6f, d, 0, s); }
+ 
+ /* ------------------------------------------------------------ helpers */
+ 
+@@ -479,56 +484,131 @@ static bool tr_ldst_pair(MaclCtx *c)
+ /* ------------------------------------------------- exclusives and ordered */
+ 
+ /*
+- * Locked read-modify-write on the host address.  In a serial TB (system mode without CF_PARALLEL,
+- * including the one cpu_exec_step_atomic runs after EXCP_ATOMIC) macl_mem_host could reach
+- * cpu_loop_exit_atomic for MMIO, which asserts in serial context; TCG uses a plain ld/op/st there.
++ * Read-modify-write forms.  With CF_PARALLEL they are locked x86 instructions on macl_mem_host's host
++ * address.  In a serial TB (system mode without CF_PARALLEL: smp=1, and the TB cpu_exec_step_atomic
++ * runs after EXCP_ATOMIC) macl_mem_host could reach cpu_loop_exit_atomic for MMIO, which asserts in
++ * serial context; there TCG uses a plain load / op / store (do_nonatomic_op_i64,
++ * tcg_gen_nonatomic_cmpxchg_*) and so do we, keeping the loaded value in XMM0 (XMM registers survive
++ * the mem calls).  QEMU_MACL_LDST_SERIAL=1 forces the serial path (for differential testing).
+  */
+-static bool rmw_ok(MaclCtx *c)
++static bool serial_ctx(MaclCtx *c)
+ {
++    static int force = -1;
++    if (force < 0) {
++        const char *e = getenv("QEMU_MACL_LDST_SERIAL");
++        force = e && *e == '1';
++    }
+ #ifdef CONFIG_USER_ONLY
+-    return true;
++    return force;
+ #else
+-    return tb_cflags(c->tb) & CF_PARALLEL;
++    return force || !(tb_cflags(c->tb) & CF_PARALLEL);
+ #endif
+ }
+ 
+-static bool tr_load_exclusive(MaclCtx *c, int rt, int rt2, int rn, int sz, bool pair)
++/* RDX = Xg (or 0 for XZR) */
++static void mov_rdx_or_zero(MaclCtx *c, int h)
+ {
+-    MemOp mop;
+-    int hn, h1, h2;
++    if (h < 0) {
++        x_mov_ri(c, HR_RDX, 0);
++    } else {
++        x_mov_rr(c, 1, HR_RDX, h);
++    }
++}
++
++/*
++ * Serial compare-and-swap of 1..8 bytes at Xn as tcg_gen_nonatomic_cmpxchg_i64: load, compare with
++ * zext(expected), store new or the old value back.  'exp' is a host reg, -1 (zero) or, if exp_env,
++ * expected is read from env at that offset.  new_hr is a host reg or -1 (zero).  Leaves old (zero-
++ * extended) in XMM0.
++ */
++static void serial_cmpxchg(MaclCtx *c, int hn, MemOp mop, int exp, int32_t exp_env, int new_hr)
++{
++    int size = mop & MO_SIZE;
+ 
+-    if (rt == 31 || rt == rn || (pair && (rt2 == 31 || rt2 == rn || rt2 == rt))) {
+-        return false;                    /* need the loaded value / the address after the load */
++    x_mov_rr(c, 1, HR_RAX, hn);
++    macl_mem_ldv(c, 0, mop & ~MO_SIGN, -1);
++    if (exp_env) {
++        x_ld(c, 1, HR_RDX, HR_ENV, exp_env);
++    } else {
++        mov_rdx_or_zero(c, exp);
+     }
+-    hn = macl_rx(c, rn);
+-    mop = atomic_align(c, hn, sz + pair);
++    x_zext(c, size, HR_RDX, HR_RDX);
++    x_movq_rx(c, HR_RAX, 0);
++    x_alu_rr(c, XA_CMP, 1, HR_RAX, HR_RDX);
++    mov_rdx_or_zero(c, new_hr);
++    x_cmov(c, XC_NE, 1, HR_RDX, HR_RAX);
++    x_movq_xr(c, 1, HR_RDX);
+     x_mov_rr(c, 1, HR_RAX, hn);
+-    if (!pair) {
+-        macl_mem_ld(c, rt, mop, -1, true);
+-        h1 = macl_rx(c, rt);
+-        x_st(c, 1, h1, HR_ENV, MOFF_EXCL_VAL);
+-    } else if (sz == 2) {
+-        /* one 64-bit access: rt = low half, rt2 = high half, exclusive_val = whole */
+-        macl_mem_ldp(c, rt, rt2, mop, -1, false);
+-        h1 = macl_rx(c, rt);
+-        h2 = macl_rx(c, rt2);
+-        macl_flags_clobber(c);
+-        x_mov_rr(c, 0, HR_RCX, h2);
+-        x_shift_ri(c, XS_SHL, 1, HR_RCX, 32);
+-        x_mov_rr(c, 0, HR_RDX, h1);
+-        x_alu_rr(c, XA_OR, 1, HR_RCX, HR_RDX);
+-        x_st(c, 1, HR_RCX, HR_ENV, MOFF_EXCL_VAL);
++    macl_mem_stv(c, 1, mop & ~MO_SIGN, -1);
++}
++
++/* serial 128-bit compare-and-swap (tcg_gen_nonatomic_cmpxchg_i128); old in XMM0, ZF not kept */
++static void serial_cmpxchg128(MaclCtx *c, int hn, MemOp mop, int elo, int ehi, bool exp_env,
++                              int nlo, int nhi)
++{
++    int j;
++
++    x_mov_rr(c, 1, HR_RAX, hn);
++    macl_mem_ldv(c, 0, mop, -1);
++    /* xmm1 = new */
++    mov_rdx_or_zero(c, nlo);
++    x_movq_xr(c, 1, HR_RDX);
++    mov_rdx_or_zero(c, nhi);
++    x_pinsrq1(c, 1, HR_RDX);
++    x_movq_rx(c, HR_RAX, 0);
++    x_pextrq1(c, HR_RCX, 0);
++    if (exp_env) {
++        x_alu_rm(c, XA_XOR, 1, HR_RAX, HR_ENV, MOFF_EXCL_VAL);
++        x_alu_rm(c, XA_XOR, 1, HR_RCX, HR_ENV, MOFF_EXCL_HIGH);
+     } else {
+-        macl_mem_ldp(c, rt, rt2, mop, -1, false);
+-        h1 = macl_rx(c, rt);
+-        h2 = macl_rx(c, rt2);
+-        x_st(c, 1, h1, HR_ENV, MOFF_EXCL_VAL);
+-        x_st(c, 1, h2, HR_ENV, MOFF_EXCL_HIGH);
++        if (elo >= 0) {
++            x_alu_rr(c, XA_XOR, 1, HR_RAX, elo);
++        }
++        if (ehi >= 0) {
++            x_alu_rr(c, XA_XOR, 1, HR_RCX, ehi);
++        }
+     }
+-    hn = macl_rx(c, rn);
++    x_alu_rr(c, XA_OR, 1, HR_RAX, HR_RCX);
++    j = x_jcc(c, XC_E);
++    x_vmov_xx(c, 1, 0);
++    x_patch_here(c, j);
+     x_mov_rr(c, 1, HR_RAX, hn);
++    macl_mem_stv(c, 1, mop, -1);
++}
++
++static bool tr_load_exclusive(MaclCtx *c, int rt, int rt2, int rn, int sz, bool pair)
++{
++    MemOp mop;
++    int hn, h;
++
++    /* value -> XMM0 (zero-extended), monitor address parked in XMM1 until the load has succeeded */
++    hn = macl_rx(c, rn);
++    mop = atomic_align(c, hn, sz + pair);
+     macl_flags_clobber(c);
++    x_mov_rr(c, 1, HR_RAX, hn);
+     clean_tbi_rax(c);
++    x_movq_xr(c, 1, HR_RAX);
++    x_mov_rr(c, 1, HR_RAX, hn);
++    macl_mem_ldv(c, 0, mop, -1);
++    x_movq_rx(c, HR_RAX, 0);
++    x_st(c, 1, HR_RAX, HR_ENV, MOFF_EXCL_VAL);
++    if (pair && sz == 3) {
++        x_pextrq1(c, HR_RDX, 0);
++        x_st(c, 1, HR_RDX, HR_ENV, MOFF_EXCL_HIGH);
++    } else if (pair) {
++        x_mov_rr(c, 1, HR_RDX, HR_RAX);
++        x_shift_ri(c, XS_SHR, 1, HR_RDX, 32);
++        x_mov_rr(c, 0, HR_RAX, HR_RAX);
++    }
++    if (rt != 31) {
++        h = macl_wx(c, rt);
++        x_mov_rr(c, 1, h, HR_RAX);
++    }
++    if (pair && rt2 != 31) {
++        h = macl_wx(c, rt2);
++        x_mov_rr(c, 1, h, HR_RDX);
++    }
++    x_movq_rx(c, HR_RAX, 1);
+     x_st(c, 1, HR_RAX, HR_ENV, MOFF_EXCL_ADDR);
+     return true;
+ }
+@@ -573,9 +653,6 @@ static bool tr_store_exclusive(MaclCtx *c, int rs, int rt, int rt2, int rn, int
+     MemOp mop;
+     int hn, h1, h2 = -1, jfail, jdone;
+ 
+-    if (!rmw_ok(c)) {
+-        return false;
+-    }
+     hn = macl_rx(c, rn);
+     h1 = rx_or_zr(c, rt);
+     if (pair) {
+@@ -593,6 +670,43 @@ static bool tr_store_exclusive(MaclCtx *c, int rs, int rt, int rt2, int rn, int
+     clean_tbi_rax(c);
+     x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_ENV, MOFF_EXCL_ADDR);
+     jfail = x_jcc(c, XC_NE);
++    if (serial_ctx(c)) {
++        if (pair && sz == 3) {
++            serial_cmpxchg128(c, hn, mop, -1, -1, true, h1, h2);
++            x_movq_rx(c, HR_RAX, 0);
++            x_pextrq1(c, HR_RCX, 0);
++            x_alu_rm(c, XA_XOR, 1, HR_RAX, HR_ENV, MOFF_EXCL_VAL);
++            x_alu_rm(c, XA_XOR, 1, HR_RCX, HR_ENV, MOFF_EXCL_HIGH);
++            x_alu_rr(c, XA_OR, 1, HR_RAX, HR_RCX);
++        } else {
++            if (pair) {
++                /* new = rt2:rt (32 bits each), parked in XMM2 across the load */
++                mov_rdx_or_zero(c, h2);
++                x_shift_ri(c, XS_SHL, 1, HR_RDX, 32);
++                if (h1 >= 0) {
++                    x_mov_rr(c, 0, HR_RAX, h1);
++                    x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RAX);
++                }
++                x_movq_xr(c, 2, HR_RDX);
++                x_mov_rr(c, 1, HR_RAX, hn);
++                macl_mem_ldv(c, 0, mop, -1);
++                x_movq_rx(c, HR_RAX, 0);
++                x_ld(c, 1, HR_RDX, HR_ENV, MOFF_EXCL_VAL);
++                x_alu_rr(c, XA_CMP, 1, HR_RAX, HR_RDX);
++                x_movq_rx(c, HR_RDX, 2);
++                x_cmov(c, XC_NE, 1, HR_RDX, HR_RAX);
++                x_movq_xr(c, 1, HR_RDX);
++                x_mov_rr(c, 1, HR_RAX, hn);
++                macl_mem_stv(c, 1, mop, -1);
++            } else {
++                serial_cmpxchg(c, hn, mop, -1, MOFF_EXCL_VAL, h1);
++            }
++            x_movq_rx(c, HR_RAX, 0);
++            x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_ENV, MOFF_EXCL_VAL);
++        }
++        x_setcc(c, XC_NE, HR_RDX);
++        x_movzx8(c, HR_RDX, HR_RDX);
++    } else {
+     macl_mem_host(c, mop, -1);
+     if (pair && sz == 3) {
+         emit_cmpxchg_dbl(c, true, -1, -1, MOFF_EXCL_VAL, MOFF_EXCL_HIGH, h1, h2);
+@@ -624,6 +738,7 @@ static bool tr_store_exclusive(MaclCtx *c, int rs, int rt, int rt2, int rn, int
+         x_setcc(c, XC_NE, HR_RDX);
+         x_movzx8(c, HR_RDX, HR_RDX);
+     }
++    }
+     jdone = x_jmp(c);
+     x_patch_here(c, jfail);
+     x_mov_ri(c, HR_RDX, 1);
+@@ -672,7 +787,7 @@ static bool tr_excl(MaclCtx *c)
+             return L ? tr_load_exclusive(c, rt, rt2, rn, sz, true)
+                      : tr_store_exclusive(c, rs, rt, rt2, rn, sz, true);
+         }
+-        if (rt2 != 31 || !dc_isar_feature(aa64_lse, &c->dc) || ((rt | rs) & 1) || !rmw_ok(c)) {
++        if (rt2 != 31 || !dc_isar_feature(aa64_lse, &c->dc) || ((rt | rs) & 1)) {
+             return false;
+         }
+         /* CASP: single atomic access of 2 * (32 << size) bits */
+@@ -685,9 +800,40 @@ static bool tr_excl(MaclCtx *c)
+             hs2 = rx_or_zr(c, rs + 1);
+             ht1 = macl_rx(c, rt);
+             ht2 = rx_or_zr(c, rt + 1);
+-            x_mov_rr(c, 1, HR_RAX, hn);
+-            macl_mem_host(c, mop, -1);
+-            emit_cmpxchg_dbl(c, sz == 3, hs1, hs2, 0, 0, ht1, ht2);
++            if (serial_ctx(c)) {
++                if (sz == 3) {
++                    serial_cmpxchg128(c, hn, mop, hs1, hs2, false, ht1, ht2);
++                    x_movq_rx(c, HR_RAX, 0);
++                    x_pextrq1(c, HR_RDX, 0);
++                } else {
++                    /* XMM2 = rt2:rt, RDX = rs2:rs; compare with the loaded old value */
++                    mov_rdx_or_zero(c, ht2);
++                    x_shift_ri(c, XS_SHL, 1, HR_RDX, 32);
++                    x_mov_rr(c, 0, HR_RAX, ht1);
++                    x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RAX);
++                    x_movq_xr(c, 2, HR_RDX);
++                    x_mov_rr(c, 1, HR_RAX, hn);
++                    macl_mem_ldv(c, 0, mop, -1);
++                    mov_rdx_or_zero(c, hs2);
++                    x_shift_ri(c, XS_SHL, 1, HR_RDX, 32);
++                    x_mov_rr(c, 0, HR_RAX, hs1);
++                    x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RAX);
++                    x_movq_rx(c, HR_RAX, 0);
++                    x_alu_rr(c, XA_CMP, 1, HR_RAX, HR_RDX);
++                    x_movq_rx(c, HR_RDX, 2);
++                    x_cmov(c, XC_NE, 1, HR_RDX, HR_RAX);
++                    x_movq_xr(c, 1, HR_RDX);
++                    x_mov_rr(c, 1, HR_RAX, hn);
++                    macl_mem_stv(c, 1, mop, -1);
++                    x_movq_rx(c, HR_RAX, 0);
++                    x_mov_rr(c, 1, HR_RDX, HR_RAX);
++                    x_shift_ri(c, XS_SHR, 1, HR_RDX, 32);
++                }
++            } else {
++                x_mov_rr(c, 1, HR_RAX, hn);
++                macl_mem_host(c, mop, -1);
++                emit_cmpxchg_dbl(c, sz == 3, hs1, hs2, 0, 0, ht1, ht2);
++            }
+             x_mov_rr(c, sz == 3, macl_wx(c, rs), HR_RAX);
+             if (rs + 1 != 31) {
+                 x_mov_rr(c, sz == 3, macl_wx(c, rs + 1), HR_RDX);
+@@ -701,7 +847,7 @@ static bool tr_excl(MaclCtx *c)
+         }
+         return do_ordered(c, rt, rn, 0, size, L, false, false);
+     }
+-    if (rt2 != 31 || !dc_isar_feature(aa64_lse, &c->dc) || !rmw_ok(c)) {
++    if (rt2 != 31 || !dc_isar_feature(aa64_lse, &c->dc)) {
+         return false;
+     }
+     /* CAS */
+@@ -710,6 +856,13 @@ static bool tr_excl(MaclCtx *c)
+         MemOp mop = atomic_align(c, hn, size);
+         hs = rx_or_zr(c, rs);
+         ht = rx_or_zr(c, rt);
++        if (serial_ctx(c)) {
++            serial_cmpxchg(c, hn, mop, hs, 0, ht);
++            if (rs != 31) {
++                x_movq_rx(c, macl_wx(c, rs), 0);
++            }
++            return true;
++        }
+         x_mov_rr(c, 1, HR_RAX, hn);
+         macl_mem_host(c, mop, -1);
+         x_mov_rr(c, 1, HR_RCX, HR_RAX);
+@@ -734,6 +887,47 @@ static bool tr_excl(MaclCtx *c)
+ 
+ enum { AT_ADD, AT_CLR, AT_EOR, AT_SET, AT_SMAX, AT_SMIN, AT_UMAX, AT_UMIN, AT_SWP };
+ 
++static const int minmax_cc[] = { [AT_SMAX] = XC_G, [AT_SMIN] = XC_L, [AT_UMAX] = XC_A, [AT_UMIN] = XC_B };
++
++/* do_nonatomic_op_i64: load, op, store, Xt = zext(old) */
++static bool serial_atomic(MaclCtx *c, int op, int size, bool sign, int hn, int hs, int rt, MemOp mop)
++{
++    x_mov_rr(c, 1, HR_RAX, hn);
++    macl_mem_ldv(c, 0, mop & ~MO_SIGN, -1);
++    x_movq_rx(c, HR_RAX, 0);
++    if (op >= AT_SMAX && op <= AT_UMIN) {
++        if (sign) {
++            x_sext32(c, size, HR_RAX, HR_RAX);
++        }
++        if (hs < 0) {
++            x_mov_ri(c, HR_RDX, 0);
++        } else if (sign) {
++            x_sext32(c, size, HR_RDX, hs);
++        } else {
++            x_zext(c, size, HR_RDX, hs);
++        }
++        x_alu_rr(c, XA_CMP, size == 3, HR_RAX, HR_RDX);
++        x_cmov(c, minmax_cc[op], 1, HR_RDX, HR_RAX);
++    } else {
++        mov_rdx_or_zero(c, hs);
++        switch (op) {
++        case AT_ADD: x_alu_rr(c, XA_ADD, 1, HR_RDX, HR_RAX); break;
++        case AT_CLR: x_vex_rr(c, 0, 2, 1, 0, 0xf2, HR_RDX, HR_RDX, HR_RAX); break;
++        case AT_EOR: x_alu_rr(c, XA_XOR, 1, HR_RDX, HR_RAX); break;
++        case AT_SET: x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RAX); break;
++        default: break;                                  /* SWP: new = Xs */
++        }
++    }
++    x_movq_xr(c, 1, HR_RDX);
++    x_mov_rr(c, 1, HR_RAX, hn);
++    macl_mem_stv(c, 1, mop & ~MO_SIGN, -1);
++    if (rt != 31) {
++        x_movq_rx(c, HR_RAX, 0);
++        x_zext(c, size, macl_wx(c, rt), HR_RAX);
++    }
++    return true;
++}
++
+ static bool tr_atomic(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -760,7 +954,7 @@ static bool tr_atomic(MaclCtx *c)
+     } else {
+         op = opc;
+     }
+-    if (!dc_isar_feature(aa64_lse, &c->dc) || !rmw_ok(c)) {
++    if (!dc_isar_feature(aa64_lse, &c->dc)) {
+         return false;
+     }
+     sign = op == AT_SMAX || op == AT_SMIN;
+@@ -768,6 +962,9 @@ static bool tr_atomic(MaclCtx *c)
+     mop = atomic_align(c, hn, size | (sign ? MO_SIGN : 0));
+     hs = rx_or_zr(c, rs);
+     ht = rt == 31 ? -1 : 0;
++    if (serial_ctx(c)) {
++        return serial_atomic(c, op, size, sign, hn, hs, rt, mop);
++    }
+     x_mov_rr(c, 1, HR_RAX, hn);
+     macl_mem_host(c, mop, -1);
+     /* EFLAGS are dead here (the mem call consumed the lazy state) */
+@@ -808,8 +1005,6 @@ static bool tr_atomic(MaclCtx *c)
+     /* cmpxchg loop.  RCX = host address, RAX = old (extended for the compare), RDX = new */
+     {
+         int top, jok;
+-        static const int mmcc[] = { [AT_SMAX] = XC_G, [AT_SMIN] = XC_L, [AT_UMAX] = XC_A,
+-                                    [AT_UMIN] = XC_B };
+         bool cw = size == 3;           /* compare width for min/max: 64 for X, else 32 */
+ 
+         x_mov_rr(c, 1, HR_RCX, HR_RAX);
+@@ -847,7 +1042,7 @@ static bool tr_atomic(MaclCtx *c)
+         case AT_SET: x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RAX); break;
+         default:
+             x_alu_rr(c, XA_CMP, cw, HR_RAX, HR_RDX);
+-            x_cmov(c, mmcc[op], 1, HR_RDX, HR_RAX);
++            x_cmov(c, minmax_cc[op], 1, HR_RDX, HR_RAX);
+             break;
+         }
+         x_sized_rm(c, 0xb0 | X_0F | X_LOCK, 0xb1 | X_0F | X_LOCK, size, HR_RDX, HR_RCX, 0);
+@@ -1027,14 +1222,14 @@ bool macl_tr_ldst(MaclCtx *c)
+         if (extract32(insn, 24, 3) == 0 && !extract32(insn, 26, 1)) {
+             return tr_excl(c);
+         }
+-        if ((insn & 0x3f200c00) == 0x19000000) {
+-            return tr_ldapr_stlr_i(c);
+-        }
+         return false;
+-    case 3:                                          /* 011: literal, MOPS */
++    case 3:                                          /* 011: literal, LDAPUR/STLUR, MOPS */
+         if (extract32(insn, 24, 2) == 0) {
+             return tr_ld_lit(c);
+         }
++        if ((insn & 0x3f200c00) == 0x19000000) {
++            return tr_ldapr_stlr_i(c);
++        }
+         if (extract32(insn, 24, 2) == 1 && extract32(insn, 10, 2) == 1 && !extract32(insn, 21, 1)) {
+             return tr_mops(c);
+         }
+-- 
+2.56.1
+

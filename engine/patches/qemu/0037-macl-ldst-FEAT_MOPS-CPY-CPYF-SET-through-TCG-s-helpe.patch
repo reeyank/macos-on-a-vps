@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:30:39 +0000
+Subject: [PATCH 037/225] macl ldst: FEAT_MOPS CPY*/CPYF*/SET* through TCG's
+ helpers
+
+Same syndrome and MTE descriptors as do_CPY/do_SET; the helpers rewrite
+Xd/Xs/Xn and NZCV in env, so cached copies are reloaded afterwards.  SETG*
+(MTE) and the UNPREDICTABLE register overlaps decline.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-ldst.c | 68 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 67 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-ldst.c b/target/arm/tcg/macl/a64-ldst.c
+index 826c31a..2538954 100644
+--- a/target/arm/tcg/macl/a64-ldst.c
++++ b/target/arm/tcg/macl/a64-ldst.c
+@@ -953,6 +953,69 @@ static bool tr_ldra(MaclCtx *c)
+     return true;
+ }
+ 
++/* ------------------------------------------------------------ FEAT_MOPS */
++
++/* reload guest g from env if it is cached (a helper rewrote env->xregs[g]) */
++static void refresh_gpr(MaclCtx *c, int g)
++{
++    if (c->st.g2h[g] >= 0) {
++        int h = macl_wx(c, g);
++        x_ld(c, 1, h, HR_ENV, MOFF_X(g));
++    }
++}
++
++/* CPY* / SET* through TCG's own helpers (they update Xd/Xs/Xn and NZCV in env) */
++static bool tr_mops(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int rs = extract32(insn, 16, 5), rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    uint32_t syndrome, wdesc = 0, rdesc = 0;
++    void *fn;
++    bool is_set = (insn & 0xffe00c00) == 0x19c00400;
++
++    if (!dc_isar_feature(aa64_mops, &c->dc)) {
++        return false;
++    }
++    if (is_set) {
++        static void *const sfn[3] = { HELPER(setp), HELPER(setm), HELPER(sete) };
++        int op2 = extract32(insn, 14, 2), unpriv = extract32(insn, 12, 1);
++        if (op2 == 3 || rs == rn || rs == rd || rn == rd || rd == 31 || rn == 31) {
++            return false;
++        }
++        syndrome = syn_mop(true, false, (extract32(insn, 13, 1) << 1) | unpriv, op2 == 2, false, true,
++                           rd, rs, rn);
++        wdesc = FIELD_DP32(0, MTEDESC, MIDX, macl_mem_index(c, unpriv));
++        fn = sfn[op2];
++    } else {
++        static void *const cfn[2][3] = {
++            { HELPER(cpyfp), HELPER(cpyfm), HELPER(cpyfe) },
++            { HELPER(cpyp), HELPER(cpym), HELPER(cpye) },
++        };
++        int op1 = extract32(insn, 22, 2), options = extract32(insn, 12, 4);
++        if ((insn & 0xfa200c00) != 0x18000400 || op1 == 3 || extract32(insn, 24, 2) != 1 ||
++            rs == rn || rs == rd || rn == rd || rd == 31 || rs == 31 || rn == 31) {
++            return false;
++        }
++        syndrome = syn_mop(false, false, options, op1 == 2, false, true, rd, rs, rn);
++        wdesc = FIELD_DP32(0, MTEDESC, MIDX, macl_mem_index(c, extract32(options, 0, 1)));
++        rdesc = FIELD_DP32(0, MTEDESC, MIDX, macl_mem_index(c, extract32(options, 1, 1)));
++        fn = cfn[extract32(insn, 26, 1)][op1];
++    }
++    macl_slow_begin(c);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_mov_ri(c, HR_RSI, syndrome);
++    x_mov_ri(c, HR_RDX, wdesc);
++    x_mov_ri(c, HR_RCX, rdesc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
++    refresh_gpr(c, rd);
++    refresh_gpr(c, rn);
++    if (!is_set) {
++        refresh_gpr(c, rs);
++    }
++    return true;
++}
++
+ /* ----------------------------------------------------------------- entry */
+ 
+ bool macl_tr_ldst(MaclCtx *c)
+@@ -968,10 +1031,13 @@ bool macl_tr_ldst(MaclCtx *c)
+             return tr_ldapr_stlr_i(c);
+         }
+         return false;
+-    case 3:                                          /* 011: literal */
++    case 3:                                          /* 011: literal, MOPS */
+         if (extract32(insn, 24, 2) == 0) {
+             return tr_ld_lit(c);
+         }
++        if (extract32(insn, 24, 2) == 1 && extract32(insn, 10, 2) == 1 && !extract32(insn, 21, 1)) {
++            return tr_mops(c);
++        }
+         return false;
+     case 5:                                          /* 101: pairs */
+         if (extract32(insn, 25, 1) == 0) {
+-- 
+2.56.1
+

@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:47:31 +0000
+Subject: [PATCH 089/225] macl core: count tier instructions per vCPU instead
+ of in one shared counter
+
+With QEMU_MACL_STATS every TB entry did movabs rax,&counter; add [rax],n
+on a single global word, so all vCPUs bounced its cache line on every
+block (the bench track's macOS perf: the hottest JIT addresses were this
+prologue).  Count into env->macl_insns instead (add [rbp+disp32],n) and
+sum over CPU_FOREACH when dumping.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/cpu.h                |  3 +++
+ target/arm/tcg/macl/macl-core.c |  8 ++++----
+ target/arm/tcg/macl/macl-rt.c   | 10 +++++-----
+ target/arm/tcg/macl/macl.h      |  1 -
+ 4 files changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index 5c9412d..1aa7c9c 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -779,6 +779,9 @@ typedef struct CPUArchState {
+     /* Internal CPU feature flags.  */
+     uint64_t features;
+ 
++    /* MACL engine: guest insns this vCPU ran on the tier (QEMU_MACL_STATS only) */
++    uint64_t macl_insns;
++
+     /* PMSAv7 MPU */
+     struct {
+         uint32_t *drbar;
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index e5258e3..0fa20e6 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -786,10 +786,11 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+     tb->macl_tramp[0] = tb->macl_tramp[1] = TB_JMP_OFFSET_INVALID;
+     {
+     int hot = c->p - c->buf;
++    int stats_imm_off = 0;
+     if (macl_stats_on) {
+-        /* patched below with the instruction count */
+-        x_e8(c, 0x48); x_e8(c, 0xb8); x_e64(c, (uintptr_t)macl_stats_macl_counter());
+-        x_alu_mi(c, XA_ADD, 1, HR_RAX, 0, 0x7fffffff);
++        /* per-vCPU counter (a shared one ping-pongs its cache line); patched with the count */
++        x_alu_mi(c, XA_ADD, 1, HR_ENV, (int32_t)offsetof(CPUARMState, macl_insns), 0x7fffffff);
++        stats_imm_off = c->p - c->buf - 4;
+     }
+     macl_mem_block_begin(c);
+     exitreq = -1;
+@@ -802,7 +803,6 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+         macl_dispatch_btype_entry(c);
+     }
+     {
+-        int stats_imm_off = macl_stats_on ? hot + 10 + 3 : 0;   /* movabs(10) + REX,81,modrm */
+ 
+         for (n = 0; n < n_max; n++) {
+             MaclRegState save = c->st;
+diff --git a/target/arm/tcg/macl/macl-rt.c b/target/arm/tcg/macl/macl-rt.c
+index df00240..d1854ae 100644
+--- a/target/arm/tcg/macl/macl-rt.c
++++ b/target/arm/tcg/macl/macl-rt.c
+@@ -28,8 +28,13 @@ static void macl_stats_dump(void)
+     macl_hle_stats_dump();
+     MaclBucket *order[2048];
+     uint64_t tcg = regime_exec, m = macl_stat_insns_macl;
++    CPUState *cpu;
+     int i;
+ 
++    CPU_FOREACH(cpu) {
++        m += qatomic_read(&cpu_env(cpu)->macl_insns);
++    }
++
+     for (i = 0; i < 2048; i++) {
+         order[i] = &buckets[i];
+         tcg += buckets[i].exec;
+@@ -88,11 +93,6 @@ bool macl_enabled(void)
+     return enabled;
+ }
+ 
+-uint64_t *macl_stats_macl_counter(void)
+-{
+-    return &macl_stat_insns_macl;
+-}
+-
+ /* insn == 0: declined because of the CPU regime, not an instruction */
+ void macl_stats_decline(uint32_t insn)
+ {
+diff --git a/target/arm/tcg/macl/macl.h b/target/arm/tcg/macl/macl.h
+index 79f518c..e86ebfa 100644
+--- a/target/arm/tcg/macl/macl.h
++++ b/target/arm/tcg/macl/macl.h
+@@ -162,7 +162,6 @@ extern bool macl_precise_flags;
+ extern uint64_t macl_stat_insns_macl, macl_stat_insns_tcg;
+ extern uint64_t macl_stat_tb_macl, macl_stat_tb_tcg;
+ void macl_stats_decline(uint32_t insn);     /* arms the exec counter for the TCG fallback TB */
+-uint64_t *macl_stats_macl_counter(void);
+ extern const void *tcg_macl_tb_ret_addr;    /* exported from the x86 TCG backend */
+ extern __thread uint64_t *translator_exec_counter;
+ 
+-- 
+2.56.1
+

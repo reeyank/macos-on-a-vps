@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:36:42 +0000
+Subject: [PATCH 112/225] macl dispatch: larger kernel jump cache (128K
+ entries, 512 per guest page) with per-cache geometry
+
+72% of the remaining kernel jump-cache misses were collisions inside one
+guest page (128 entries per page group for a page of up to 1024 TB
+starts).  CPUJumpCache now carries its geometry (size, page_bits) and a
+flexible array; tb_jmp_cache_index / tb_jmp_cache_page_index /
+tb_jmp_cache_page_size compute the same page-grouped hash for any
+geometry.  Every reader, filler and invalidator (tb_lookup, main-loop
+fill, tb_jmp_cache_inval_tb, page/range/full/bank clears) uses the
+geometry of the cache it selected with tb_jmp_cache_for, so fill and
+invalidation always agree.  Under QEMU_MACL=1 (system mode) the kernel
+cache is allocated at vCPU realize with 2^17 entries and 2^9 per page
+(2 MB per vCPU); bank caches keep 2^14 / 2^7.  The MACL inline probe
+hashes with the target's geometry (constant for direct slots, bt 55
+selects at run time).  TCG without MACL is unchanged (no split cache).
+
+Linux guest fork+exec loop: kernel helper lookups 981K -> 144K, kernel
+jc pc-collisions 966K -> 95K; exec min 0.747 -> 0.676 s (TCG 1.107 on
+the same noisy run), pipe median 0.549 -> 0.478.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c                | 16 +++++++-
+ accel/tcg/cputlb.c                  | 38 ++++++++-----------
+ accel/tcg/tb-hash.h                 | 28 ++++++++++++++
+ accel/tcg/tb-jmp-cache.h            | 32 ++++++++++++++--
+ accel/tcg/tb-maint.c                |  3 +-
+ accel/tcg/translate-all.c           |  6 +--
+ target/arm/tcg/macl/macl-dispatch.c | 59 ++++++++++++++++++++++++-----
+ 7 files changed, 140 insertions(+), 42 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 7319e60..26dbb38 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -333,8 +333,8 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+     /* we should never be trying to look up an INVALID tb */
+     tcg_debug_assert(!(s->cflags & CF_INVALID));
+ 
+-    hash = tb_jmp_cache_hash_func(s->pc);
+     jc = tb_jmp_cache_for(cpu->tb_jmp_cache, s->pc);
++    hash = tb_jmp_cache_index(jc, s->pc);
+ 
+     tb = qatomic_read(&jc->array[hash].tb);
+     if (likely(tb &&
+@@ -1142,8 +1142,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                  * We add the TB in the virtual pc hash table
+                  * for the fast lookup
+                  */
+-                h = tb_jmp_cache_hash_func(s.pc);
+                 jc = tb_jmp_cache_for(cpu->tb_jmp_cache, s.pc);
++                h = tb_jmp_cache_index(jc, s.pc);
+                 jc->array[h].pc = s.pc;
+                 qatomic_set(&jc->array[h].tb, tb);
+             }
+@@ -1241,6 +1241,18 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+     tcg_update_cflags(cpu);
+ 
+     cpu->tb_jmp_cache = tb_jmp_cache_new();
++#ifndef CONFIG_USER_ONLY
++    {
++        /*
++         * MACL (system mode): TTBR1-half TBs live in a separate, larger per-vCPU cache from
++         * the start (see tb_jmp_cache_for); the ASID banks share it.
++         */
++        const char *e = getenv("QEMU_MACL");
++        if (e && *e == '1') {
++            cpu->tb_jmp_cache->kjc = tb_jmp_cache_alloc(TB_JMP_KCACHE_BITS, TB_JMP_KPAGE_BITS);
++        }
++    }
++#endif
+     tlb_init(cpu);
+ #ifndef CONFIG_USER_ONLY
+     tcg_iommu_init_notifier_list(cpu);
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 3992701..9bacc4f 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -157,8 +157,8 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+     }
+     jc = tb_jmp_cache_for(jc, page_addr);
+ 
+-    i0 = tb_jmp_cache_hash_page(page_addr);
+-    for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
++    i0 = tb_jmp_cache_page_index(jc, page_addr);
++    for (i = 0; i < tb_jmp_cache_page_size(jc); i++) {
+         qatomic_set(&jc->array[i0 + i].tb, NULL);
+     }
+ }
+@@ -511,10 +511,10 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+             if (!b->jc_stale && b->jc) {
+                 for (vaddr off = 0; off <= l; off += TARGET_PAGE_SIZE) {
+                     vaddr pg = a + off - TARGET_PAGE_SIZE;
+-                    unsigned i0 = tb_jmp_cache_hash_page(pg);
+                     CPUJumpCache *bjc = tb_jmp_cache_for(b->jc, pg);
++                    unsigned i0 = tb_jmp_cache_page_index(bjc, pg);
+ 
+-                    for (int j = 0; j < TB_JMP_PAGE_SIZE; j++) {
++                    for (int j = 0; j < tb_jmp_cache_page_size(bjc); j++) {
+                         qatomic_set(&bjc->array[i0 + j].tb, NULL);
+                     }
+                 }
+@@ -538,9 +538,9 @@ bool tlb_banks_flush_jmp_cache(CPUState *cpu)
+         }
+     }
+     jc = cpu->tb_jmp_cache;
+-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+-        qatomic_set(&jc->array[i].tb, NULL);
+-        qatomic_set(&jc->kjc->array[i].tb, NULL);
++    tb_jmp_cache_clear(jc);
++    if (jc->kjc != jc) {
++        tb_jmp_cache_clear(jc->kjc);
+     }
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+     return true;
+@@ -575,9 +575,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+         if (cpu->tb_jmp_cache->kjc == cpu->tb_jmp_cache) {
+             CPUJumpCache *k = tb_jmp_cache_new();
+ 
+-            for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+-                qatomic_set(&cpu->tb_jmp_cache->array[i].tb, NULL);
+-            }
++            tb_jmp_cache_clear(cpu->tb_jmp_cache);
+             qatomic_set(&cpu->tb_jmp_cache->kjc, k);
+         }
+         qemu_spin_lock(&cpu->neg.tlb.c.lock);
+@@ -618,7 +616,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+             for (int k = 0; k < BANK_NIDX; k++) {
+                 tlb_mmu_init(&nb->d[k], &nb->f[k], now);
+             }
+-            nb->jc = g_new0(CPUJumpCache, 1);
++            nb->jc = tb_jmp_cache_new();
+             nb->jc->kjc = c->jc->kjc;
+         }
+         nb->asid = asid;
+@@ -658,9 +656,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+     }
+     nb->notdirty_pending = false;
+     if (nb->jc_stale) {
+-        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+-            qatomic_set(&nb->jc->array[i].tb, NULL);
+-        }
++        tb_jmp_cache_clear(nb->jc);
+         nb->jc_stale = false;
+     }
+     /*
+@@ -669,11 +665,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+      * another ASID's mapping: drop it on every switch, which is what a per-bank cache did.
+      */
+     if (tlb_kernel_ng[cpu->cpu_index & 255]) {
+-        CPUJumpCache *k = nb->jc->kjc;
+-
+-        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+-            qatomic_set(&k->array[i].tb, NULL);
+-        }
++        tb_jmp_cache_clear(nb->jc->kjc);
+     }
+     cpu->neg.tlb.c.dirty |= BANK_MASK;
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+@@ -1491,13 +1483,13 @@ static void tlb_jmp_cache_clear_live(CPUState *cpu, bool user_only)
+     if (!jc) {
+         return;
+     }
+-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
++    for (uint32_t i = 0; i < jc->size; i++) {
+         if (!user_only || !extract64(qatomic_read(&jc->array[i].pc), 55, 1)) {
+             qatomic_set(&jc->array[i].tb, NULL);
+         }
+-        if (!user_only && jc->kjc != jc) {
+-            qatomic_set(&jc->kjc->array[i].tb, NULL);
+-        }
++    }
++    if (!user_only && jc->kjc != jc) {
++        tb_jmp_cache_clear(jc->kjc);
+     }
+ }
+ 
+diff --git a/accel/tcg/tb-hash.h b/accel/tcg/tb-hash.h
+index f7b159f..925363e 100644
+--- a/accel/tcg/tb-hash.h
++++ b/accel/tcg/tb-hash.h
+@@ -51,6 +51,29 @@ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+            | (tmp & TB_JMP_ADDR_MASK));
+ }
+ 
++/* The same hashes for a cache of any geometry (CPUJumpCache size / page_bits). */
++static inline unsigned int tb_jmp_cache_index(const CPUJumpCache *jc, vaddr pc)
++{
++    int pb = jc->page_bits;
++    vaddr tmp = pc ^ (pc >> (TARGET_PAGE_BITS - pb));
++
++    return ((tmp >> (TARGET_PAGE_BITS - pb)) & (jc->size - (1u << pb))) |
++           (tmp & ((1u << pb) - 1));
++}
++
++static inline unsigned int tb_jmp_cache_page_index(const CPUJumpCache *jc, vaddr pc)
++{
++    int pb = jc->page_bits;
++    vaddr tmp = pc ^ (pc >> (TARGET_PAGE_BITS - pb));
++
++    return (tmp >> (TARGET_PAGE_BITS - pb)) & (jc->size - (1u << pb));
++}
++
++static inline unsigned int tb_jmp_cache_page_size(const CPUJumpCache *jc)
++{
++    return 1u << jc->page_bits;
++}
++
+ #else
+ 
+ /* In user-mode we can get better hashing because we do not have a TLB */
+@@ -59,6 +82,11 @@ static inline unsigned int tb_jmp_cache_hash_func(vaddr pc)
+     return (pc ^ (pc >> TB_JMP_CACHE_BITS)) & (TB_JMP_CACHE_SIZE - 1);
+ }
+ 
++static inline unsigned int tb_jmp_cache_index(const CPUJumpCache *jc, vaddr pc)
++{
++    return tb_jmp_cache_hash_func(pc);
++}
++
+ #endif /* CONFIG_SOFTMMU */
+ 
+ static inline
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index 2160417..334d02a 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -31,24 +31,50 @@ typedef struct CPUJumpCache {
+      * mappings stay warm across context switches; see tb_jmp_cache_for().
+      */
+     struct CPUJumpCache *kjc;
++    /*
++     * Geometry: @size entries; in system mode each guest page hashes to a group of
++     * 2^@page_bits consecutive entries (see tb-hash.h).  The default cache is
++     * TB_JMP_CACHE_BITS / TB_JMP_CACHE_BITS / 2; MACL's kernel cache is larger
++     * (TB_JMP_KCACHE_BITS / TB_JMP_KPAGE_BITS): kernel text is large and dense, and with
++     * 128 entries per page most kernel misses were collisions inside one page.
++     */
++    uint32_t size;
++    uint8_t page_bits;
+     struct {
+         TranslationBlock *tb;
+         vaddr pc;
+-    } array[TB_JMP_CACHE_SIZE];
++    } array[];
+ } CPUJumpCache;
+ 
++#define TB_JMP_KCACHE_BITS 17
++#define TB_JMP_KPAGE_BITS 9
++
+ /* The cache to use for virtual pc (or page) @pc. */
+ static inline CPUJumpCache *tb_jmp_cache_for(CPUJumpCache *jc, vaddr pc)
+ {
+     return (pc >> 55) & 1 ? jc->kjc : jc;
+ }
+ 
+-static inline CPUJumpCache *tb_jmp_cache_new(void)
++static inline CPUJumpCache *tb_jmp_cache_alloc(int bits, int page_bits)
+ {
+-    CPUJumpCache *jc = g_new0(CPUJumpCache, 1);
++    CPUJumpCache *jc = g_malloc0(sizeof(CPUJumpCache) + (sizeof(jc->array[0]) << bits));
+ 
+     jc->kjc = jc;
++    jc->size = 1u << bits;
++    jc->page_bits = page_bits;
+     return jc;
+ }
+ 
++static inline CPUJumpCache *tb_jmp_cache_new(void)
++{
++    return tb_jmp_cache_alloc(TB_JMP_CACHE_BITS, TB_JMP_CACHE_BITS / 2);
++}
++
++static inline void tb_jmp_cache_clear(CPUJumpCache *jc)
++{
++    for (uint32_t i = 0; i < jc->size; i++) {
++        qatomic_set(&jc->array[i].tb, NULL);
++    }
++}
++
+ #endif /* ACCEL_TCG_TB_JMP_CACHE_H */
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index eb8146f..0308ffe 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -902,10 +902,9 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
+             tcg_flush_jmp_cache(cpu);
+         }
+     } else {
+-        uint32_t h = tb_jmp_cache_hash_func(tb->pc);
+-
+         CPU_FOREACH(cpu) {
+             CPUJumpCache *jc = tb_jmp_cache_for(cpu->tb_jmp_cache, tb->pc);
++            uint32_t h = tb_jmp_cache_index(jc, tb->pc);
+ 
+             if (qatomic_read(&jc->array[h].tb) == tb) {
+                 qatomic_set(&jc->array[h].tb, NULL);
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 5e174ca..cbf278b 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -647,8 +647,8 @@ void tcg_flush_jmp_cache(CPUState *cpu)
+         return;
+     }
+ 
+-    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+-        qatomic_set(&jc->array[i].tb, NULL);
+-        qatomic_set(&jc->kjc->array[i].tb, NULL);
++    tb_jmp_cache_clear(jc);
++    if (jc->kjc != jc) {
++        tb_jmp_cache_clear(jc->kjc);
+     }
+ }
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 1a28075..7ad28ca 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -443,6 +443,32 @@ static void emit_enter_tb_rdx(MaclCtx *c)
+     x_jmp_m(c, HR_RDX, TB_OFF(tc.ptr));
+ }
+ 
++#ifndef CONFIG_USER_ONLY
++/*
++ * The cache, and so the hash geometry, the TBs at VA pc live in: the bank cache, or the
++ * kernel cache for a TTBR1-half pc (its geometry is fixed when the vCPU is realized).
++ */
++static const CPUJumpCache *jc_geom(MaclCtx *c, uint64_t pc)
++{
++    return tb_jmp_cache_for(c->cpu->tb_jmp_cache, pc);
++}
++
++/* rcx = tb_jmp_cache_index(g, rax) (clobbers rdx and EFLAGS) */
++static void emit_jc_hash(MaclCtx *c, const CPUJumpCache *g)
++{
++    int pb = g->page_bits, sh = TARGET_PAGE_BITS - pb;
++
++    x_mov_rr(c, 1, HR_RDX, HR_RAX);
++    x_shift_ri(c, XS_SHR, 1, HR_RDX, sh);
++    x_alu_rr(c, XA_XOR, 1, HR_RDX, HR_RAX);
++    x_mov_rr(c, 1, HR_RCX, HR_RDX);
++    x_shift_ri(c, XS_SHR, 1, HR_RCX, sh);
++    x_alu_ri(c, XA_AND, 0, HR_RCX, g->size - (1u << pb));
++    x_alu_ri(c, XA_AND, 0, HR_RDX, (1u << pb) - 1);
++    x_alu_rr(c, XA_OR, 0, HR_RCX, HR_RDX);
++}
++#endif
++
+ static void emit_slot(MaclCtx *c, SlotRefs *r, uint32_t idx, uint64_t pc, bool hash)
+ {
+     int at;
+@@ -597,7 +623,12 @@ static void emit_dispatch_slot(MaclCtx *c, int btype, int kind, int slot, uint64
+         x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_RDX, TB_OFF(pc));
+         probe[nprobe++] = x_jcc(c, XC_NE);
+         if (slot == SLOT_DIRECT) {
++#ifdef CONFIG_USER_ONLY
+             const_idx = tb_jmp_cache_hash_func(dest) * JC_ENT_SIZE + offsetof(CPUJumpCache, array);
++#else
++            const_idx = tb_jmp_cache_index(jc_geom(c, dest), dest) * JC_ENT_SIZE +
++                        offsetof(CPUJumpCache, array);
++#endif
+             x_alu_rm(c, XA_CMP, 1, HR_RDX, HR_R8, const_idx);
+         } else {
+             x_rip(c, &refs, 0x8b, 0, HR_RCX, 8);                 /* ecx = slot.idx */
+@@ -629,15 +660,25 @@ static void emit_dispatch_slot(MaclCtx *c, int btype, int kind, int slot, uint64
+         x_alu_rr(c, XA_XOR, 0, HR_RCX, HR_RAX);
+         x_alu_ri(c, XA_AND, 0, HR_RCX, TB_JMP_CACHE_SIZE - 1);
+ #else
+-        int sh = TARGET_PAGE_BITS - TB_JMP_PAGE_BITS;
+-        x_mov_rr(c, 1, HR_RDX, HR_RAX);
+-        x_shift_ri(c, XS_SHR, 1, HR_RDX, sh);
+-        x_alu_rr(c, XA_XOR, 1, HR_RDX, HR_RAX);
+-        x_mov_rr(c, 1, HR_RCX, HR_RDX);
+-        x_shift_ri(c, XS_SHR, 1, HR_RCX, sh);
+-        x_alu_ri(c, XA_AND, 0, HR_RCX, TB_JMP_PAGE_MASK);
+-        x_alu_ri(c, XA_AND, 0, HR_RDX, TB_JMP_ADDR_MASK);
+-        x_alu_rr(c, XA_OR, 0, HR_RCX, HR_RDX);
++        if (slot == SLOT_DIRECT) {
++            emit_jc_hash(c, jc_geom(c, dest));
++        } else {
++            const CPUJumpCache *gu = jc_geom(c, 0), *gk = jc_geom(c, -1);
++
++            if (gu->size == gk->size && gu->page_bits == gk->page_bits) {
++                emit_jc_hash(c, gu);
++            } else {
++                int kern, join;
++
++                x_bt_ri(c, 1, HR_RAX, 55);
++                kern = x_jcc(c, XC_B);
++                emit_jc_hash(c, gu);
++                join = x_jmp(c);
++                x_patch_here(c, kern);
++                emit_jc_hash(c, gk);
++                x_patch_here(c, join);
++            }
++        }
+ #endif
+         QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 16);
+         x_shift_ri(c, XS_SHL, 0, HR_RCX, 4);
+-- 
+2.56.1
+

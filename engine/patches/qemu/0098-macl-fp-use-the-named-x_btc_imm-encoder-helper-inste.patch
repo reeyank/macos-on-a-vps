@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:59:53 +0000
+Subject: [PATCH 098/225] macl fp: use the named x_btc_imm encoder helper
+ instead of a local raw btc
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 7 ++-----
+ 1 file changed, 2 insertions(+), 5 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 58afc62..36ad57c 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -53,9 +53,6 @@ static void x_vfma231(MaclCtx *c, int sz, int opc, int d, int vvvv, int rm)
+ /* scalar SSE op: dest = op(vvvv, rm); opc 58=add 5c=sub 59=mul 51=sqrt 5f=max 5d=min */
+ static void x_vsd(MaclCtx *c, int sz, int opc, int d, int vvvv, int rm)
+ { x_vex_rr(c, sz == FS_D ? 3 : 2, 1, sz == FS_D, 0, opc, d, vvvv, rm); }
+-/* btc reg, imm8: flip one bit (no named x_btc_imm helper yet; requested from tier2) */
+-static void x_btc(MaclCtx *c, int w, int r, int bit)
+-{ x_opc(c, 0xba | X_0F, w, 0, 0, r); x_e8(c, 0xc0 | (7 << 3) | (r & 7)); x_e8(c, bit); }
+ 
+ /* -------------------------------------------------------- helpers tables */
+ 
+@@ -686,7 +683,7 @@ static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, in
+     x_vmovld(c, sz, 1, HR_ENV, MOFF_V(rm));
+     x_vmovld(c, sz, 3, HR_ENV, MOFF_V(ra));
+     if (flip_b) {
+-        x_btc(c, w, HR_RAX, w ? 63 : 31);
++        x_btc_imm(c, w, HR_RAX, w ? 63 : 31);
+         x_vmovq_xr(c, w, 2, HR_RAX);
+     } else {
+         x_vmovap(c, 2, 3);
+@@ -721,7 +718,7 @@ static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, in
+     x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
+     x_patch_here(c, j_ex);
+     if (neg_n) {
+-        x_btc(c, w, HR_RAX, w ? 63 : 31);
++        x_btc_imm(c, w, HR_RAX, w ? 63 : 31);
+     }
+     fp_put(c, rd, ra, fs_bytes(sz), HR_RAX);
+     j_done = x_jmp(c);
+-- 
+2.56.1
+

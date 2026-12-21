@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:41:11 +0000
+Subject: [PATCH 144/225] macl simd-fp: reduce trans_PMULL_p64 to a decline
+ (a64-simd.c translates PMULL first)
+
+The PCLMULQDQ path here was unreachable; the decodetree output still calls trans_PMULL_p64, so
+keep a stub that declines to TCG.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 21 ++-------------------
+ 1 file changed, 2 insertions(+), 19 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index b5ef7ea..b47c4ae 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -615,27 +615,10 @@ static bool do_pmull(DisasContext *s, arg_qrrr_e *a, MFn *fn)
+ 
+ TRANS(PMULL_p8, do_pmull, a, HELPER(neon_pmull_h))
+ 
+-/* PMULL Vd.1q, Vn.1d, Vm.1d (q=0 low halves, PMULL2 q=1 high halves): one VPCLMULQDQ */
++/* PMULL.1q: macl_tr_simd (a64-simd.c) translates PMULL_p64 before this file is tried. */
+ static bool trans_PMULL_p64(DisasContext *s, arg_PMULL_p64 *a)
+ {
+-    MaclCtx *c = mc(s);
+-
+-    if (!dc_isar_feature(aa64_pmull, s)) {
+-        return false;
+-    }
+-    if (fp_access_check(s)) {
+-        if (cpuinfo & CPUINFO_PCLMUL) {
+-            x_vmovdqu_ld(c, 0, HR_ENV, MOFF_V(a->rn));
+-            x_vmovdqu_ld(c, 1, HR_ENV, MOFF_V(a->rm));
+-            /* vpclmulqdq xmm2, xmm0, xmm1, imm */
+-            x_vex_rr_imm8(c, 1, 3, 0, 0, 0x44, 2, 0, 1, a->q ? 0x11 : 0x00);
+-            x_vmovdqu_st(c, 2, HR_ENV, MOFF_V(a->rd));
+-            vec_clear_from(c, a->rd, 16);
+-        } else {
+-            gen_gvec_op3_ool(s, true, a->rd, a->rn, a->rm, a->q, HELPER(gvec_pmull_q));
+-        }
+-    }
+-    return true;
++    return false;
+ }
+ 
+ /* ------------------------------------------------------------ vector three same (FP) */
+-- 
+2.56.1
+

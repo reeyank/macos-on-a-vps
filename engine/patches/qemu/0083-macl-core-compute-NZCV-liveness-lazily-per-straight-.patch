@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:41:24 +0000
+Subject: [PATCH 083/225] macl core: compute NZCV liveness lazily per straight
+ run instead of to the page end
+
+The backward liveness pass walked every instruction up to max_insns (the
+page end, up to 512) and ran the bounded DFS for every branch on the way,
+although nearly every TB ends at its first branch.  Liveness never flows
+backwards across a block end, so each run is computed independently when
+translation reaches it; results are identical.  Linux boot to poweroff on
+-smp 4: 2.07-2.23 s -> 1.57-1.81 s wall, user CPU 2.43-2.75 -> 1.78-2.10 s.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c | 50 ++++++++++++++++++++++-----------
+ 1 file changed, 33 insertions(+), 17 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 6060a67..4e7207b 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -506,6 +506,35 @@ static bool exit_flags_live(MaclCtx *c, uint64_t pc, uint32_t insn)
+     return true;
+ }
+ 
++/*
++ * Backward NZCV liveness for the straight run starting at index 'from': up to and including the
++ * first block-ending instruction (or n_max - 1).  Liveness never flows backwards across a block
++ * end, so each run is independent and is computed only when translation reaches it; most TBs end
++ * at their first branch, which keeps the walk off the rest of the page.  Returns the index one
++ * past the run.
++ */
++static int flags_live_segment(MaclCtx *c, bool *live_after, int from, int n_max)
++{
++    int end = from;
++    bool live = true;
++
++    while (end < n_max - 1 && !(macl_flags_effect(ldl_le_p(c->code + end * 4)) & MFE_END)) {
++        end++;
++    }
++    for (int i = end; i >= from; i--) {
++        uint32_t insn = ldl_le_p(c->code + i * 4);
++        int fe = macl_flags_effect(insn);
++        if (fe & MFE_END) {
++            live_after[i] = macl_precise_flags || exit_flags_live(c, c->pc_first + i * 4, insn);
++            live = (fe & MFE_READ) || live_after[i];
++        } else {
++            live_after[i] = live || macl_precise_flags;
++            live = (fe & MFE_READ) || (!(fe & MFE_WRITE) && live);
++        }
++    }
++    return end + 1;
++}
++
+ /* --------------------------------------------------------------- driver */
+ 
+ static bool tr_insn(MaclCtx *c)
+@@ -552,7 +581,7 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+     uint32_t cflags = tb_cflags(tb);
+     uint8_t *highwater = tcg_ctx->code_gen_highwater;
+     bool live_after[TCG_MAX_INSNS];
+-    int n_max, n, exitreq;
++    int n_max, n, exitreq, live_done = 0;
+ 
+     if (!is_a64(cpu_env(cpu))) {
+         return MACL_DECLINE;
+@@ -608,22 +637,6 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+     }
+     c->st.dirty = pin_gmask;    /* entered hot: env is stale for every pinned register */
+ 
+-    /* backward NZCV liveness over the straight-line code */
+-    {
+-        bool live = true;
+-        for (int i = n_max - 1; i >= 0; i--) {
+-            uint32_t insn = ldl_le_p(c->code + i * 4);
+-            int fe = macl_flags_effect(insn);
+-            if (fe & MFE_END) {
+-                live_after[i] = macl_precise_flags || exit_flags_live(c, pc + i * 4, insn);
+-                live = (fe & MFE_READ) || live_after[i];
+-            } else {
+-                live_after[i] = live || macl_precise_flags;
+-                live = (fe & MFE_READ) || (!(fe & MFE_WRITE) && live);
+-            }
+-        }
+-    }
+-
+     tb->jmp_reset_offset[0] = TB_JMP_OFFSET_INVALID;
+     tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
+     tcg_ctx->gen_insn_data = tcg_malloc(sizeof(uint64_t) * n_max * INSN_START_WORDS);
+@@ -676,6 +689,9 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+             c->pc = pc + n * 4;
+             c->insn = ldl_le_p(c->code + n * 4);
+             c->pinned = 0;
++            if (n >= live_done) {
++                live_done = flags_live_segment(c, live_after, n, n_max);
++            }
+             c->fl_live_after = live_after[n];
+             c->syn = 0;
+             macl_rec_insn_begin(c);
+-- 
+2.56.1
+

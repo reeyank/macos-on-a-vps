@@ -1,0 +1,2536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:42:57 +0000
+Subject: [PATCH 090/225] macl simd: inline AdvSIMD integer ops over a
+ write-through XMM register cache
+
+Consecutive AdvSIMD instructions in a TB keep guest V registers in host XMM0..XMM12
+(XMM13..15 scratch). Every write goes through to env (and clears the SVE tail once per
+register per run), so helpers, exits, faults and rollbacks always see architectural state;
+the cache only skips redundant reloads. It survives gaps made of scalar integer
+instructions (a64-int.c, excluding crc32) and is dropped on anything else.
+
+Inline SSE/AVX2 instead of helper calls for:
+- shifts by immediate (all VSO ops, all sizes, scalar D forms), SSHLL/USHLL (UXTL/SXTL),
+  SSHL/USHL by register for 32/64-bit lanes
+- UZP/ZIP/TRN, EXT, single-register TBL/TBX, MOVI/MVNI/ORR/BIC imm, DUP, INS, UMOV/SMOV,
+  DUP to scalar
+- SABD/UABD/SABA/UABA, MUL/MLA/MLS (all sizes), indexed MUL/MLA/MLS, ADDP (vector and
+  scalar), SMAXP/SMINP/UMAXP/UMINP, SADDLP/UADDLP/SADALP/UADALP, RBIT, CLS/CLZ
+- SQADD/UQADD/SQSUB/UQSUB (8/16-bit), SQABS/SQNEG, SQDMULH/SQRDMULH (16-bit, vector and
+  indexed), XTN/SQXTN/SQXTUN/UQXTN (+2 forms), with QC ORed into vfp.qc like TCG's gvec ops
+- widening MULL/MLAL/MLSL/ADDL/SUBL/ABDL/ABAL for 8/16-bit sources, SDOT/UDOT
+- reductions ADDV/SADDLV/UADDLV/SMAXV/UMAXV/SMINV/UMINV
+- LD1/ST1 (multiple registers) and LD2/3/4, ST2/3/4 (one register each) as whole-vector
+  accesses with a runtime same-page guard; page-crossing accesses take TCG's per-element
+  path so partial-fault behaviour is unchanged
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 2184 +++++++++++++++++++++++++++++---
+ 1 file changed, 1999 insertions(+), 185 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 6615f6b..d5ac8b0 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -35,6 +35,106 @@ static void x_vmovd_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 0, 0, 0x6
+ static void x_vpinsrq1(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 3, 1, 0, 0x22, xmm, xmm, r); x_e8(c, 1); }
+ static void x_vpcmpeqb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x74, d, a, b); }
+ static void x_vpcmpeqd(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x76, d, a, b); }
++static void x_vpsubusb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xd8, d, a, b); }
++static void x_vmov_xx(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 1, 0, 0, 0x6f, d, 0, s); }
++static void x_vpacksswb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x63, d, a, b); }
++static void x_vpackssdw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x6b, d, a, b); }
++static void x_vpackuswb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x67, d, a, b); }
++static void x_vpackusdw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x2b, d, a, b); }
++static void x_vpadds_b(MaclCtx *c, int esz, int d, int a, int b)
++{ x_vex_rr(c, 1, 1, 0, 0, esz ? 0xed : 0xec, d, a, b); }
++static void x_vpsubs_b(MaclCtx *c, int esz, int d, int a, int b)
++{ x_vex_rr(c, 1, 1, 0, 0, esz ? 0xe9 : 0xe8, d, a, b); }
++static void x_vpaddus_b(MaclCtx *c, int esz, int d, int a, int b)
++{ x_vex_rr(c, 1, 1, 0, 0, esz ? 0xdd : 0xdc, d, a, b); }
++static void x_vpsubus_b(MaclCtx *c, int esz, int d, int a, int b)
++{ x_vex_rr(c, 1, 1, 0, 0, esz ? 0xd9 : 0xd8, d, a, b); }
++static void x_vpmulhw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xe5, d, a, b); }
++static void x_vpmulhrsw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x0b, d, a, b); }
++static void x_vpmaddwd(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xf5, d, a, b); }
++static void x_vpminuw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x3a, d, a, b); }
++static void x_vpminud(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x3b, d, a, b); }
++static void x_vpmovmskb(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 1, 0, 0, 0xd7, d, 0, s); }
++#define SC_NX 13
++#define SC_S0 13
++#define SC_S1 14
++#define SC_S2 15
++static __thread bool sc_touched;
++static void x_vmov_imm128(MaclCtx *c, int xmm, uint64_t lo, uint64_t hi);
++static uint64_t simd_pack8(const uint8_t *m, int off);
++static int sc_dst(MaclCtx *c, int g);
++static int sc_get(MaclCtx *c, int g);
++static void sc_put(MaclCtx *c, int g, int xd, bool q);
++typedef struct SimdRunCache {
++    bool init;
++    const void *tb;
++    uint64_t pc_first, last_pc;
++    int last_idx;
++    int8_t v2x[32];
++    int8_t x2v[SC_NX];
++    uint32_t tail_zero;      /* Vn env bytes [16, dc.vl) known zero */
++    uint32_t lru[SC_NX];
++    uint32_t stamp;
++} SimdRunCache;
++
++static __thread SimdRunCache sc;
++
++static void sc_drop(void)
++{
++    memset(sc.v2x, -1, sizeof(sc.v2x));
++    memset(sc.x2v, -1, sizeof(sc.x2v));
++    sc.tail_zero = 0;
++}
++
++static bool simd_safe_gap_insn(uint32_t insn)
++{
++    uint32_t op0 = extract32(insn, 25, 4);
++    bool is_int = ((op0 & 0xe) == 0x8) ||
++                  ((op0 & 0x7) == 0x5 &&
++                   !((insn & 0xffff0000) == 0xdac10000 || (insn & 0xffe0fc00) == 0x9ac03000));
++    if (!is_int) {
++        return false;
++    }
++    /* crc32/crc32c may call a C helper */
++    if ((insn & 0x7fe0f000) == 0x1ac04000 || (insn & 0x7fe0f000) == 0x1ac05000) {
++        return false;
++    }
++    return true;
++}
++
++static void sc_enter(MaclCtx *c)
++{
++    bool keep = false;
++    if (sc.init && sc.tb == c->tb && sc.pc_first == c->pc_first) {
++        if (c->idx == sc.last_idx + 1 && c->pc == sc.last_pc + 4) {
++            keep = true;
++        } else if (c->idx > sc.last_idx + 1 &&
++                   c->pc == sc.pc_first + (uint64_t)c->idx * 4) {
++            keep = true;
++            for (int i = sc.last_idx + 1; i < c->idx; i++) {
++                if (!simd_safe_gap_insn(ldl_le_p(c->code + i * 4))) {
++                    keep = false;
++                    break;
++                }
++            }
++        }
++    }
++    if (keep) {
++        return;
++    }
++    sc.init = true;
++    sc.tb = c->tb;
++    sc.pc_first = c->pc_first;
++    sc_drop();
++    sc.stamp = 0;
++}
++
++static void sc_leave(MaclCtx *c)
++{
++    sc.last_idx = c->idx;
++    sc.last_pc = c->pc;
++}
++
+ 
+ /* zero bytes [from, c->dc.vl) of V[vreg] */
+ static void vec_clear_from(MaclCtx *c, int vreg, int from)
+@@ -1104,22 +1204,16 @@ static void emit_dup_v(MaclCtx *c, int rd, int rn, int esz, int idx, int q)
+ {
+     int n = 1 << esz;
+     uint64_t lo = 0, hi = 0;
++    int xn, xd;
+     for (int j = 0; j < 8; j++) {
+         lo |= (uint64_t)(idx * n + (j % n)) << (8 * j);
+         hi |= (uint64_t)(idx * n + ((j + 8) % n)) << (8 * j);
+     }
+-    x_vld(c, 0, HR_ENV, MOFF_V(rn));
+-    x_mov_ri(c, HR_RAX, lo);
+-    x_vmovq_xr(c, 1, HR_RAX);
+-    x_mov_ri(c, HR_RAX, hi);
+-    x_vpinsrq1(c, 1, HR_RAX);
+-    x_vpshufb(c, 0, 0, 1);
+-    if (!q) {
+-        x_vpxor(c, 1, 1, 1);
+-        x_vpunpcklqdq(c, 0, 0, 1);
+-    }
+-    x_vst(c, 0, HR_ENV, MOFF_V(rd));
+-    vec_clear_from(c, rd, q ? 16 : 8);
++    xn = sc_get(c, rn);
++    xd = sc_dst(c, rd);
++    x_vmov_imm128(c, SC_S1, lo, hi);
++    x_vpshufb(c, xd, xn, SC_S1);
++    sc_put(c, rd, xd, q);
+ }
+ 
+ /* broadcast the low element (size esz) of host reg h (or of zero if h < 0) into V[rd] */
+@@ -1127,26 +1221,20 @@ static void emit_dup_gpr(MaclCtx *c, int rd, int h, int esz, int q)
+ {
+     int n = 1 << esz;
+     uint64_t lo = 0, hi = 0;
++    int xd;
+     for (int j = 0; j < 8; j++) {
+         lo |= (uint64_t)(j % n) << (8 * j);
+         hi |= (uint64_t)((j + 8) % n) << (8 * j);
+     }
++    xd = sc_dst(c, rd);
+     if (h < 0) {
+-        x_vpxor(c, 0, 0, 0);
++        x_vpxor(c, xd, xd, xd);
+     } else {
+-        x_vmovq_xr(c, 0, h);
++        x_vmovq_xr(c, xd, h);
+     }
+-    x_mov_ri(c, HR_RAX, lo);
+-    x_vmovq_xr(c, 1, HR_RAX);
+-    x_mov_ri(c, HR_RAX, hi);
+-    x_vpinsrq1(c, 1, HR_RAX);
+-    x_vpshufb(c, 0, 0, 1);
+-    if (!q) {
+-        x_vpxor(c, 1, 1, 1);
+-        x_vpunpcklqdq(c, 0, 0, 1);
+-    }
+-    x_vst(c, 0, HR_ENV, MOFF_V(rd));
+-    vec_clear_from(c, rd, q ? 16 : 8);
++    x_vmov_imm128(c, SC_S1, lo, hi);
++    x_vpshufb(c, xd, xd, SC_S1);
++    sc_put(c, rd, xd, q);
+ }
+ 
+ /* load 64-bit constant into xmm (both halves) */
+@@ -1172,32 +1260,35 @@ static void wb_add_gpr(MaclCtx *c, int rn, int rm, int64_t imm)
+         x_mov_rr(c, 1, h, HR_RAX);
+     }
+ }
+-
+-static bool simd_ldst_mult(MaclCtx *c, bool is_load, int q, int p, int rm, int sz, int rn, int rt,
+-                           int rpt, int selem)
++/* raw base writeback using already-allocated host regs (safe across a runtime branch) */
++static void wb_emit(MaclCtx *c, int h, int hrm, int64_t imm)
+ {
+-    int size = sz;
+-    MemOp mop;
+-    int elements;
+-    int64_t total, off = 0;
+-    int h;
+-
+-    if (!p && rm != 0) {
+-        return false;
+-    }
+-    if (size == 3 && !q && selem != 1) {
+-        return false;
+-    }
+-    if (selem == 1) {
+-        size = 3;
++    if (hrm < 0) {
++        x_lea(c, 1, HR_RAX, h, (int32_t)imm);
++        x_mov_rr(c, 1, h, HR_RAX);
++    } else {
++        x_leax(c, 1, HR_RAX, hrm, h, 0, 0);
++        x_mov_rr(c, 1, h, HR_RAX);
+     }
+-    if (!c->dc.align_mem) {
+-        size |= 0;                      /* no MO_ALIGN: matches trans_LD_mult when !align_mem */
++}
++
++/* spill all dirty guest GPRs to env and clear their dirty bits (for dual-path emission) */
++static void simd_gpr_spill_dirty(MaclCtx *c)
++{
++    for (int g = 0; g < 32; g++) {
++        if (c->st.dirty & (1u << g)) {
++            x_st(c, 1, c->st.g2h[g], HR_ENV, MOFF_X(g));
++        }
+     }
+-    mop = MO_LE | size;
+-    total = (int64_t)rpt * selem * (q ? 16 : 8);
+-    elements = (q ? 16 : 8) >> size;
+-    h = macl_rx(c, rn);
++    c->st.dirty = 0;
++}
++
++static void simd_ldst_mult_slow(MaclCtx *c, bool is_load, int q, int rt, int rpt, int selem,
++                                int size, MemOp mop, int h)
++{
++    int elements = (q ? 16 : 8) >> size;
++    int64_t off = 0;
++
+     for (int r = 0; r < rpt; r++) {
+         for (int e = 0; e < elements; e++) {
+             for (int xs = 0; xs < selem; xs++) {
+@@ -1221,8 +1312,147 @@ static bool simd_ldst_mult(MaclCtx *c, bool is_load, int q, int p, int rm, int s
+             vec_clear_from(c, (rt + r) % 32, q ? 16 : 8);
+         }
+     }
++}
++
++static bool simd_ldst_mult(MaclCtx *c, bool is_load, int q, int p, int rm, int sz, int rn, int rt,
++                           int rpt, int selem)
++{
++    int size = sz;
++    MemOp mop;
++    int total;
++    int h, hrm = -1;
++    bool fast_ok = false;
++
++    if (!p && rm != 0) {
++        return false;
++    }
++    if (size == 3 && !q && selem != 1) {
++        return false;
++    }
++    if (selem == 1) {
++        size = 3;
++    }
++    if (!c->dc.align_mem) {
++        size |= 0;                      /* no MO_ALIGN: matches trans_LD_mult when !align_mem */
++    }
++    mop = MO_LE | size;
++    total = rpt * selem * (q ? 16 : 8);
++    h = macl_rx(c, rn);
+     if (p) {
+-        wb_add_gpr(c, rn, rm, total);
++        if (rm != 31) {
++            hrm = macl_rx(c, rm);
++        }
++        macl_rwx(c, rn);                /* base register will be written in both paths */
++    }
++    simd_gpr_spill_dirty(c);            /* both paths see identical env; no deferred dirty state */
++    if (selem == 1 || (rpt == 1 && selem >= 2 && selem <= 4)) {
++        fast_ok = true;
++    }
++    if (!fast_ok) {
++        simd_ldst_mult_slow(c, is_load, q, rt, rpt, selem, size, mop, h);
++        if (p) {
++            wb_emit(c, h, hrm, total);
++            c->st.dirty |= 1u << rn;
++        }
++        return true;
++    }
++
++    /* Fast path when the whole access stays inside one guest page, so a fault can only occur on
++     * the first byte and matches TCG's per-element fault ordering; otherwise use TCG's exact
++     * element-at-a-time sequence. */
++    {
++        int vbytes = q ? 16 : 8;
++        MemOp vmop = MO_LE | (q ? MO_128 : MO_64);
++        int jslow, jdone;
++
++        macl_flags_clobber(c);
++        x_lea(c, 1, HR_RAX, h, 0);
++        x_alu_ri(c, XA_AND, 0, HR_RAX, 0xfff);
++        x_alu_ri(c, XA_CMP, 0, HR_RAX, 4096 - total);
++        jslow = x_jcc(c, XC_A);
++
++        if (selem == 1) {
++            for (int r = 0; r < rpt; r++) {
++                int t = (rt + r) & 31;
++                x_lea(c, 1, HR_RAX, h, (int32_t)(r * vbytes));
++                if (is_load) {
++                    int xd = sc_dst(c, t);
++                    macl_mem_ldv(c, xd, vmop, -1);
++                    sc_put(c, t, xd, q);
++                } else {
++                    int xs = sc_get(c, t);
++                    macl_mem_stv(c, xs, vmop, -1);
++                }
++            }
++        } else if (is_load) {
++            int eb = 1 << sz;
++            int xd[4];
++            for (int r = 0; r < selem; r++) {
++                xd[r] = sc_dst(c, (rt + r) & 31);
++                x_vpxor(c, xd[r], xd[r], xd[r]);
++            }
++            for (int ch = 0; ch < selem; ch++) {
++                x_lea(c, 1, HR_RAX, h, ch * vbytes);
++                macl_mem_ldv(c, SC_S0, vmop, -1);
++                for (int r = 0; r < selem; r++) {
++                    uint8_t ma[16];
++                    for (int i = 0; i < 16; i++) {
++                        ma[i] = 0x80;
++                        if (i < vbytes) {
++                            int e = i >> sz, b = i & (eb - 1);
++                            int off = (e * selem + r) * eb + b;
++                            if (off / vbytes == ch) {
++                                ma[i] = (uint8_t)(off % vbytes);
++                            }
++                        }
++                    }
++                    x_vmov_imm128(c, SC_S1, simd_pack8(ma, 0), simd_pack8(ma, 8));
++                    x_vpshufb(c, SC_S1, SC_S0, SC_S1);
++                    x_vpor(c, xd[r], xd[r], SC_S1);
++                }
++            }
++            for (int r = 0; r < selem; r++) {
++                sc_put(c, (rt + r) & 31, xd[r], q);
++            }
++        } else {
++            int eb = 1 << sz;
++            int xs[4];
++            for (int r = 0; r < selem; r++) {
++                xs[r] = sc_get(c, (rt + r) & 31);
++            }
++            for (int ch = 0; ch < selem; ch++) {
++                x_vpxor(c, SC_S0, SC_S0, SC_S0);
++                for (int r = 0; r < selem; r++) {
++                    uint8_t ma[16];
++                    for (int i = 0; i < 16; i++) {
++                        ma[i] = 0x80;
++                        if (i < vbytes) {
++                            int off = ch * vbytes + i;
++                            int e = off / (selem * eb);
++                            int rem = off % (selem * eb);
++                            if (rem / eb == r) {
++                                ma[i] = (uint8_t)(e * eb + (rem % eb));
++                            }
++                        }
++                    }
++                    x_vmov_imm128(c, SC_S1, simd_pack8(ma, 0), simd_pack8(ma, 8));
++                    x_vpshufb(c, SC_S1, xs[r], SC_S1);
++                    x_vpor(c, SC_S0, SC_S0, SC_S1);
++                }
++                x_lea(c, 1, HR_RAX, h, ch * vbytes);
++                macl_mem_stv(c, SC_S0, vmop, -1);
++            }
++        }
++        jdone = x_jmp(c);
++        x_patch_here(c, jslow);
++        simd_ldst_mult_slow(c, is_load, q, rt, rpt, selem, size, mop, h);
++        x_patch_here(c, jdone);
++        if (p) {
++            wb_emit(c, h, hrm, total);
++            c->st.dirty |= 1u << rn;
++        }
++        sc_drop();
++        sc_touched = false;
+     }
+     return true;
+ }
+@@ -1326,7 +1556,7 @@ static bool simd_ldst_repl(MaclCtx *c)
+ }
+ 
+ /* AdvSIMD load/store multiple and single structures (LD1..LD4, ST1..ST4, LD1R) */
+-bool macl_tr_simd_ldst(MaclCtx *c)
++static bool simd_ldst_run(MaclCtx *c)
+ {
+     int id = simd_decode(c->insn);
+     bool is_load;
+@@ -1365,6 +1595,28 @@ bool macl_tr_simd_ldst(MaclCtx *c)
+     return simd_ldst_single(c, id, is_load, rm, rn, rt);
+ }
+ 
++bool macl_tr_simd_ldst(MaclCtx *c)
++{
++    SimdRunCache saved = sc;
++    bool ok;
++
++    if (c->dc.fp_excp_el) {
++        return false;
++    }
++    sc_enter(c);
++    sc_touched = false;
++    ok = simd_ldst_run(c);
++    if (!ok) {
++        sc = saved;
++        return false;
++    }
++    if (!sc_touched) {
++        sc_drop();
++    }
++    sc_leave(c);
++    return true;
++}
++
+ /* ------------------------------------------------------------ copy, permute, immediate */
+ 
+ static bool decode_esz_idx(int imm, int *pesz, int *pidx)
+@@ -1378,6 +1630,25 @@ static bool decode_esz_idx(int imm, int *pesz, int *pidx)
+     return true;
+ }
+ 
++/* vpextr{b,w,d,q} gpr, xmm, idx (zero-extends) */
++static void x_vpextr(MaclCtx *c, int esz, int r, int xmm, int idx)
++{
++    static const uint8_t opc[4] = { 0x14, 0x15, 0x16, 0x16 };
++    x_vex_rr(c, 1, 3, esz == 3, 0, opc[esz], xmm, 0, r);
++    x_e8(c, idx);
++}
++
++/* vpinsr{b,w,d,q} d, s, gpr, idx */
++static void x_vpinsr(MaclCtx *c, int esz, int d, int s, int r, int idx)
++{
++    if (esz == 1) {
++        x_vex_rr(c, 1, 1, 0, 0, 0xc4, d, s, r);
++    } else {
++        x_vex_rr(c, 1, 3, esz == 3, 0, esz == 0 ? 0x20 : 0x22, d, s, r);
++    }
++    x_e8(c, idx);
++}
++
+ static bool simd_copy(MaclCtx *c, int id)
+ {
+     uint32_t insn = c->insn;
+@@ -1392,16 +1663,16 @@ static bool simd_copy(MaclCtx *c, int id)
+         }
+         /* extract element idx of V[rn], zero-extend into D[rd], clear bits 64..vl */
+         {
+-            int32_t off = MOFF_V(rn) + (idx << esz);
+-            switch (esz) {
+-            case 0: x_ldzx8(c, HR_RAX, HR_ENV, off); break;
+-            case 1: x_ldzx16(c, HR_RAX, HR_ENV, off); break;
+-            case 2: x_ld(c, 0, HR_RAX, HR_ENV, off); break;
+-            default: x_ld(c, 1, HR_RAX, HR_ENV, off); break;
++            int xn = sc_get(c, rn);
++            int xd = sc_dst(c, rd);
++            uint8_t mb[16];
++            for (int i = 0; i < 16; i++) {
++                mb[i] = i < (1 << esz) ? (uint8_t)((idx << esz) + i) : 0x80;
+             }
++            x_vmov_imm128(c, SC_S1, simd_pack8(mb, 0), simd_pack8(mb, 8));
++            x_vpshufb(c, xd, xn, SC_S1);
++            sc_put(c, rd, xd, true);
+         }
+-        x_st(c, 1, HR_RAX, HR_ENV, MOFF_V(rd));
+-        vec_clear_from(c, rd, 8);
+         return true;
+ 
+     case SID_DUP_element_v:
+@@ -1428,13 +1699,18 @@ static bool simd_copy(MaclCtx *c, int id)
+         if (!decode_esz_idx(imm, &esz, &idx)) {
+             return false;
+         }
+-        if (rn == 31) {
+-            x_vpxor(c, 0, 0, 0);
+-        } else {
+-            x_vmovq_xr(c, 0, macl_rx(c, rn));
++        {
++            int hs = HR_RAX, acc, xd;
++            if (rn == 31) {
++                x_mov_ri(c, HR_RAX, 0);
++            } else {
++                hs = macl_rx(c, rn);
++            }
++            acc = sc_get(c, rd);
++            xd = sc_dst(c, rd);
++            x_vpinsr(c, esz, xd, acc, hs, idx);
++            sc_put(c, rd, xd, true);
+         }
+-        vec_store_elem(c, rd, idx, esz, false);
+-        vec_clear_from(c, rd, 16);
+         return true;
+ 
+     case SID_SMOV:
+@@ -1454,25 +1730,17 @@ static bool simd_copy(MaclCtx *c, int id)
+             }
+         }
+         if (rd != 31) {
++            int xn = sc_get(c, rn);
+             int h = macl_wx(c, rd);
+-            int32_t off = MOFF_V(rn) + (idx << esz);
++            x_vpextr(c, esz, h, xn, idx);
+             if (sgn) {
+                 switch (esz) {
+-                case 0: x_ldsx8(c, 1, h, HR_ENV, off); break;
+-                case 1: x_ldsx16(c, 1, h, HR_ENV, off); break;
+-                default: x_ldsx32(c, h, HR_ENV, off); break;
+-                }
+-                if (!q) {
+-                    x_mov_rr(c, 0, h, h);       /* ext32u */
+-                }
+-            } else {
+-                switch (esz) {
+-                case 0: x_ldzx8(c, h, HR_ENV, off); break;
+-                case 1: x_ldzx16(c, h, HR_ENV, off); break;
+-                case 2: x_ld(c, 0, h, HR_ENV, off); break;
+-                default: x_ld(c, 1, h, HR_ENV, off); break;
++                case 0: x_movsx8(c, q, h, h); break;
++                case 1: x_movsx16(c, q, h, h); break;
++                default: x_movsx32(c, h, h); break;
+                 }
+             }
++            sc_touched = true;
+         }
+         return true;
+     }
+@@ -1483,14 +1751,12 @@ static bool simd_copy(MaclCtx *c, int id)
+             return false;
+         }
+         int sidx = si >> esz;
+-        int32_t so = MOFF_V(rn) + (sidx << esz);
+-        switch (esz) {
+-        case 0: x_ldzx8(c, HR_RAX, HR_ENV, so); x_st8(c, HR_RAX, HR_ENV, MOFF_V(rd) + (idx << esz)); break;
+-        case 1: x_ldzx16(c, HR_RAX, HR_ENV, so); x_st16(c, HR_RAX, HR_ENV, MOFF_V(rd) + (idx << esz)); break;
+-        case 2: x_ld(c, 0, HR_RAX, HR_ENV, so); x_st(c, 0, HR_RAX, HR_ENV, MOFF_V(rd) + (idx << esz)); break;
+-        default: x_ld(c, 1, HR_RAX, HR_ENV, so); x_st(c, 1, HR_RAX, HR_ENV, MOFF_V(rd) + (idx << esz)); break;
+-        }
+-        vec_clear_from(c, rd, 16);
++        int xn = sc_get(c, rn);
++        int acc = sc_get(c, rd);
++        int xd = sc_dst(c, rd);
++        x_vpextr(c, esz, HR_RAX, xn, sidx);
++        x_vpinsr(c, esz, xd, acc, HR_RAX, idx);
++        sc_put(c, rd, xd, true);
+         return true;
+     }
+     default:
+@@ -1503,8 +1769,37 @@ static bool simd_tbl(MaclCtx *c)
+     int q = f_q(c), rd = f_rd(c), rn = f_rn(c), rm = f_rm(c);
+     int len = (extract32(c->insn, 13, 2) + 1) * 16;
+     int tbx = extract32(c->insn, 12, 1);
+-    uint32_t data = (len << 6) | (tbx << 5) | rn;
+-    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++    uint32_t data, desc;
++
++    if (len == 16) {
++        int xn = sc_get(c, rn);
++        int xm = (rm == rn) ? xn : sc_get(c, rm);
++        int xold = -1, xd;
++
++        if (tbx) {
++            xold = sc_get(c, rd);
++        }
++        xd = sc_dst(c, rd);
++        x_vmov_imm128(c, SC_S0, 0x0f0f0f0f0f0f0f0fULL, 0x0f0f0f0f0f0f0f0fULL);
++        x_vpsubusb(c, SC_S1, xm, SC_S0);
++        x_vpxor(c, SC_S0, SC_S0, SC_S0);
++        x_vpcmpeqb(c, SC_S1, SC_S1, SC_S0);
++        x_vmov_imm128(c, SC_S0, 0x8080808080808080ULL, 0x8080808080808080ULL);
++        x_vpandn(c, SC_S2, SC_S1, SC_S0);
++        x_vpand(c, SC_S0, xm, SC_S1);
++        x_vpor(c, SC_S0, SC_S0, SC_S2);
++        x_vpshufb(c, SC_S2, xn, SC_S0);
++        if (tbx) {
++            x_vpandn(c, SC_S0, SC_S1, xold);
++            x_vpor(c, xd, SC_S2, SC_S0);
++        } else {
++            x_vmov_xx(c, xd, SC_S2);
++        }
++        sc_put(c, rd, xd, q);
++        return true;
++    }
++    data = (len << 6) | (tbx << 5) | rn;
++    desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
+ 
+     macl_slow_begin(c);
+     x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
+@@ -1552,12 +1847,44 @@ static bool simd_luti(MaclCtx *c, int id)
+     }
+ }
+ 
++static uint64_t simd_pack8(const uint8_t *m, int off)
++{
++    uint64_t v = 0;
++    for (int i = 0; i < 8; i++) {
++        v |= (uint64_t)m[off + i] << (8 * i);
++    }
++    return v;
++}
++
+ static bool simd_ext(MaclCtx *c, int id)
+ {
+     int q = (id == SID_EXT_q);
+     int rm = f_rm(c), rn = f_rn(c), rd = f_rd(c);
+     int imm = extract32(c->insn, 11, q ? 4 : 3);
+-    my3(c, (void *)macl_h_ext, rd, rn, rm, q, imm | (q << 8));
++    int sz = q ? 16 : 8;
++    uint8_t ma[16], mb[16];
++    int xn, xm, xd;
++
++    for (int i = 0; i < 16; i++) {
++        ma[i] = mb[i] = 0x80;
++        if (i < sz) {
++            int pos = i + imm;
++            if (pos < sz) {
++                ma[i] = pos;
++            } else {
++                mb[i] = pos - sz;
++            }
++        }
++    }
++    xn = sc_get(c, rn);
++    xm = (rm == rn) ? xn : sc_get(c, rm);
++    xd = sc_dst(c, rd);
++    x_vmov_imm128(c, SC_S1, simd_pack8(ma, 0), simd_pack8(ma, 8));
++    x_vpshufb(c, SC_S0, xn, SC_S1);
++    x_vmov_imm128(c, SC_S1, simd_pack8(mb, 0), simd_pack8(mb, 8));
++    x_vpshufb(c, SC_S2, xm, SC_S1);
++    x_vpor(c, xd, SC_S0, SC_S2);
++    sc_put(c, rd, xd, q);
+     return true;
+ }
+ 
+@@ -1570,69 +1897,1070 @@ static bool simd_permute(MaclCtx *c, int id)
+     };
+     int k = id - SID_UZP1;
+     int esz = f_esz(c), q = f_q(c);
++    int nb = q ? 16 : 8, elements = nb >> esz, eszn = 1 << esz;
++    int part = tab[k].part, kind = tab[k].kind;
++    int rd = f_rd(c), rn = f_rn(c), rm = f_rm(c);
++    uint8_t ma[16], mb[16];
++    int xn, xm, xd;
++
+     if (esz == 3 && !q) {
+         return false;
+     }
+-    my3(c, (void *)macl_h_perm, f_rd(c), f_rn(c), f_rm(c), q,
+-        esz | (q << 2) | (tab[k].part << 3) | (tab[k].kind << 4));
++    for (int i = 0; i < 16; i++) {
++        int e, b, idx, ei, o;
++        ma[i] = mb[i] = 0x80;
++        if (i >= nb) {
++            continue;
++        }
++        e = i >> esz;
++        b = i & (eszn - 1);
++        if (kind == 0) {
++            idx = 2 * e + part;
++        } else if (kind == 1) {
++            idx = (e & 1) * elements + (e & ~1) + part;
++        } else {
++            idx = (e & 1) * elements + ((part * elements + e) >> 1);
++        }
++        ei = idx & (elements - 1);
++        o = (ei << esz) + b;
++        if (idx & elements) {
++            mb[i] = o;
++        } else {
++            ma[i] = o;
++        }
++    }
++    xn = sc_get(c, rn);
++    xm = (rm == rn) ? xn : sc_get(c, rm);
++    xd = sc_dst(c, rd);
++    x_vmov_imm128(c, SC_S1, simd_pack8(ma, 0), simd_pack8(ma, 8));
++    x_vpshufb(c, SC_S0, xn, SC_S1);
++    x_vmov_imm128(c, SC_S1, simd_pack8(mb, 0), simd_pack8(mb, 8));
++    x_vpshufb(c, SC_S2, xm, SC_S1);
++    x_vpor(c, xd, SC_S0, SC_S2);
++    sc_put(c, rd, xd, q);
++    return true;
++}
++
++static bool simd_vimm(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int q = extract32(insn, 30, 1), op = extract32(insn, 29, 1), rd = f_rd(c);
++    int cmode = extract32(insn, 12, 4);
++    int imm5 = (extract32(insn, 16, 3) << 2) | extract32(insn, 5, 2) >> 0;   /* abc:de */
++    int abcdefgh;
++    uint64_t imm;
++    bool andor;
++
++    /* abcdefgh = bits 18:16 : bits 9:5 */
++    abcdefgh = (extract32(insn, 16, 3) << 5) | extract32(insn, 5, 5);
++    (void)imm5;
++    andor = (cmode & 1) && cmode < 12;
++    if (!andor && cmode == 15 && op == 1 && !q) {
++        return false;
++    }
++    imm = asimd_imm_const(abcdefgh, cmode, op);
++    if (andor) {
++        int xold = sc_get(c, rd);
++        int xd = sc_dst(c, rd);
++        x_vmov_imm128(c, SC_S0, imm, imm);
++        if (op) {
++            x_vpand(c, xd, xold, SC_S0);
++        } else {
++            x_vpor(c, xd, xold, SC_S0);
++        }
++        sc_put(c, rd, xd, q);
++    } else {
++        int xd = sc_dst(c, rd);
++        x_vmov_imm128(c, xd, imm, imm);
++        sc_put(c, rd, xd, q);
++    }
++    return true;
++}
++
++
++/* ------------------------------------------------------------ vector 3-same integer ops */
++
++/* inline 3-vector bitwise / arithmetic / compare ops */
++enum {
++    IO_AND, IO_BIC, IO_ORR, IO_ORN, IO_EOR,
++    IO_ADD, IO_SUB, IO_MUL,
++    IO_SMAX, IO_UMAX, IO_SMIN, IO_UMIN,
++    IO_CMEQ, IO_CMGT, IO_CMHI, IO_CMGE, IO_CMHS, IO_CMTST,
++};
++
++static void x_vex_rr_op(MaclCtx *c, int opc, int d, int a, int b)
++{
++    x_vex_rr(c, 1, 1, 0, 0, opc, d, a, b);
++}
++
++
++/* ------------------------------------------------------------ write-through host-XMM run cache
++ * Consecutive AdvSIMD instructions translated back-to-back in one TB keep their V-register values
++ * in host XMM0..XMM12 (XMM13..XMM15 are scratch).  Values are always written through to env, so
++ * helper calls, block exits, faults and rollbacks all see up-to-date architectural state; the
++ * cache only skips redundant env reloads inside a straight run.  sc.last_idx/sc.last_pc detect
++ * gaps (another seam translated an instruction) and block starts, dropping the mapping.
++ */
++
++
++static int sc_dst(MaclCtx *c, int g)
++{
++    int x = sc.v2x[g];
++    if (x >= 0) {
++        sc.lru[x] = ++sc.stamp;
++        return x;
++    }
++    for (x = 0; x < SC_NX; x++) {
++        if (sc.x2v[x] < 0) {
++            break;
++        }
++    }
++    if (x == SC_NX) {
++        x = 0;
++        for (int i = 1; i < SC_NX; i++) {
++            if (sc.lru[i] < sc.lru[x]) {
++                x = i;
++            }
++        }
++        sc.v2x[sc.x2v[x]] = -1;
++    }
++    sc.x2v[x] = g;
++    sc.v2x[g] = x;
++    sc.lru[x] = ++sc.stamp;
++    return x;
++}
++
++static int sc_get(MaclCtx *c, int g)
++{
++    int x = sc.v2x[g];
++    if (x >= 0) {
++        sc.lru[x] = ++sc.stamp;
++        return x;
++    }
++    x = sc_dst(c, g);
++    x_vld(c, x, HR_ENV, MOFF_V(g));
++    return x;
++}
++
++/* cache-safe tail clear for [16, dc.vl) using scratch SC_S1 */
++static void sc_clear_tail(MaclCtx *c, int g)
++{
++    int vl = c->dc.vl;
++    if (vl <= 16) {
++        return;
++    }
++    x_vpxor(c, SC_S1, SC_S1, SC_S1);
++    for (int o = 16; o < vl; o += 16) {
++        x_vst(c, SC_S1, HR_ENV, MOFF_V(g) + o);
++    }
++}
++
++/* write XMM xd (already mapped to guest V[g]) through to env and clear the SVE tail once */
++static void sc_put(MaclCtx *c, int g, int xd, bool q)
++{
++    if (!q) {
++        x_vpxor(c, SC_S1, SC_S1, SC_S1);
++        x_vpunpcklqdq(c, xd, xd, SC_S1);
++    }
++    x_vst(c, xd, HR_ENV, MOFF_V(g));
++    if (!(sc.tail_zero & (1u << g))) {
++        sc_clear_tail(c, g);
++        sc.tail_zero |= (1u << g);
++    }
++    sc_touched = true;
++}
++
++/* ---- extra SSE/SSSE3/SSE4.1 encoders: dst=reg, src1=vvvv, src2=rm ---- */
++static void x_vphaddw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x01, d, a, b); }
++static void x_vphaddd(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x02, d, a, b); }
++static void x_vpshufd(MaclCtx *c, int d, int s, int imm)
++{
++    x_vex_rr(c, 1, 1, 0, 0, 0x70, d, 0, s);
++    x_e8(c, imm);
++}
++static void x_vpsadbw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xf6, d, a, b); }
++static void x_vpunpcklbw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x60, d, a, b); }
++static void x_vpunpckhbw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x68, d, a, b); }
++static void x_vpunpcklwd(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x61, d, a, b); }
++static void x_vpunpckhwd(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x69, d, a, b); }
++static void x_vpunpckldq(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x62, d, a, b); }
++static void x_vpunpckhdq(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x6a, d, a, b); }
++/* shift by immediate: opc 0x71 word, 0x72 dword, 0x73 qword; ext 2=right 4=sra 6=left (0x73: 3=psrldq 7=pslldq) */
++static void x_vpshifb(MaclCtx *c, int opc, int ext, int d, int s, int imm)
++{
++    x_vex(c, 1, 1, 0, 0, ext, d, 0, s);
++    x_e8(c, opc);
++    x_e8(c, 0xc0 | ((ext & 7) << 3) | (s & 7));
++    x_e8(c, imm);
++}
++static void x_vpsrlw_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x71, 2, d, s, imm); }
++static void x_vpsraw_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x71, 4, d, s, imm); }
++static void x_vpsllw_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x71, 6, d, s, imm); }
++static void x_vpsrld_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x72, 2, d, s, imm); }
++static void x_vpsrad_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x72, 4, d, s, imm); }
++static void x_vpslld_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x72, 6, d, s, imm); }
++static void x_vpsrlq_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x73, 2, d, s, imm); }
++static void x_vpsrldq_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x73, 3, d, s, imm); }
++static void x_vpsllq_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x73, 6, d, s, imm); }
++static void x_vpslldq_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x73, 7, d, s, imm); }
++
++/* unary/2-op VEX (vvvv=0 => 1111 ignored): dst=reg, src=rm */
++static void x_vpmovsxbw(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x20, d, 0, s); }
++static void x_vpmovsxwd(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x23, d, 0, s); }
++static void x_vpmovsxdq(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x25, d, 0, s); }
++static void x_vpmovsxwq(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x24, d, 0, s); }
++static void x_vpmovsxbq(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x22, d, 0, s); }
++static void x_vpmovzxbw(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x30, d, 0, s); }
++static void x_vpmovzxwd(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x33, d, 0, s); }
++static void x_vpmovzxdq(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x35, d, 0, s); }
++static void x_vpmovzxwq(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x34, d, 0, s); }
++static void x_vpmovzxbq(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x32, d, 0, s); }
++
++/* 3-operand integer arithmetic/compare/minmax/abs (dst=reg, src1=vvvv, src2=rm) */
++static void x_vpadd_bhsq(MaclCtx *c, int esz, int d, int a, int b)
++{ x_vex_rr(c, 1, 1, 0, 0, (const int[]){ 0xfc, 0xfd, 0xfe, 0xd4 }[esz], d, a, b); }
++static void x_vpsub_bhsq(MaclCtx *c, int esz, int d, int a, int b)
++{ x_vex_rr(c, 1, 1, 0, 0, (const int[]){ 0xf8, 0xf9, 0xfa, 0xfb }[esz], d, a, b); }
++static void x_vpcmpeq_bhs(MaclCtx *c, int esz, int d, int a, int b)
++{
++    if (esz == 3) { x_vex_rr(c, 1, 2, 0, 0, 0x29, d, a, b); }
++    else { x_vex_rr(c, 1, 1, 0, 0, (const int[]){ 0x74, 0x75, 0x76 }[esz], d, a, b); }
++}
++static void x_vpcmpgt_bhs(MaclCtx *c, int esz, int d, int a, int b)
++{
++    if (esz == 3) { x_vex_rr(c, 1, 2, 0, 0, 0x37, d, a, b); }
++    else { x_vex_rr(c, 1, 1, 0, 0, (const int[]){ 0x64, 0x65, 0x66 }[esz], d, a, b); }
++}
++static void x_vpmull(MaclCtx *c, int esz, int d, int a, int b)
++{
++    if (esz == 1) { x_vex_rr(c, 1, 1, 0, 0, 0xd5, d, a, b); }
++    else { x_vex_rr(c, 1, 2, 0, 0, 0x40, d, a, b); }
++}
++static void x_vpabs_bhs(MaclCtx *c, int esz, int d, int s)
++{ x_vex_rr(c, 1, 2, 0, 0, (const int[]){ 0x1c, 0x1d, 0x1e }[esz], d, 0, s); }
++static void x_vpmaxmin(MaclCtx *c, int op, int esz, int d, int a, int b)
++{
++    /* op: 0=smax 1=umax 2=smin 3=umin */
++    static const int t[4][3][3] = {
++        { {1,2,0x3c}, {1,1,0xee}, {1,2,0x3d} },
++        { {1,1,0xde}, {1,2,0x3e}, {1,2,0x3f} },
++        { {1,2,0x38}, {1,1,0xea}, {1,2,0x39} },
++        { {1,1,0xda}, {1,2,0x3a}, {1,2,0x3b} },
++    };
++    x_vex_rr(c, t[op][esz][0], t[op][esz][1], 0, 0, t[op][esz][2], d, a, b);
++}
++
++static void e_widen_src(MaclCtx *c, int d, int s, int esz, int is_signed)
++{
++    if (esz == 0) {
++        if (is_signed) {
++            x_vpmovsxbw(c, d, s);
++        } else {
++            x_vpmovzxbw(c, d, s);
++        }
++    } else {
++        if (is_signed) {
++            x_vpmovsxwd(c, d, s);
++        } else {
++            x_vpmovzxwd(c, d, s);
++        }
++    }
++}
++
++/* pairwise-add-long of all 16 bytes of src into SC_S0 (element widen size esz -> esz+1) */
++static void e_vpaddl(MaclCtx *c, int esz, bool is_signed, int src)
++{
++    switch (esz) {
++    case 0:
++        if (is_signed) {
++            x_vpmovsxbw(c, SC_S0, src);
++        } else {
++            x_vpmovzxbw(c, SC_S0, src);
++        }
++        x_vpsrldq_i(c, SC_S2, src, 8);
++        if (is_signed) {
++            x_vpmovsxbw(c, SC_S1, SC_S2);
++        } else {
++            x_vpmovzxbw(c, SC_S1, SC_S2);
++        }
++        x_vphaddw(c, SC_S0, SC_S0, SC_S1);
++        break;
++    case 1:
++        if (is_signed) {
++            x_vpmovsxwd(c, SC_S0, src);
++        } else {
++            x_vpmovzxwd(c, SC_S0, src);
++        }
++        x_vpsrldq_i(c, SC_S2, src, 8);
++        if (is_signed) {
++            x_vpmovsxwd(c, SC_S1, SC_S2);
++        } else {
++            x_vpmovzxwd(c, SC_S1, SC_S2);
++        }
++        x_vphaddd(c, SC_S0, SC_S0, SC_S1);
++        break;
++    default:
++        if (is_signed) {
++            x_vpmovsxdq(c, SC_S0, src);
++        } else {
++            x_vpmovzxdq(c, SC_S0, src);
++        }
++        x_vpsrldq_i(c, SC_S2, src, 8);
++        if (is_signed) {
++            x_vpmovsxdq(c, SC_S1, SC_S2);
++        } else {
++            x_vpmovzxdq(c, SC_S1, SC_S2);
++        }
++        x_vpshufd(c, SC_S2, SC_S0, 0x4e);
++        x_vpadd_bhsq(c, 3, SC_S0, SC_S0, SC_S2);
++        x_vpshufd(c, SC_S2, SC_S1, 0x4e);
++        x_vpadd_bhsq(c, 3, SC_S1, SC_S1, SC_S2);
++        x_vpunpcklqdq(c, SC_S0, SC_S0, SC_S1);
++        break;
++    }
++}
++
++static void inline_aba(MaclCtx *c, int esz, int q, int rd, int rn, int rm,
++                       bool is_unsigned, bool accum)
++{
++    int xn = sc_get(c, rn);
++    int xm = (rm == rn) ? xn : sc_get(c, rm);
++    int acc = -1, xd;
++
++    if (accum) {
++        acc = sc_get(c, rd);
++    }
++    xd = sc_dst(c, rd);
++    x_vpmaxmin(c, is_unsigned ? 1 : 0, esz, SC_S1, xn, xm);
++    x_vpmaxmin(c, is_unsigned ? 3 : 2, esz, SC_S0, xn, xm);
++    x_vpsub_bhsq(c, esz, SC_S0, SC_S1, SC_S0);
++    if (accum) {
++        x_vpadd_bhsq(c, esz, xd, acc, SC_S0);
++    } else {
++        x_vmov_xx(c, xd, SC_S0);
++    }
++    sc_put(c, rd, xd, q);
++}
++
++static void x_vpunpckhqdq(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x6d, d, a, b); }
++
++/* byte multiply a*b -> SC_S0 (uses SC_S1, SC_S2; a, b must not be scratch) */
++static void e_mul8(MaclCtx *c, int a, int b)
++{
++    x_vmov_imm128(c, SC_S2, 0x00ff00ff00ff00ffULL, 0x00ff00ff00ff00ffULL);
++    x_vpmull(c, 1, SC_S0, a, b);
++    x_vpand(c, SC_S0, SC_S0, SC_S2);
++    x_vpsrlw_i(c, SC_S1, a, 8);
++    x_vpsrlw_i(c, SC_S2, b, 8);
++    x_vpmull(c, 1, SC_S1, SC_S1, SC_S2);
++    x_vpsllw_i(c, SC_S1, SC_S1, 8);
++    x_vpor(c, SC_S0, SC_S0, SC_S1);
++}
++
++/* OR a QC mask (nonzero lanes = saturated) into env->vfp.qc; only the low 8 bytes when !q */
++static void e_qc_or(MaclCtx *c, int mask, int tmp, bool q)
++{
++    int32_t off = (int32_t)offsetof(CPUARMState, vfp.qc);
++
++    x_vld(c, tmp, HR_ENV, off);
++    x_vpor(c, tmp, tmp, mask);
++    if (q) {
++        x_vst(c, tmp, HR_ENV, off);
++    } else {
++        x_vex_rm(c, 1, 1, 1, 0, 0x7e, tmp, 0, HR_ENV, off);   /* vmovq m64, xmm */
++    }
++}
++
++static uint64_t simd_rep_const(int esz, uint64_t v)
++{
++    switch (esz) {
++    case 0: return 0x0101010101010101ULL * (v & 0xff);
++    case 1: return 0x0001000100010001ULL * (v & 0xffff);
++    case 2: return 0x0000000100000001ULL * (v & 0xffffffffULL);
++    default: return v;
++    }
++}
++
++/* SQADD/UQADD/SQSUB/UQSUB, 8- and 16-bit lanes. op: 0 sqadd 1 uqadd 2 sqsub 3 uqsub */
++static void inline_qaddsub(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm)
++{
++    int xn = sc_get(c, rn);
++    int xm = (rm == rn) ? xn : sc_get(c, rm);
++    int xd = sc_dst(c, rd);
++
++    switch (op) {
++    case 0: x_vpadds_b(c, esz, SC_S0, xn, xm); x_vpadd_bhsq(c, esz, SC_S1, xn, xm); break;
++    case 1: x_vpaddus_b(c, esz, SC_S0, xn, xm); x_vpadd_bhsq(c, esz, SC_S1, xn, xm); break;
++    case 2: x_vpsubs_b(c, esz, SC_S0, xn, xm); x_vpsub_bhsq(c, esz, SC_S1, xn, xm); break;
++    default: x_vpsubus_b(c, esz, SC_S0, xn, xm); x_vpsub_bhsq(c, esz, SC_S1, xn, xm); break;
++    }
++    x_vpxor(c, SC_S1, SC_S1, SC_S0);
++    e_qc_or(c, SC_S1, SC_S2, q);
++    x_vmov_xx(c, xd, SC_S0);
++    sc_put(c, rd, xd, q);
++}
++
++/* SQDMULH / SQRDMULH on 16-bit lanes: a*b -> xd (b may be SC_S1) */
++static void e_sqdmulh_h(MaclCtx *c, int xd, int a, int b, bool round, int q)
++{
++    if (round) {
++        x_vpmulhrsw(c, SC_S0, a, b);
++    } else {
++        x_vpmulhw(c, SC_S0, a, b);
++        x_vpmull(c, 1, SC_S2, a, b);
++        x_vpsllw_i(c, SC_S0, SC_S0, 1);
++        x_vpsrlw_i(c, SC_S2, SC_S2, 15);
++        x_vpor(c, SC_S0, SC_S0, SC_S2);
++    }
++    /* the only out-of-range case (-32768 * -32768) yields 0x8000 and nothing else does */
++    x_vmov_imm128(c, SC_S1, 0x8000800080008000ULL, 0x8000800080008000ULL);
++    x_vpcmpeq_bhs(c, 1, SC_S1, SC_S0, SC_S1);
++    x_vpxor(c, SC_S0, SC_S0, SC_S1);
++    e_qc_or(c, SC_S1, SC_S2, q);
++    x_vmov_xx(c, xd, SC_S0);
++}
++
++/* pairwise op over the concatenation Vn:Vm. kind: -1 add, 0..3 smax/umax/smin/umin */
++static void inline_pairwise(MaclCtx *c, int kind, int esz, int q, int rd, int rn, int rm)
++{
++    int xn = sc_get(c, rn);
++    int xm = (rm == rn) ? xn : sc_get(c, rm);
++    int xd = sc_dst(c, rd);
++    int eb = 1 << esz;
++    uint8_t mb[16];
++
++    for (int k = 0; k < 8 / eb; k++) {
++        for (int b = 0; b < eb; b++) {
++            mb[k * eb + b] = (uint8_t)(2 * k * eb + b);
++            mb[8 + k * eb + b] = (uint8_t)((2 * k + 1) * eb + b);
++        }
++    }
++    if (q) {
++        x_vmov_imm128(c, SC_S2, simd_pack8(mb, 0), simd_pack8(mb, 8));
++        x_vpshufb(c, SC_S0, xn, SC_S2);
++        x_vpshufb(c, SC_S1, xm, SC_S2);
++        x_vpunpckhqdq(c, SC_S2, SC_S0, SC_S1);
++        x_vpunpcklqdq(c, SC_S0, SC_S0, SC_S1);
++        if (kind < 0) {
++            x_vpadd_bhsq(c, esz, xd, SC_S0, SC_S2);
++        } else {
++            x_vpmaxmin(c, kind, esz, xd, SC_S0, SC_S2);
++        }
++    } else {
++        x_vpunpcklqdq(c, SC_S0, xn, xm);
++        x_vmov_imm128(c, SC_S2, simd_pack8(mb, 0), simd_pack8(mb, 8));
++        x_vpshufb(c, SC_S0, SC_S0, SC_S2);
++        x_vpsrldq_i(c, SC_S1, SC_S0, 8);
++        if (kind < 0) {
++            x_vpadd_bhsq(c, esz, xd, SC_S0, SC_S1);
++        } else {
++            x_vpmaxmin(c, kind, esz, xd, SC_S0, SC_S1);
++        }
++    }
++    sc_put(c, rd, xd, q);
++}
++
++/* SSHL/USHL by register, 32-bit lanes (both) and 64-bit lanes (USHL) via AVX2 variable shifts */
++static bool inline_vshl_reg(MaclCtx *c, bool is_signed, int esz, int q, int rd, int rn, int rm)
++{
++    int xn, xm, xd;
++
++    if (esz < 2 || (esz == 3 && is_signed)) {
++        return false;
++    }
++    xn = sc_get(c, rn);
++    xm = (rm == rn) ? xn : sc_get(c, rm);
++    xd = sc_dst(c, rd);
++    if (esz == 2) {
++        x_vpslld_i(c, SC_S2, xm, 24);
++        x_vpsrad_i(c, SC_S2, SC_S2, 24);                      /* signed shift count */
++        x_vex_rr(c, 1, 2, 0, 0, 0x47, SC_S0, xn, SC_S2);      /* vpsllvd */
++        x_vpxor(c, SC_S1, SC_S1, SC_S1);
++        x_vpsub_bhsq(c, 2, SC_S1, SC_S1, SC_S2);
++        if (is_signed) {
++            x_vex_rr(c, 1, 2, 0, 0, 0x46, SC_S1, xn, SC_S1);  /* vpsravd */
++            x_vpsrad_i(c, SC_S2, SC_S2, 31);
++            x_vpand(c, SC_S1, SC_S1, SC_S2);
++        } else {
++            x_vex_rr(c, 1, 2, 0, 0, 0x45, SC_S1, xn, SC_S1);  /* vpsrlvd */
++        }
++    } else {
++        x_vpsllq_i(c, SC_S2, xm, 56);
++        x_vpxor(c, SC_S1, SC_S1, SC_S1);
++        x_vpcmpgt_bhs(c, 3, SC_S1, SC_S1, SC_S2);
++        x_vpsrlq_i(c, SC_S2, SC_S2, 56);
++        x_vpsllq_i(c, SC_S1, SC_S1, 8);
++        x_vpor(c, SC_S2, SC_S2, SC_S1);                       /* sign-extended count */
++        x_vex_rr(c, 1, 2, 1, 0, 0x47, SC_S0, xn, SC_S2);      /* vpsllvq */
++        x_vpxor(c, SC_S1, SC_S1, SC_S1);
++        x_vpsub_bhsq(c, 3, SC_S1, SC_S1, SC_S2);
++        x_vex_rr(c, 1, 2, 1, 0, 0x45, SC_S1, xn, SC_S1);      /* vpsrlvq */
++    }
++    x_vpor(c, xd, SC_S0, SC_S1);
++    sc_put(c, rd, xd, q);
++    return true;
++}
++
++/* SDOT/UDOT (vector): Vd.4s += dot4(Vn.16b, Vm.16b) */
++static void inline_dot(MaclCtx *c, bool is_signed, int q, int rd, int rn, int rm)
++{
++    int xn = sc_get(c, rn);
++    int xm = (rm == rn) ? xn : sc_get(c, rm);
++    int acc = sc_get(c, rd);
++    int xd = sc_dst(c, rd);
++
++    e_widen_src(c, SC_S0, xn, 0, is_signed);
++    e_widen_src(c, SC_S1, xm, 0, is_signed);
++    x_vpmaddwd(c, SC_S0, SC_S0, SC_S1);
++    if (q) {
++        x_vpsrldq_i(c, SC_S1, xn, 8);
++        e_widen_src(c, SC_S1, SC_S1, 0, is_signed);
++        x_vpsrldq_i(c, SC_S2, xm, 8);
++        e_widen_src(c, SC_S2, SC_S2, 0, is_signed);
++        x_vpmaddwd(c, SC_S1, SC_S1, SC_S2);
++        x_vphaddd(c, SC_S0, SC_S0, SC_S1);
++    } else {
++        x_vphaddd(c, SC_S0, SC_S0, SC_S0);
++    }
++    x_vpadd_bhsq(c, 2, xd, acc, SC_S0);
++    sc_put(c, rd, xd, q);
++}
++
++/* count leading zeros of each esz-lane of src (src: a cached reg or SC_S0) -> SC_S0 */
++static void e_clz(MaclCtx *c, int esz, int src)
++{
++    static const uint8_t lo4[16] = { 8, 7, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4 };
++    static const uint8_t hi4[16] = { 8, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
++
++    x_vmov_imm128(c, SC_S1, 0x0f0f0f0f0f0f0f0fULL, 0x0f0f0f0f0f0f0f0fULL);
++    x_vpsrlw_i(c, SC_S2, src, 4);
++    x_vpand(c, SC_S2, SC_S2, SC_S1);
++    x_vpand(c, SC_S0, src, SC_S1);
++    x_vmov_imm128(c, SC_S1, simd_pack8(lo4, 0), simd_pack8(lo4, 8));
++    x_vpshufb(c, SC_S0, SC_S1, SC_S0);
++    x_vmov_imm128(c, SC_S1, simd_pack8(hi4, 0), simd_pack8(hi4, 8));
++    x_vpshufb(c, SC_S2, SC_S1, SC_S2);
++    x_vpmaxmin(c, 3, 0, SC_S0, SC_S0, SC_S2);       /* min(hi4[hi], 4 + clz4(lo)) */
++    if (esz >= 1) {
++        x_vpsrlw_i(c, SC_S1, SC_S0, 8);
++        x_vpsllw_i(c, SC_S2, SC_S0, 8);
++        x_vpsrlw_i(c, SC_S2, SC_S2, 8);
++        x_vpsrlw_i(c, SC_S0, SC_S1, 3);
++        x_vpmull(c, 1, SC_S2, SC_S2, SC_S0);
++        x_vpadd_bhsq(c, 1, SC_S0, SC_S1, SC_S2);
++    }
++    if (esz >= 2) {
++        x_vpsrld_i(c, SC_S1, SC_S0, 16);
++        x_vpslld_i(c, SC_S2, SC_S0, 16);
++        x_vpsrld_i(c, SC_S2, SC_S2, 16);
++        x_vpsrld_i(c, SC_S0, SC_S1, 4);
++        x_vpmull(c, 2, SC_S2, SC_S2, SC_S0);
++        x_vpadd_bhsq(c, 2, SC_S0, SC_S1, SC_S2);
++    }
++}
++
++static void inline_mls3(MaclCtx *c, int esz, int q, int rd, int rn, int rm, bool sub)
++{
++    int xn = sc_get(c, rn);
++    int xm = (rm == rn) ? xn : sc_get(c, rm);
++    int acc = sc_get(c, rd);
++    int xd = sc_dst(c, rd);
++
++    if (esz == 0) {
++        e_mul8(c, xn, xm);
++    } else {
++        x_vpmull(c, esz, SC_S0, xn, xm);
++    }
++    if (sub) {
++        x_vpsub_bhsq(c, esz, xd, acc, SC_S0);
++    } else {
++        x_vpadd_bhsq(c, esz, xd, acc, SC_S0);
++    }
++    sc_put(c, rd, xd, q);
++}
++
++static void inline_bitsel(MaclCtx *c, int q, int rd, int maskreg, int breg, int creg)
++{
++    int xm = sc_get(c, maskreg), xb = sc_get(c, breg), xc = sc_get(c, creg);
++    int xd = sc_dst(c, rd);
++    x_vex_rr(c, 1, 1, 0, 0, 0xdb, SC_S0, xb, xm);       /* xb & mask */
++    x_vex_rr(c, 1, 1, 0, 0, 0xdf, SC_S1, xm, xc);       /* ~mask & c */
++    x_vex_rr(c, 1, 1, 0, 0, 0xeb, xd, SC_S0, SC_S1);
++    sc_put(c, rd, xd, q);
++}
++
++/* data: op(5) | esz<<5 | scalar<<7 */
++static void inline_v3_old(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm);
++
++static void inline_v3(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm)
++{
++    int xn, xm, xd;
++
++    if (op == IO_MUL && esz == 0) {
++        sc_drop();
++        inline_v3_old(c, op, esz, q, rd, rn, rm);
++        return;
++    }
++    xn = sc_get(c, rn);
++    xm = (rm == rn) ? xn : sc_get(c, rm);
++    xd = sc_dst(c, rd);
++
++    switch (op) {
++    case IO_AND: x_vex_rr(c, 1, 1, 0, 0, 0xdb, xd, xn, xm); break;
++    case IO_BIC: x_vex_rr(c, 1, 1, 0, 0, 0xdf, xd, xm, xn); break;
++    case IO_ORR: x_vex_rr(c, 1, 1, 0, 0, 0xeb, xd, xn, xm); break;
++    case IO_ORN:
++        x_vex_rr(c, 1, 1, 0, 0, 0x76, SC_S0, SC_S0, SC_S0); /* allones */
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, SC_S1, SC_S0, xm);    /* ~xm */
++        x_vex_rr(c, 1, 1, 0, 0, 0xeb, xd, xn, SC_S1);       /* xn | ~xm */
++        break;
++    case IO_EOR: x_vex_rr(c, 1, 1, 0, 0, 0xef, xd, xn, xm); break;
++    case IO_ADD: x_vpadd_bhsq(c, esz, xd, xn, xm); break;
++    case IO_SUB: x_vpsub_bhsq(c, esz, xd, xn, xm); break;
++    case IO_MUL: x_vpmull(c, esz, xd, xn, xm); break;
++    case IO_SMAX: case IO_UMAX: case IO_SMIN: case IO_UMIN:
++        x_vpmaxmin(c, op - IO_SMAX, esz, xd, xn, xm);
++        break;
++    case IO_CMEQ: x_vpcmpeq_bhs(c, esz, xd, xn, xm); break;
++    case IO_CMGT: x_vpcmpgt_bhs(c, esz, xd, xn, xm); break;
++    case IO_CMHI: case IO_CMHS: {
++        uint64_t sign = esz == 0 ? 0x8080808080808080ULL : esz == 1 ? 0x8000800080008000ULL :
++                        esz == 2 ? 0x8000000080000000ULL : 0x8000000000000000ULL;
++        x_vmov_imm128(c, SC_S1, sign, sign);
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, SC_S0, xn, SC_S1);   /* xn ^ sign */
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, SC_S1, xm, SC_S1);   /* xm ^ sign */
++        if (op == IO_CMHI) {
++            x_vpcmpgt_bhs(c, esz, xd, SC_S0, SC_S1);       /* xn' > xm' */
++        } else {
++            x_vpcmpgt_bhs(c, esz, xd, SC_S1, SC_S0);       /* xm' > xn' */
++            x_vex_rr(c, 1, 1, 0, 0, 0x76, SC_S0, SC_S0, SC_S0); /* allones */
++            x_vex_rr(c, 1, 1, 0, 0, 0xef, xd, xd, SC_S0);
++        }
++        break;
++    }
++    case IO_CMGE:
++        x_vpcmpgt_bhs(c, esz, xd, xm, xn);                 /* xm > xn */
++        x_vex_rr(c, 1, 1, 0, 0, 0x76, SC_S0, SC_S0, SC_S0);
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, xd, xd, SC_S0);
++        break;
++    case IO_CMTST:
++        x_vex_rr(c, 1, 1, 0, 0, 0xdb, xd, xn, xm);
++        x_vpxor(c, SC_S1, SC_S1, SC_S1);
++        x_vpcmpeq_bhs(c, esz, xd, xd, SC_S1);              /* and == 0 -> allones where zero */
++        x_vex_rr(c, 1, 1, 0, 0, 0x76, SC_S0, SC_S0, SC_S0);
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, xd, xd, SC_S0);
++        break;
++    default:
++        g_assert_not_reached();
++    }
++    sc_put(c, rd, xd, q);
++}
++
++
++enum {
++    RED_ADDV, RED_SADDLV, RED_UADDLV, RED_SMAXV, RED_UMAXV, RED_SMINV, RED_UMINV,
++};
++
++enum {
++    V2M_SQABS, V2M_SQNEG, V2M_ABS, V2M_NEG, V2M_CLS, V2M_CLZ, V2M_CNT, V2M_NOT,
++    V2M_RBIT, V2M_CMGT0, V2M_CMGE0, V2M_CMEQ0, V2M_CMLE0, V2M_CMLT0,
++    V2M_REV16, V2M_REV32, V2M_REV64, V2M_SADDLP, V2M_UADDLP, V2M_SADALP, V2M_UADALP,
++    V2M_XTN, V2M_SQXTUN, V2M_SQXTN, V2M_UQXTN,
++};
++
++/* data: op(5) | esz<<5 */
++static bool simd_v2misc_inline(MaclCtx *c, int op, int esz, int q, int rd, int rn)
++{
++    int xn, xd;
++
++    switch (op) {
++    case V2M_ABS:
++        if (esz == 3) {
++            return false;
++        }
++        xn = sc_get(c, rn);
++        xd = sc_dst(c, rd);
++        x_vpabs_bhs(c, esz, xd, xn);
++        break;
++    case V2M_NEG:
++        xn = sc_get(c, rn);
++        xd = sc_dst(c, rd);
++        x_vpxor(c, SC_S0, SC_S0, SC_S0);
++        x_vpsub_bhsq(c, esz, xd, SC_S0, xn);
++        break;
++    case V2M_NOT:
++        xn = sc_get(c, rn);
++        xd = sc_dst(c, rd);
++        x_vex_rr(c, 1, 1, 0, 0, 0x76, SC_S0, SC_S0, SC_S0);
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, xd, SC_S0, xn);
++        break;
++    case V2M_CNT: {
++        uint64_t lut = 0;
++        for (int i = 0; i < 8; i++) {
++            lut |= (uint64_t)__builtin_popcount(i) << (8 * i);
++        }
++        xn = sc_get(c, rn);
++        xd = sc_dst(c, rd);
++        x_vmov_imm128(c, SC_S0, lut, lut + 0x0101010101010101ULL);
++        x_vmov_imm128(c, SC_S1, 0x0f0f0f0f0f0f0f0fULL, 0x0f0f0f0f0f0f0f0fULL);
++        x_vex_rr(c, 1, 1, 0, 0, 0xdb, SC_S2, xn, SC_S1);      /* low nibbles */
++        x_vex_rr(c, 1, 2, 0, 0, 0x00, SC_S2, SC_S0, SC_S2);   /* lut[low] */
++        x_vpsrlw_i(c, xd, xn, 4);
++        x_vex_rr(c, 1, 1, 0, 0, 0xdb, xd, xd, SC_S1);         /* high nibbles */
++        x_vex_rr(c, 1, 2, 0, 0, 0x00, xd, SC_S0, xd);         /* lut[high] */
++        x_vex_rr(c, 1, 1, 0, 0, 0xfc, xd, xd, SC_S2);         /* sum counts */
++        break;
++    }
++    case V2M_SQABS: case V2M_SQNEG: {
++        uint64_t smin = simd_rep_const(esz, 1ULL << ((8 << esz) - 1));
++        if (op == V2M_SQABS && esz == 3) {
++            return false;
++        }
++        xn = sc_get(c, rn);
++        xd = sc_dst(c, rd);
++        x_vmov_imm128(c, SC_S1, smin, smin);
++        x_vpcmpeq_bhs(c, esz, SC_S1, xn, SC_S1);
++        if (op == V2M_SQABS) {
++            x_vpabs_bhs(c, esz, SC_S0, xn);
++        } else {
++            x_vpxor(c, SC_S0, SC_S0, SC_S0);
++            x_vpsub_bhsq(c, esz, SC_S0, SC_S0, xn);
++        }
++        x_vpxor(c, SC_S0, SC_S0, SC_S1);      /* INT_MIN -> INT_MAX */
++        e_qc_or(c, SC_S1, SC_S2, q);
++        x_vmov_xx(c, xd, SC_S0);
++        break;
++    }
++    case V2M_CLZ: case V2M_CLS: {
++        int src;
++        xn = sc_get(c, rn);
++        xd = sc_dst(c, rd);
++        src = xn;
++        if (op == V2M_CLS) {
++            if (esz == 0) {
++                x_vpxor(c, SC_S0, SC_S0, SC_S0);
++                x_vpcmpgt_bhs(c, 0, SC_S0, SC_S0, xn);
++            } else if (esz == 1) {
++                x_vpsraw_i(c, SC_S0, xn, 15);
++            } else {
++                x_vpsrad_i(c, SC_S0, xn, 31);
++            }
++            x_vpxor(c, SC_S0, SC_S0, xn);
++            src = SC_S0;
++        }
++        e_clz(c, esz, src);
++        if (op == V2M_CLS) {
++            x_vpcmpeq_bhs(c, 0, SC_S1, SC_S1, SC_S1);
++            x_vpadd_bhsq(c, esz, SC_S0, SC_S0, SC_S1);
++        }
++        x_vmov_xx(c, xd, SC_S0);
++        break;
++    }
++    case V2M_XTN: case V2M_SQXTN: case V2M_SQXTUN: case V2M_UQXTN: {
++        int acc = -1;
++        bool qcm = (op != V2M_XTN);
++        if (esz == 2 && op != V2M_XTN) {
++            return false;
++        }
++        xn = sc_get(c, rn);
++        if (q) {
++            acc = sc_get(c, rd);
++        }
++        xd = sc_dst(c, rd);
++        switch (op) {
++        case V2M_XTN:
++            if (esz == 2) {
++                x_vpshufd(c, SC_S0, xn, 0x08);
++            } else {
++                uint64_t m = esz == 0 ? 0x0e0c0a0806040200ULL : 0x0d0c090805040100ULL;
++                x_vmov_imm128(c, SC_S1, m, m);
++                x_vpshufb(c, SC_S0, xn, SC_S1);
++            }
++            break;
++        case V2M_SQXTN:
++            if (esz == 0) {
++                x_vpacksswb(c, SC_S0, xn, xn);
++                x_vpmovsxbw(c, SC_S1, SC_S0);
++            } else {
++                x_vpackssdw(c, SC_S0, xn, xn);
++                x_vpmovsxwd(c, SC_S1, SC_S0);
++            }
++            x_vpxor(c, SC_S1, SC_S1, xn);
++            break;
++        case V2M_SQXTUN:
++            if (esz == 0) {
++                x_vpackuswb(c, SC_S0, xn, xn);
++                x_vpmovzxbw(c, SC_S1, SC_S0);
++            } else {
++                x_vpackusdw(c, SC_S0, xn, xn);
++                x_vpmovzxwd(c, SC_S1, SC_S0);
++            }
++            x_vpxor(c, SC_S1, SC_S1, xn);
++            break;
++        default: /* UQXTN */
++            if (esz == 0) {
++                x_vmov_imm128(c, SC_S1, 0x00ff00ff00ff00ffULL, 0x00ff00ff00ff00ffULL);
++                x_vpminuw(c, SC_S1, xn, SC_S1);
++                x_vpackuswb(c, SC_S0, SC_S1, SC_S1);
++            } else {
++                x_vmov_imm128(c, SC_S1, 0x0000ffff0000ffffULL, 0x0000ffff0000ffffULL);
++                x_vpminud(c, SC_S1, xn, SC_S1);
++                x_vpackusdw(c, SC_S0, SC_S1, SC_S1);
++            }
++            x_vpxor(c, SC_S1, SC_S1, xn);
++            break;
++        }
++        if (qcm) {
++            e_qc_or(c, SC_S1, SC_S2, true);
++        }
++        if (q) {
++            x_vpunpcklqdq(c, xd, acc, SC_S0);
++        } else {
++            x_vmov_xx(c, xd, SC_S0);
++        }
++        sc_put(c, rd, xd, q);
++        return true;
++    }
++    case V2M_RBIT: {
++        static const uint8_t nib[16] = {
++            0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15
++        };
++        xn = sc_get(c, rn);
++        xd = sc_dst(c, rd);
++        x_vmov_imm128(c, SC_S0, simd_pack8(nib, 0), simd_pack8(nib, 8));
++        x_vmov_imm128(c, SC_S1, 0x0f0f0f0f0f0f0f0fULL, 0x0f0f0f0f0f0f0f0fULL);
++        x_vpand(c, SC_S2, xn, SC_S1);
++        x_vpsrlw_i(c, xd, xn, 4);
++        x_vpand(c, xd, xd, SC_S1);
++        x_vpshufb(c, SC_S2, SC_S0, SC_S2);
++        x_vpshufb(c, xd, SC_S0, xd);
++        x_vpsllw_i(c, SC_S2, SC_S2, 4);
++        x_vpor(c, xd, xd, SC_S2);
++        break;
++    }
++    case V2M_SADDLP: case V2M_UADDLP: case V2M_SADALP: case V2M_UADALP: {
++        bool is_signed = (op == V2M_SADDLP || op == V2M_SADALP);
++        bool accum = (op == V2M_SADALP || op == V2M_UADALP);
++        int acc = -1;
++
++        xn = sc_get(c, rn);
++        if (accum) {
++            acc = sc_get(c, rd);
++        }
++        xd = sc_dst(c, rd);
++        e_vpaddl(c, esz, is_signed, xn);
++        if (accum) {
++            x_vpadd_bhsq(c, esz + 1, xd, SC_S0, acc);
++        } else {
++            x_vmov_xx(c, xd, SC_S0);
++        }
++        break;
++    }
++    case V2M_CMGT0: case V2M_CMGE0: case V2M_CMEQ0: case V2M_CMLE0: case V2M_CMLT0: {
++        xn = sc_get(c, rn);
++        xd = sc_dst(c, rd);
++        x_vpxor(c, SC_S0, SC_S0, SC_S0);
++        switch (op) {
++        case V2M_CMGT0: x_vpcmpgt_bhs(c, esz, xd, xn, SC_S0); break;
++        case V2M_CMEQ0: x_vpcmpeq_bhs(c, esz, xd, xn, SC_S0); break;
++        case V2M_CMLT0: x_vpcmpgt_bhs(c, esz, xd, SC_S0, xn); break;
++        case V2M_CMGE0:
++            x_vpcmpgt_bhs(c, esz, xd, SC_S0, xn);
++            x_vex_rr(c, 1, 1, 0, 0, 0x76, SC_S1, SC_S1, SC_S1);
++            x_vex_rr(c, 1, 1, 0, 0, 0xef, xd, xd, SC_S1);
++            break;
++        default: /* CMLE0 */
++            x_vpcmpgt_bhs(c, esz, xd, xn, SC_S0);
++            x_vex_rr(c, 1, 1, 0, 0, 0x76, SC_S1, SC_S1, SC_S1);
++            x_vex_rr(c, 1, 1, 0, 0, 0xef, xd, xd, SC_S1);
++            break;
++        }
++        break;
++    }
++    case V2M_REV16: case V2M_REV32: case V2M_REV64: {
++        uint64_t lo = 0, hi = 0;
++        for (int i = 0; i < 16; i++) {
++            int idx;
++            if (op == V2M_REV16) {
++                idx = i ^ 1;
++            } else if (op == V2M_REV32) {
++                idx = i ^ (esz == 1 ? 2 : 3);
++            } else {
++                idx = i ^ (esz == 2 ? 4 : esz == 1 ? 6 : 7);
++            }
++            if (i < 8) {
++                lo |= (uint64_t)idx << (8 * i);
++            } else {
++                hi |= (uint64_t)idx << (8 * (i - 8));
++            }
++        }
++        xn = sc_get(c, rn);
++        xd = sc_dst(c, rd);
++        x_vmov_imm128(c, SC_S0, lo, hi);
++        x_vex_rr(c, 1, 2, 0, 0, 0x00, xd, xn, SC_S0);   /* pshufb table=xn, ctl=mask */
++        break;
++    }
++    default:
++        return false;
++    }
++    sc_put(c, rd, xd, q);
+     return true;
+ }
+ 
+-static bool simd_vimm(MaclCtx *c)
++static bool simd_reduce_inline(MaclCtx *c, int op, int esz, int q, int rd, int rn)
+ {
+-    uint32_t insn = c->insn;
+-    int q = extract32(insn, 30, 1), op = extract32(insn, 29, 1), rd = f_rd(c);
+-    int cmode = extract32(insn, 12, 4);
+-    int imm5 = (extract32(insn, 16, 3) << 2) | extract32(insn, 5, 2) >> 0;   /* abc:de */
+-    int abcdefgh;
+-    uint64_t imm;
+-    bool andor;
++    int xn = sc_get(c, rn);
++    int xd = sc_dst(c, rd);
++    int src;
+ 
+-    /* abcdefgh = bits 18:16 : bits 9:5 */
+-    abcdefgh = (extract32(insn, 16, 3) << 5) | extract32(insn, 5, 5);
+-    (void)imm5;
+-    andor = (cmode & 1) && cmode < 12;
+-    if (!andor && cmode == 15 && op == 1 && !q) {
+-        return false;
+-    }
+-    imm = asimd_imm_const(abcdefgh, cmode, op);
+-    if (andor) {
+-        x_vld(c, 0, HR_ENV, MOFF_V(rd));
+-        x_vmov_imm128(c, 1, imm, imm);
+-        if (op) {
+-            x_vpand(c, 0, 0, 1);
++    switch (op) {
++    case RED_ADDV:
++        if (esz == 0) {
++            x_vpxor(c, SC_S0, SC_S0, SC_S0);
++            x_vpsadbw(c, SC_S1, xn, SC_S0);
++            if (q) {
++                x_vpshufd(c, SC_S0, SC_S1, 0x4e);
++                x_vex_rr(c, 1, 1, 0, 0, 0xd4, SC_S1, SC_S1, SC_S0);
++            }
++            x_vpmovzxbq(c, xd, SC_S1);
++        } else if (esz == 1) {
++            x_vphaddw(c, SC_S0, xn, xn);
++            if (q) {
++                x_vphaddw(c, SC_S0, SC_S0, SC_S0);
++            }
++            x_vphaddw(c, SC_S0, SC_S0, SC_S0);
++            x_vpmovzxwq(c, xd, SC_S0);
+         } else {
+-            x_vpor(c, 0, 0, 1);
++            x_vphaddd(c, SC_S0, xn, xn);
++            x_vphaddd(c, SC_S0, SC_S0, SC_S0);
++            x_vpmovzxdq(c, xd, SC_S0);
+         }
+-    } else {
+-        x_vmov_imm128(c, 0, imm, imm);
++        break;
++    case RED_SADDLV:
++        if (esz == 0) {
++            x_vpxor(c, SC_S0, SC_S0, SC_S0);
++            x_vpcmpgt_bhs(c, 0, SC_S1, SC_S0, xn);
++            if (q) {
++                x_vpunpcklbw(c, SC_S0, xn, SC_S1);
++                x_vpunpckhbw(c, SC_S2, xn, SC_S1);
++                x_vphaddw(c, SC_S0, SC_S0, SC_S2);
++                x_vphaddw(c, SC_S0, SC_S0, SC_S0);
++                x_vphaddw(c, SC_S0, SC_S0, SC_S0);
++                x_vphaddw(c, SC_S0, SC_S0, SC_S0);
++            } else {
++                x_vpunpcklbw(c, SC_S0, xn, SC_S1);
++                x_vphaddw(c, SC_S0, SC_S0, SC_S0);
++                x_vphaddw(c, SC_S0, SC_S0, SC_S0);
++                x_vphaddw(c, SC_S0, SC_S0, SC_S0);
++            }
++            x_vpmovzxwq(c, xd, SC_S0);
++        } else if (esz == 1) {
++            x_vpsraw_i(c, SC_S1, xn, 15);
++            if (q) {
++                x_vpunpcklwd(c, SC_S0, xn, SC_S1);
++                x_vpunpckhwd(c, SC_S2, xn, SC_S1);
++                x_vphaddd(c, SC_S0, SC_S0, SC_S2);
++                x_vphaddd(c, SC_S0, SC_S0, SC_S0);
++                x_vphaddd(c, SC_S0, SC_S0, SC_S0);
++            } else {
++                x_vpunpcklwd(c, SC_S0, xn, SC_S1);
++                x_vphaddd(c, SC_S0, SC_S0, SC_S0);
++                x_vphaddd(c, SC_S0, SC_S0, SC_S0);
++            }
++            x_vpmovzxdq(c, xd, SC_S0);
++        } else {
++            x_vpsrad_i(c, SC_S1, xn, 31);
++            x_vpunpckldq(c, SC_S0, xn, SC_S1);
++            x_vpunpckhdq(c, SC_S2, xn, SC_S1);
++            x_vex_rr(c, 1, 1, 0, 0, 0xd4, SC_S0, SC_S0, SC_S2);
++            x_vpshufd(c, SC_S1, SC_S0, 0x4e);
++            x_vex_rr(c, 1, 1, 0, 0, 0xd4, xd, SC_S1, SC_S0);
++        }
++        break;
++    case RED_UADDLV:
++        if (esz == 0) {
++            x_vpxor(c, SC_S0, SC_S0, SC_S0);
++            if (q) {
++                x_vpsadbw(c, SC_S1, xn, SC_S0);
++                x_vpshufd(c, SC_S0, SC_S1, 0x4e);
++                x_vex_rr(c, 1, 1, 0, 0, 0xd4, xd, SC_S1, SC_S0);
++            } else {
++                x_vpsadbw(c, xd, xn, SC_S0);
++            }
++        } else if (esz == 1) {
++            x_vpxor(c, SC_S0, SC_S0, SC_S0);
++            x_vpunpcklwd(c, SC_S1, xn, SC_S0);
++            if (q) {
++                x_vpunpckhwd(c, SC_S2, xn, SC_S0);
++                x_vphaddd(c, SC_S1, SC_S1, SC_S2);
++                x_vphaddd(c, SC_S1, SC_S1, SC_S1);
++                x_vphaddd(c, SC_S1, SC_S1, SC_S1);
++            } else {
++                x_vphaddd(c, SC_S1, SC_S1, SC_S1);
++                x_vphaddd(c, SC_S1, SC_S1, SC_S1);
++            }
++            x_vpmovzxdq(c, xd, SC_S1);
++        } else {
++            x_vpxor(c, SC_S0, SC_S0, SC_S0);
++            x_vpunpckldq(c, SC_S1, xn, SC_S0);
++            x_vpunpckhdq(c, SC_S2, xn, SC_S0);
++            x_vex_rr(c, 1, 1, 0, 0, 0xd4, SC_S1, SC_S1, SC_S2);
++            x_vpshufd(c, SC_S0, SC_S1, 0x4e);
++            x_vex_rr(c, 1, 1, 0, 0, 0xd4, xd, SC_S0, SC_S1);
++        }
++        break;
++    default: { /* RED_SMAXV, RED_UMAXV, RED_SMINV, RED_UMINV */
++        int mop = op == RED_SMAXV ? 0 : op == RED_UMAXV ? 1 : op == RED_SMINV ? 2 : 3;
++        if (q) {
++            src = xn;
++        } else {
++            uint64_t ident;
++            if (mop == 0) {
++                ident = esz == 0 ? 0x8080808080808080ULL : 0x8000800080008000ULL;
++            } else if (mop == 1) {
++                ident = 0;
++            } else if (mop == 2) {
++                ident = esz == 0 ? 0x7f7f7f7f7f7f7f7fULL : 0x7fff7fff7fff7fffULL;
++            } else {
++                ident = ~(uint64_t)0;
++            }
++            x_vmov_imm128(c, SC_S2, ident, ident);
++            x_vpunpcklqdq(c, SC_S0, xn, SC_S2);
++            src = SC_S0;
++        }
++        if (esz <= 1) {
++            x_vpshufd(c, SC_S1, src, 0x4e);
++            x_vpmaxmin(c, mop, esz, SC_S0, src, SC_S1);
++            x_vpshufd(c, SC_S1, SC_S0, 0xb1);
++            x_vpmaxmin(c, mop, esz, SC_S0, SC_S0, SC_S1);
++            if (esz == 0) {
++                x_vpsrlw_i(c, SC_S1, SC_S0, 8);
++                x_vpmaxmin(c, mop, esz, SC_S0, SC_S0, SC_S1);
++                x_vpsrld_i(c, SC_S1, SC_S0, 16);
++            } else {
++                x_vpsrld_i(c, SC_S1, SC_S0, 16);
++            }
++            x_vpmaxmin(c, mop, esz, SC_S0, SC_S0, SC_S1);
++            if (esz == 0) {
++                x_vpmovzxbq(c, xd, SC_S0);
++            } else {
++                x_vpmovzxwq(c, xd, SC_S0);
++            }
++        } else {
++            x_vpshufd(c, SC_S1, src, 0x4e);
++            x_vpmaxmin(c, mop, esz, SC_S0, src, SC_S1);
++            x_vpshufd(c, SC_S1, SC_S0, 0xb1);
++            x_vpmaxmin(c, mop, esz, SC_S0, SC_S0, SC_S1);
++            x_vpmovzxdq(c, xd, SC_S0);
++        }
++        break;
+     }
+-    if (!q) {
+-        x_vpxor(c, 1, 1, 1);
+-        x_vpunpcklqdq(c, 0, 0, 1);
+     }
+-    x_vst(c, 0, HR_ENV, MOFF_V(rd));
+-    vec_clear_from(c, rd, q ? 16 : 8);
++    sc_put(c, rd, xd, false);
+     return true;
+ }
+ 
+-
+-/* ------------------------------------------------------------ vector 3-same integer ops */
+-
+-/* inline 3-vector bitwise / arithmetic / compare ops */
+-enum {
+-    IO_AND, IO_BIC, IO_ORR, IO_ORN, IO_EOR,
+-    IO_ADD, IO_SUB, IO_MUL,
+-    IO_SMAX, IO_UMAX, IO_SMIN, IO_UMIN,
+-    IO_CMEQ, IO_CMGT, IO_CMHI, IO_CMGE, IO_CMHS, IO_CMTST,
+-};
+-
+-static void x_vex_rr_op(MaclCtx *c, int opc, int d, int a, int b)
+-{
+-    x_vex_rr(c, 1, 1, 0, 0, opc, d, a, b);
+-}
+-
+-static void inline_bitsel(MaclCtx *c, int q, int rd, int maskreg, int breg, int creg)
++static void inline_bitsel_old(MaclCtx *c, int q, int rd, int maskreg, int breg, int creg)
+ {
+     /* rd = (b & mask) | (c & ~mask), 16 bytes then truncate */
+     x_vld(c, 0, HR_ENV, MOFF_V(breg));
+@@ -1646,10 +2974,10 @@ static void inline_bitsel(MaclCtx *c, int q, int rd, int maskreg, int breg, int
+         x_vpunpcklqdq(c, 0, 0, 15);
+     }
+     x_vst(c, 0, HR_ENV, MOFF_V(rd));
+-    vec_clear_from(c, rd, q ? 16 : 8);
++    vec_clear_from(c, rd, 16);
+ }
+ 
+-static void inline_v3(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm)
++static void inline_v3_old(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm)
+ {
+     int pp, map, opc;
+     x_vld(c, 0, HR_ENV, MOFF_V(rn));
+@@ -1772,7 +3100,7 @@ static void inline_v3(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm
+         x_vpunpcklqdq(c, 0, 0, 15);
+     }
+     x_vst(c, 0, HR_ENV, MOFF_V(rd));
+-    vec_clear_from(c, rd, q ? 16 : 8);
++    vec_clear_from(c, rd, 16);
+ }
+ 
+ /* generic runtime helper for 3-vector ops without a TCG gvec helper */
+@@ -1908,10 +3236,6 @@ static void macl_h_vop3(void *vd, void *vn, void *vm, uint32_t desc)
+ static bool simd_3same_v(MaclCtx *c, int id)
+ {
+     static void *const h_addp[4] = { HELPER(gvec_addp_b), HELPER(gvec_addp_h), HELPER(gvec_addp_s), HELPER(gvec_addp_d) };
+-    static void *const h_smaxp[3] = { HELPER(gvec_smaxp_b), HELPER(gvec_smaxp_h), HELPER(gvec_smaxp_s) };
+-    static void *const h_sminp[3] = { HELPER(gvec_sminp_b), HELPER(gvec_sminp_h), HELPER(gvec_sminp_s) };
+-    static void *const h_umaxp[3] = { HELPER(gvec_umaxp_b), HELPER(gvec_umaxp_h), HELPER(gvec_umaxp_s) };
+-    static void *const h_uminp[3] = { HELPER(gvec_uminp_b), HELPER(gvec_uminp_h), HELPER(gvec_uminp_s) };
+     static void *const h_sqadd[4] = { HELPER(gvec_sqadd_b), HELPER(gvec_sqadd_h), HELPER(gvec_sqadd_s), HELPER(gvec_sqadd_d) };
+     static void *const h_uqadd[4] = { HELPER(gvec_uqadd_b), HELPER(gvec_uqadd_h), HELPER(gvec_uqadd_s), HELPER(gvec_uqadd_d) };
+     static void *const h_sqsub[4] = { HELPER(gvec_sqsub_b), HELPER(gvec_sqsub_h), HELPER(gvec_sqsub_s), HELPER(gvec_sqsub_d) };
+@@ -1960,11 +3284,47 @@ static bool simd_3same_v(MaclCtx *c, int id)
+             }
+         }
+         switch (id) {
+-        case SID_ADDP_v: gv3(c, h_addp[esz], rd, rn, rm, q, 0); return true;
+-        case SID_SMAXP_v: gv3(c, h_smaxp[esz], rd, rn, rm, q, 0); return true;
+-        case SID_SMINP_v: gv3(c, h_sminp[esz], rd, rn, rm, q, 0); return true;
+-        case SID_UMAXP_v: gv3(c, h_umaxp[esz], rd, rn, rm, q, 0); return true;
+-        case SID_UMINP_v: gv3(c, h_uminp[esz], rd, rn, rm, q, 0); return true;
++        case SID_ADDP_v: {
++            int xn, xm, xd;
++            if (esz == 0) {
++                inline_pairwise(c, -1, 0, q, rd, rn, rm);
++                return true;
++            }
++            if (esz == 3 && !q) {
++                gv3(c, h_addp[esz], rd, rn, rm, q, 0);
++                return true;
++            }
++            xn = sc_get(c, rn);
++            xm = (rm == rn) ? xn : sc_get(c, rm);
++            xd = sc_dst(c, rd);
++            if (esz == 1) {
++                if (q) {
++                    x_vphaddw(c, xd, xn, xm);
++                } else {
++                    x_vpunpcklqdq(c, SC_S0, xn, xm);
++                    x_vphaddw(c, xd, SC_S0, SC_S0);
++                }
++            } else if (esz == 2) {
++                if (q) {
++                    x_vphaddd(c, xd, xn, xm);
++                } else {
++                    x_vpunpcklqdq(c, SC_S0, xn, xm);
++                    x_vphaddd(c, xd, SC_S0, SC_S0);
++                }
++            } else {
++                x_vpshufd(c, SC_S0, xn, 0x4e);
++                x_vpshufd(c, SC_S1, xm, 0x4e);
++                x_vpadd_bhsq(c, 3, SC_S0, xn, SC_S0);
++                x_vpadd_bhsq(c, 3, SC_S1, xm, SC_S1);
++                x_vpunpcklqdq(c, xd, SC_S0, SC_S1);
++            }
++            sc_put(c, rd, xd, q);
++            return true;
++        }
++        case SID_SMAXP_v: inline_pairwise(c, 0, esz, q, rd, rn, rm); return true;
++        case SID_UMAXP_v: inline_pairwise(c, 1, esz, q, rd, rn, rm); return true;
++        case SID_SMINP_v: inline_pairwise(c, 2, esz, q, rd, rn, rm); return true;
++        case SID_UMINP_v: inline_pairwise(c, 3, esz, q, rd, rn, rm); return true;
+         case SID_ADD_v: case SID_SUB_v: case SID_MUL_v:
+         case SID_SMAX_v: case SID_UMAX_v: case SID_SMIN_v: case SID_UMIN_v:
+         case SID_CMEQ_v: case SID_CMGT_v: case SID_CMHI_v: case SID_CMGE_v: case SID_CMHS_v:
+@@ -1988,14 +3348,26 @@ static bool simd_3same_v(MaclCtx *c, int id)
+             inline_v3(c, op, esz, q, rd, rn, rm);
+             return true;
+         }
+-        case SID_SQADD_v: gv_qc3(c, h_sqadd[esz], rd, rn, rm, q); return true;
+-        case SID_UQADD_v: gv_qc3(c, h_uqadd[esz], rd, rn, rm, q); return true;
+-        case SID_SQSUB_v: gv_qc3(c, h_sqsub[esz], rd, rn, rm, q); return true;
+-        case SID_UQSUB_v: gv_qc3(c, h_uqsub[esz], rd, rn, rm, q); return true;
++        case SID_SQADD_v: case SID_UQADD_v: case SID_SQSUB_v: case SID_UQSUB_v:
++            if (esz <= 1) {
++                inline_qaddsub(c, id - SID_SQADD_v, esz, q, rd, rn, rm);
++                return true;
++            }
++            gv_qc3(c, id == SID_SQADD_v ? h_sqadd[esz] : id == SID_UQADD_v ? h_uqadd[esz] :
++                      id == SID_SQSUB_v ? h_sqsub[esz] : h_uqsub[esz], rd, rn, rm, q);
++            return true;
+         case SID_SUQADD_v: gv_qc3(c, h_suqadd[esz], rd, rd, extract32(c->insn, 5, 5), q); return true;
+         case SID_USQADD_v: gv_qc3(c, h_usqadd[esz], rd, rd, extract32(c->insn, 5, 5), q); return true;
+-        case SID_SSHL_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SSHL | (esz << 8)); return true;
+-        case SID_USHL_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_USHL | (esz << 8)); return true;
++        case SID_SSHL_v:
++            if (inline_vshl_reg(c, true, esz, q, rd, rn, rm)) {
++                return true;
++            }
++            my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SSHL | (esz << 8)); return true;
++        case SID_USHL_v:
++            if (inline_vshl_reg(c, false, esz, q, rd, rn, rm)) {
++                return true;
++            }
++            my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_USHL | (esz << 8)); return true;
+         case SID_SRSHL_v: gv3(c, h_srshl[esz], rd, rn, rm, q, 0); return true;
+         case SID_URSHL_v: gv3(c, h_urshl[esz], rd, rn, rm, q, 0); return true;
+         case SID_SQSHL_v: gv3p_env(c, h_sqshl[esz], rd, rn, rm, q, 0, 0); return true;
+@@ -2008,12 +3380,14 @@ static bool simd_3same_v(MaclCtx *c, int id)
+         case SID_UHSUB_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_UHSUB | (esz << 8)); return true;
+         case SID_SRHADD_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SRHADD | (esz << 8)); return true;
+         case SID_URHADD_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_URHADD | (esz << 8)); return true;
+-        case SID_SABD_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SABD | (esz << 8)); return true;
+-        case SID_UABD_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_UABD | (esz << 8)); return true;
+-        case SID_SABA_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SABA | (esz << 8)); return true;
+-        case SID_UABA_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_UABA | (esz << 8)); return true;
+-        case SID_MLA_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_MLA | (esz << 8)); return true;
+-        case SID_MLS_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_MLS | (esz << 8)); return true;
++        case SID_SABD_v: case SID_UABD_v: case SID_SABA_v: case SID_UABA_v:
++            inline_aba(c, esz, q, rd, rn, rm,
++                       id == SID_UABD_v || id == SID_UABA_v,
++                       id == SID_SABA_v || id == SID_UABA_v);
++            return true;
++        case SID_MLA_v: case SID_MLS_v:
++            inline_mls3(c, esz, q, rd, rn, rm, id == SID_MLS_v);
++            return true;
+         default:
+             return false;
+         }
+@@ -2290,6 +3664,288 @@ static void macl_h_widen_shift(void *vd, const void *vn, uint32_t desc)
+     memset((uint8_t *)vd + 16, 0, simd_maxsz(desc) - 16);
+ }
+ 
++
++/* ---- inline vector/scalar shift by immediate (script: SSE shifts per element size) ---- */
++
++/* arithmetic right shift, 64-bit lanes, count k in 0..63; dst/src distinct from t0/t1 */
++static void e_sra64(MaclCtx *c, int dst, int src, int k, int t0, int t1)
++{
++    if (k == 0) {
++        x_vmov_xx(c, dst, src);
++    } else if (k >= 63) {
++        x_vpxor(c, t0, t0, t0);
++        x_vpcmpgt_bhs(c, 3, dst, t0, src);   /* 0 > src signed per qword => sign fill */
++    } else {
++        x_vpxor(c, t0, t0, t0);
++        x_vpcmpgt_bhs(c, 3, t1, t0, src);
++        x_vpsrlq_i(c, dst, src, k);
++        x_vpsllq_i(c, t1, t1, 64 - k);
++        x_vpor(c, dst, dst, t1);
++    }
++}
++
++/* compute shifted/rounded/inserted value of src into SC_S0; acc (for SRI/SLI) is a cached reg */
++static void e_vshift_imm(MaclCtx *c, int op, int esz, int src, int acc, int imm)
++{
++    int w = 8 << esz;
++
++    switch (op) {
++    case VSO_SSHR: {
++        int k = imm < w ? imm : w - 1;
++        if (esz == 0) {
++            x_vpxor(c, SC_S1, SC_S1, SC_S1);
++            x_vpcmpgt_bhs(c, 0, SC_S2, SC_S1, src);
++            x_vpunpcklbw(c, SC_S0, src, SC_S2);
++            x_vpunpckhbw(c, SC_S1, src, SC_S2);
++            x_vpsraw_i(c, SC_S0, SC_S0, k);
++            x_vpsraw_i(c, SC_S1, SC_S1, k);
++            x_vpacksswb(c, SC_S0, SC_S0, SC_S1);
++        } else if (esz == 1) {
++            x_vpsraw_i(c, SC_S0, src, k);
++        } else if (esz == 2) {
++            x_vpsrad_i(c, SC_S0, src, k);
++        } else {
++            e_sra64(c, SC_S0, src, k, SC_S1, SC_S2);
++        }
++        break;
++    }
++    case VSO_USHR: {
++        if (imm >= w) {
++            x_vpxor(c, SC_S0, SC_S0, SC_S0);
++        } else if (esz == 0) {
++            x_vpxor(c, SC_S1, SC_S1, SC_S1);
++            x_vpunpcklbw(c, SC_S0, src, SC_S1);
++            x_vpunpckhbw(c, SC_S2, src, SC_S1);
++            x_vpsrlw_i(c, SC_S0, SC_S0, imm);
++            x_vpsrlw_i(c, SC_S2, SC_S2, imm);
++            x_vpackuswb(c, SC_S0, SC_S0, SC_S2);
++        } else if (esz == 1) {
++            x_vpsrlw_i(c, SC_S0, src, imm);
++        } else if (esz == 2) {
++            x_vpsrld_i(c, SC_S0, src, imm);
++        } else {
++            x_vpsrlq_i(c, SC_S0, src, imm);
++        }
++        break;
++    }
++    case VSO_SRSHR: {
++        if (imm >= w) {
++            x_vpxor(c, SC_S0, SC_S0, SC_S0);
++        } else if (esz == 0) {
++            x_vpxor(c, SC_S1, SC_S1, SC_S1);
++            x_vpcmpgt_bhs(c, 0, SC_S2, SC_S1, src);
++            x_vpunpcklbw(c, SC_S0, src, SC_S2);
++            x_vpunpckhbw(c, SC_S1, src, SC_S2);
++            /* A in S0, B in S1, temp S2 */
++            x_vpsrlw_i(c, SC_S2, SC_S0, imm - 1);
++            x_vpsllw_i(c, SC_S2, SC_S2, 15);
++            x_vpsrlw_i(c, SC_S2, SC_S2, 15);
++            x_vpsraw_i(c, SC_S0, SC_S0, imm);
++            x_vpadd_bhsq(c, 1, SC_S0, SC_S0, SC_S2);
++            x_vpsrlw_i(c, SC_S2, SC_S1, imm - 1);
++            x_vpsllw_i(c, SC_S2, SC_S2, 15);
++            x_vpsrlw_i(c, SC_S2, SC_S2, 15);
++            x_vpsraw_i(c, SC_S1, SC_S1, imm);
++            x_vpadd_bhsq(c, 1, SC_S1, SC_S1, SC_S2);
++            x_vpacksswb(c, SC_S0, SC_S0, SC_S1);
++        } else if (esz == 1) {
++            x_vpsraw_i(c, SC_S0, src, imm);
++            x_vpsrlw_i(c, SC_S1, src, imm - 1);
++            x_vpsllw_i(c, SC_S1, SC_S1, 15);
++            x_vpsrlw_i(c, SC_S1, SC_S1, 15);
++            x_vpadd_bhsq(c, 1, SC_S0, SC_S0, SC_S1);
++        } else if (esz == 2) {
++            x_vpsrad_i(c, SC_S0, src, imm);
++            x_vpsrld_i(c, SC_S1, src, imm - 1);
++            x_vpslld_i(c, SC_S1, SC_S1, 31);
++            x_vpsrld_i(c, SC_S1, SC_S1, 31);
++            x_vpadd_bhsq(c, 2, SC_S0, SC_S0, SC_S1);
++        } else {
++            e_sra64(c, SC_S0, src, imm, SC_S1, SC_S2);
++            x_vpsrlq_i(c, SC_S1, src, imm - 1);
++            x_vpsllq_i(c, SC_S1, SC_S1, 63);
++            x_vpsrlq_i(c, SC_S1, SC_S1, 63);
++            x_vpadd_bhsq(c, 3, SC_S0, SC_S0, SC_S1);
++        }
++        break;
++    }
++    case VSO_URSHR: {
++        if (esz == 0) {
++            x_vpxor(c, SC_S1, SC_S1, SC_S1);
++            x_vpunpcklbw(c, SC_S0, src, SC_S1);
++            x_vpunpckhbw(c, SC_S2, src, SC_S1);
++            x_vpsrlw_i(c, SC_S1, SC_S0, imm - 1);
++            x_vpsllw_i(c, SC_S1, SC_S1, 15);
++            x_vpsrlw_i(c, SC_S1, SC_S1, 15);
++            if (imm >= w) {
++                x_vpxor(c, SC_S0, SC_S0, SC_S0);
++            } else {
++                x_vpsrlw_i(c, SC_S0, SC_S0, imm);
++            }
++            x_vpadd_bhsq(c, 1, SC_S0, SC_S0, SC_S1);
++            x_vpsrlw_i(c, SC_S1, SC_S2, imm - 1);
++            x_vpsllw_i(c, SC_S1, SC_S1, 15);
++            x_vpsrlw_i(c, SC_S1, SC_S1, 15);
++            if (imm >= w) {
++                x_vpxor(c, SC_S2, SC_S2, SC_S2);
++            } else {
++                x_vpsrlw_i(c, SC_S2, SC_S2, imm);
++            }
++            x_vpadd_bhsq(c, 1, SC_S2, SC_S2, SC_S1);
++            x_vpackuswb(c, SC_S0, SC_S0, SC_S2);
++        } else if (esz == 1) {
++            if (imm >= w) {
++                x_vpxor(c, SC_S0, SC_S0, SC_S0);
++            } else {
++                x_vpsrlw_i(c, SC_S0, src, imm);
++            }
++            x_vpsrlw_i(c, SC_S1, src, imm - 1);
++            x_vpsllw_i(c, SC_S1, SC_S1, 15);
++            x_vpsrlw_i(c, SC_S1, SC_S1, 15);
++            x_vpadd_bhsq(c, 1, SC_S0, SC_S0, SC_S1);
++        } else if (esz == 2) {
++            if (imm >= w) {
++                x_vpxor(c, SC_S0, SC_S0, SC_S0);
++            } else {
++                x_vpsrld_i(c, SC_S0, src, imm);
++            }
++            x_vpsrld_i(c, SC_S1, src, imm - 1);
++            x_vpslld_i(c, SC_S1, SC_S1, 31);
++            x_vpsrld_i(c, SC_S1, SC_S1, 31);
++            x_vpadd_bhsq(c, 2, SC_S0, SC_S0, SC_S1);
++        } else {
++            if (imm >= w) {
++                x_vpxor(c, SC_S0, SC_S0, SC_S0);
++            } else {
++                x_vpsrlq_i(c, SC_S0, src, imm);
++            }
++            x_vpsrlq_i(c, SC_S1, src, imm - 1);
++            x_vpsllq_i(c, SC_S1, SC_S1, 63);
++            x_vpsrlq_i(c, SC_S1, SC_S1, 63);
++            x_vpadd_bhsq(c, 3, SC_S0, SC_S0, SC_S1);
++        }
++        break;
++    }
++    case VSO_SHL: {
++        if (imm == 0) {
++            x_vmov_xx(c, SC_S0, src);
++        } else if (esz == 0) {
++            x_vpxor(c, SC_S2, SC_S2, SC_S2);
++            x_vpunpcklbw(c, SC_S0, src, SC_S2);
++            x_vpunpckhbw(c, SC_S1, src, SC_S2);
++            x_vpsllw_i(c, SC_S0, SC_S0, imm);
++            x_vpsllw_i(c, SC_S1, SC_S1, imm);
++            x_vmov_imm128(c, SC_S2, 0x00ff00ff00ff00ffULL, 0x00ff00ff00ff00ffULL);
++            x_vpand(c, SC_S0, SC_S0, SC_S2);
++            x_vpand(c, SC_S1, SC_S1, SC_S2);
++            x_vpackuswb(c, SC_S0, SC_S0, SC_S1);
++        } else if (esz == 1) {
++            x_vpsllw_i(c, SC_S0, src, imm);
++        } else if (esz == 2) {
++            x_vpslld_i(c, SC_S0, src, imm);
++        } else {
++            x_vpsllq_i(c, SC_S0, src, imm);
++        }
++        break;
++    }
++    case VSO_SRI: {
++        if (imm >= w) {
++            x_vmov_xx(c, SC_S0, acc);
++        } else if (imm == 0) {
++            x_vmov_xx(c, SC_S0, src);
++        } else if (esz == 0) {
++            uint64_t lowmask = ((uint64_t)1 << (8 - imm)) - 1;
++            uint64_t k = lowmask * 0x0101010101010101ULL;
++            x_vmov_imm128(c, SC_S1, k, k);
++            x_vpsrlw_i(c, SC_S0, src, imm);
++            x_vpand(c, SC_S0, SC_S0, SC_S1);
++            x_vpandn(c, SC_S2, SC_S1, acc);
++            x_vpor(c, SC_S0, SC_S0, SC_S2);
++        } else if (esz == 1) {
++            x_vpsrlw_i(c, SC_S1, acc, w - imm);
++            x_vpsllw_i(c, SC_S1, SC_S1, w - imm);
++            x_vpsrlw_i(c, SC_S0, src, imm);
++            x_vpor(c, SC_S0, SC_S0, SC_S1);
++        } else if (esz == 2) {
++            x_vpsrld_i(c, SC_S1, acc, w - imm);
++            x_vpslld_i(c, SC_S1, SC_S1, w - imm);
++            x_vpsrld_i(c, SC_S0, src, imm);
++            x_vpor(c, SC_S0, SC_S0, SC_S1);
++        } else {
++            x_vpsrlq_i(c, SC_S1, acc, w - imm);
++            x_vpsllq_i(c, SC_S1, SC_S1, w - imm);
++            x_vpsrlq_i(c, SC_S0, src, imm);
++            x_vpor(c, SC_S0, SC_S0, SC_S1);
++        }
++        break;
++    }
++    case VSO_SLI: {
++        if (imm >= w) {
++            x_vmov_xx(c, SC_S0, acc);
++        } else if (imm == 0) {
++            x_vmov_xx(c, SC_S0, src);
++        } else if (esz == 0) {
++            uint64_t ksmall = (((uint64_t)1 << imm) - 1) * 0x0101010101010101ULL;
++            uint64_t kkeep = (((0xffu << imm) & 0xffu) * 0x0101010101010101ULL);
++            x_vpsllw_i(c, SC_S0, src, imm);
++            x_vmov_imm128(c, SC_S1, kkeep, kkeep);
++            x_vpand(c, SC_S0, SC_S0, SC_S1);
++            x_vmov_imm128(c, SC_S2, ksmall, ksmall);
++            x_vpand(c, SC_S2, acc, SC_S2);
++            x_vpor(c, SC_S0, SC_S0, SC_S2);
++        } else if (esz == 1) {
++            x_vpsllw_i(c, SC_S1, acc, w - imm);
++            x_vpsrlw_i(c, SC_S1, SC_S1, w - imm);
++            x_vpsllw_i(c, SC_S0, src, imm);
++            x_vpor(c, SC_S0, SC_S0, SC_S1);
++        } else if (esz == 2) {
++            x_vpslld_i(c, SC_S1, acc, w - imm);
++            x_vpsrld_i(c, SC_S1, SC_S1, w - imm);
++            x_vpslld_i(c, SC_S0, src, imm);
++            x_vpor(c, SC_S0, SC_S0, SC_S1);
++        } else {
++            x_vpsllq_i(c, SC_S1, acc, w - imm);
++            x_vpsrlq_i(c, SC_S1, SC_S1, w - imm);
++            x_vpsllq_i(c, SC_S0, src, imm);
++            x_vpor(c, SC_S0, SC_S0, SC_S1);
++        }
++        break;
++    }
++    default:
++        g_assert_not_reached();
++    }
++}
++
++static bool simd_shift_inline(MaclCtx *c, int op, int esz, int q, int rd, int rn, int imm)
++{
++    bool accum = (op == VSO_SSRA || op == VSO_USRA || op == VSO_SRSRA || op == VSO_URSRA);
++    bool insert = (op == VSO_SRI || op == VSO_SLI);
++    int bop = op, src, acc = -1, d;
++
++    if (op == VSO_SSRA) {
++        bop = VSO_SSHR;
++    } else if (op == VSO_USRA) {
++        bop = VSO_USHR;
++    } else if (op == VSO_SRSRA) {
++        bop = VSO_SRSHR;
++    } else if (op == VSO_URSRA) {
++        bop = VSO_URSHR;
++    }
++    src = sc_get(c, rn);
++    if (accum || insert) {
++        acc = sc_get(c, rd);
++    }
++    d = sc_dst(c, rd);
++    e_vshift_imm(c, bop, esz, src, acc, imm);
++    if (accum) {
++        x_vpadd_bhsq(c, esz, d, SC_S0, acc);
++    } else {
++        x_vmov_xx(c, d, SC_S0);
++    }
++    sc_put(c, rd, d, q);
++    return true;
++}
++
+ static bool simd_shift_imm(MaclCtx *c, int id)
+ {
+     int q = f_q(c), rd = f_rd(c), rn = f_rn(c);
+@@ -2299,19 +3955,53 @@ static bool simd_shift_imm(MaclCtx *c, int id)
+                                     VSO_SRSHR, VSO_URSHR, VSO_SRSRA, VSO_URSRA };
+         int k = id - SID_SSHR_v_b, esz = k & 3;
+         int imm = (8 << esz) - extract32(c->insn, 16, esz + 3);
+-        my2(c, (void *)macl_h_vshift_imm, rd, rn, q, tab[k >> 2] | (esz << 4) | (imm << 8));
+-        return true;
++        return simd_shift_inline(c, tab[k >> 2], esz, q, rd, rn, imm);
+     }
+     if (id >= SID_SRI_v_b && id <= SID_SLI_v_d) {
+         int esz = (id - SID_SRI_v_b) & 3, op = (id < SID_SHL_v_b) ? VSO_SRI : (id < SID_SLI_v_b) ? VSO_SHL : VSO_SLI;
+         int imm = (op == VSO_SRI) ? (8 << esz) - extract32(c->insn, 16, esz + 3) : extract32(c->insn, 16, esz + 3);
+-        my2(c, (void *)macl_h_vshift_imm, rd, rn, q, op | (esz << 4) | (imm << 8));
+-        return true;
++        return simd_shift_inline(c, op, esz, q, rd, rn, imm);
+     }
+     if (id >= SID_SSHLL_v_b && id <= SID_USHLL_v_s) {
+         int esz = (id - SID_SSHLL_v_b) % 3, is_signed = (id < SID_USHLL_v_b);
+         int imm = extract32(c->insn, 16, esz + 3);
+-        my2(c, (void *)macl_h_widen_shift, rd, rn, q, is_signed | (esz << 1) | (imm << 4) | (q << 10));
++        int xn = sc_get(c, rn);
++        int xd = sc_dst(c, rd);
++        int src = xn;
++
++        if (q) {
++            x_vpsrldq_i(c, SC_S0, xn, 8);
++            src = SC_S0;
++        }
++        if (esz == 0) {
++            if (is_signed) {
++                x_vpmovsxbw(c, xd, src);
++            } else {
++                x_vpmovzxbw(c, xd, src);
++            }
++            if (imm) {
++                x_vpsllw_i(c, xd, xd, imm);
++            }
++        } else if (esz == 1) {
++            if (is_signed) {
++                x_vpmovsxwd(c, xd, src);
++            } else {
++                x_vpmovzxwd(c, xd, src);
++            }
++            if (imm) {
++                x_vpslld_i(c, xd, xd, imm);
++            }
++        } else {
++            if (is_signed) {
++                x_vpmovsxdq(c, xd, src);
++            } else {
++                x_vpmovzxdq(c, xd, src);
++            }
++            if (imm) {
++                x_vpsllq_i(c, xd, xd, imm);
++            }
++        }
++        sc_put(c, rd, xd, true);
+         return true;
+     }
+     if (id >= SID_SQSHL_vi_b && id <= SID_SQSHLU_vi_d) {
+@@ -2354,12 +4044,11 @@ static bool simd_shift_imm(MaclCtx *c, int id)
+         int k = id - SID_SSHR_s;
+         if (k < 9) {
+             int imm = 64 - extract32(c->insn, 16, 6);
+-            my2(c, (void *)macl_h_vshift_imm, rd, rn, false, tab[k] | (3 << 4) | (imm << 8));
++            return simd_shift_inline(c, tab[k], 3, false, rd, rn, imm);
+         } else {
+             int imm = extract32(c->insn, 16, 6);
+-            my2(c, (void *)macl_h_vshift_imm, rd, rn, false, (k == 9 ? VSO_SHL : VSO_SLI) | (3 << 4) | (imm << 8));
++            return simd_shift_inline(c, k == 9 ? VSO_SHL : VSO_SLI, 3, false, rd, rn, imm);
+         }
+-        return true;
+     }
+     if (id >= SID_SQSHL_si_b && id <= SID_SQSHLU_si_d) {
+         int esz = (id - SID_SQSHL_si_b) & 3;
+@@ -2519,6 +4208,63 @@ static void macl_h_addsubhn(void *vd, const void *vn, const void *vm, uint32_t d
+     }
+ }
+ 
++static bool simd_widen3_inline(MaclCtx *c, int op, int esz, int is_signed, int top,
++                               int rd, int rn, int rm)
++{
++    int xn, xm, xd, acc = -1;
++
++    if (esz > 1 || op > W3O_ABAL) {
++        return false;
++    }
++    if (op == W3O_MLAL || op == W3O_MLSL || op == W3O_ABAL) {
++        acc = sc_get(c, rd);
++    }
++    xn = sc_get(c, rn);
++    xm = (rm == rn) ? xn : sc_get(c, rm);
++    xd = sc_dst(c, rd);
++    if (top) {
++        x_vpsrldq_i(c, SC_S2, xn, 8);
++        e_widen_src(c, SC_S0, SC_S2, esz, is_signed);
++        x_vpsrldq_i(c, SC_S2, xm, 8);
++        e_widen_src(c, SC_S1, SC_S2, esz, is_signed);
++    } else {
++        e_widen_src(c, SC_S0, xn, esz, is_signed);
++        e_widen_src(c, SC_S1, xm, esz, is_signed);
++    }
++    switch (op) {
++    case W3O_MULL:
++        x_vpmull(c, esz + 1, SC_S0, SC_S0, SC_S1);
++        x_vmov_xx(c, xd, SC_S0);
++        break;
++    case W3O_MLAL:
++        x_vpmull(c, esz + 1, SC_S0, SC_S0, SC_S1);
++        x_vpadd_bhsq(c, esz + 1, xd, acc, SC_S0);
++        break;
++    case W3O_MLSL:
++        x_vpmull(c, esz + 1, SC_S0, SC_S0, SC_S1);
++        x_vpsub_bhsq(c, esz + 1, xd, acc, SC_S0);
++        break;
++    case W3O_ADDL:
++        x_vpadd_bhsq(c, esz + 1, xd, SC_S0, SC_S1);
++        break;
++    case W3O_SUBL:
++        x_vpsub_bhsq(c, esz + 1, xd, SC_S0, SC_S1);
++        break;
++    default: /* W3O_ABDL, W3O_ABAL */
++        x_vpmaxmin(c, is_signed ? 0 : 1, esz + 1, SC_S2, SC_S0, SC_S1);
++        x_vpmaxmin(c, is_signed ? 2 : 3, esz + 1, SC_S0, SC_S0, SC_S1);
++        x_vpsub_bhsq(c, esz + 1, SC_S0, SC_S2, SC_S0);
++        if (op == W3O_ABAL) {
++            x_vpadd_bhsq(c, esz + 1, xd, acc, SC_S0);
++        } else {
++            x_vmov_xx(c, xd, SC_S0);
++        }
++        break;
++    }
++    sc_put(c, rd, xd, true);
++    return true;
++}
++
+ static bool simd_widen(MaclCtx *c, int id)
+ {
+     int rd = f_rd(c), rn = f_rn(c), rm = f_rm(c), q = f_q(c), esz;
+@@ -2535,6 +4281,9 @@ static bool simd_widen(MaclCtx *c, int id)
+             return false;
+         }
+         int k = id - SID_SMULL_v;
++        if (simd_widen3_inline(c, ops[k][0], esz, ops[k][1], q, rd, rn, rm)) {
++            return true;
++        }
+         gv3p_env(c, (void *)macl_h_widen3, rd, rn, rm, true,
+                  ops[k][0] | (esz << 4) | (ops[k][1] << 6) | (q << 7), 0);
+         return true;
+@@ -2619,10 +4368,6 @@ static inline uint8_t macl_rbit8(uint8_t x)
+     return x;
+ }
+ 
+-enum {
+-    RED_ADDV, RED_SADDLV, RED_UADDLV, RED_SMAXV, RED_UMAXV, RED_SMINV, RED_UMINV,
+-};
+-
+ /* data: op(3) | esz<<4 */
+ static void macl_h_reduce(void *vd, const void *vn, uint32_t desc)
+ {
+@@ -2659,13 +4404,6 @@ static void macl_h_reduce(void *vd, const void *vn, uint32_t desc)
+     (void)is_signed;
+ }
+ 
+-enum {
+-    V2M_SQABS, V2M_SQNEG, V2M_ABS, V2M_NEG, V2M_CLS, V2M_CLZ, V2M_CNT, V2M_NOT,
+-    V2M_RBIT, V2M_CMGT0, V2M_CMGE0, V2M_CMEQ0, V2M_CMLE0, V2M_CMLT0,
+-    V2M_REV16, V2M_REV32, V2M_REV64, V2M_SADDLP, V2M_UADDLP, V2M_SADALP, V2M_UADALP,
+-    V2M_XTN, V2M_SQXTUN, V2M_SQXTN, V2M_UQXTN,
+-};
+-
+ /* narrow one source element (width 2*esz bits) to esz bits */
+ static uint64_t macl_narrow1(int op, int esz, uint64_t src, bool *qc)
+ {
+@@ -2928,8 +4666,7 @@ static bool simd_reduce(MaclCtx *c, int id)
+     if (elements < 4) {
+         return false;
+     }
+-    my2(c, (void *)macl_h_reduce, rd, rn, q, (id - SID_ADDV) | (esz << 4));
+-    return true;
++    return simd_reduce_inline(c, id - SID_ADDV, esz, q, rd, rn);
+ }
+ 
+ static bool simd_v2misc(MaclCtx *c, int id)
+@@ -2972,6 +4709,9 @@ static bool simd_v2misc(MaclCtx *c, int id)
+                 return false;
+             }
+         }
++        if (simd_v2misc_inline(c, op, esz, q, rd, rn)) {
++            return true;
++        }
+         gv2p_env(c, (void *)macl_h_v2misc, rd, rn, q, op | (esz << 5), 0);
+         return true;
+     }
+@@ -3007,6 +4747,14 @@ static bool simd_v3extras(MaclCtx *c, int id)
+         if (esz != 1 && esz != 2) {
+             return false;
+         }
++        if (esz == 1) {
++            int xn = sc_get(c, rn);
++            int xm = (rm == rn) ? xn : sc_get(c, rm);
++            int xd = sc_dst(c, rd);
++            e_sqdmulh_h(c, xd, xn, xm, id == SID_SQRDMULH_v, q);
++            sc_put(c, rd, xd, q);
++            return true;
++        }
+         gv3p_env(c, (void *)(id == SID_SQDMULH_v
+                              ? (esz == 1 ? HELPER(neon_sqdmulh_h) : HELPER(neon_sqdmulh_s))
+                              : (esz == 1 ? HELPER(neon_sqrdmulh_h) : HELPER(neon_sqrdmulh_s))),
+@@ -3029,13 +4777,13 @@ static bool simd_v3extras(MaclCtx *c, int id)
+         if (!dc_isar_feature(aa64_dp, &c->dc)) {
+             return false;
+         }
+-        gv4(c, (void *)HELPER(gvec_sdot_4b), rd, rn, rm, rd, q, 0);
++        inline_dot(c, true, q, rd, rn, rm);
+         return true;
+     case SID_UDOT_v:
+         if (!dc_isar_feature(aa64_dp, &c->dc)) {
+             return false;
+         }
+-        gv4(c, (void *)HELPER(gvec_udot_4b), rd, rn, rm, rd, q, 0);
++        inline_dot(c, false, q, rd, rn, rm);
+         return true;
+     case SID_USDOT_v:
+         if (!dc_isar_feature(aa64_i8mm, &c->dc)) {
+@@ -3408,6 +5156,16 @@ static bool simd_scalar3same(MaclCtx *c, int id)
+ {
+     int rd = f_rd(c), rn = f_rn(c), rm = f_rm(c), esz = f_esz(c);
+ 
++    if (id == SID_ADDP_s) {
++        int xn = sc_get(c, rn);
++        int xd = sc_dst(c, rd);
++
++        x_vpshufd(c, SC_S0, xn, 0x4e);
++        x_vpadd_bhsq(c, 3, SC_S0, xn, SC_S0);
++        x_vmov_xx(c, xd, SC_S0);
++        sc_put(c, rd, xd, false);
++        return true;
++    }
+     if (id >= SID_SQADD_s && id <= SID_ADDP_s) {
+         int op, nreg = rn, mreg = rm;
+         if (id >= SID_SUQADD_s && id <= SID_USQADD_s) {
+@@ -3571,6 +5329,47 @@ static bool simd_idx(MaclCtx *c, int id)
+         int k = id - SID_MUL_vi_h;
+         int group = k >> 1, s = k & 1;   /* group: 0 mul, 1 mla, 2 mls, 3 sqdmulh, 4 sqrdmulh, 5 sqrdmlah, 6 sqrdmlsh */
+         (void)mul_ops;
++        if (group <= 2) {
++            int xn = sc_get(c, rn);
++            int xm = (rm == rn) ? xn : sc_get(c, rm);
++            int acc = -1, xd, n = 1 << esz, base = idx * n;
++            uint8_t mb[16];
++            uint64_t lo, hi;
++
++            if (group != 0) {
++                acc = sc_get(c, rd);
++            }
++            xd = sc_dst(c, rd);
++            for (int i = 0; i < 16; i++) {
++                mb[i] = (uint8_t)(base + (i % n));
++            }
++            lo = simd_pack8(mb, 0);
++            hi = simd_pack8(mb, 8);
++            x_vmov_imm128(c, SC_S1, lo, hi);
++            x_vpshufb(c, SC_S1, xm, SC_S1);
++            x_vpmull(c, esz, SC_S0, xn, SC_S1);
++            if (group == 0) {
++                x_vmov_xx(c, xd, SC_S0);
++            } else if (group == 1) {
++                x_vpadd_bhsq(c, esz, xd, acc, SC_S0);
++            } else {
++                x_vpsub_bhsq(c, esz, xd, acc, SC_S0);
++            }
++            sc_put(c, rd, xd, q);
++            return true;
++        }
++        if ((group == 3 || group == 4) && !s) {
++            int xn = sc_get(c, rn);
++            int xm = (rm == rn) ? xn : sc_get(c, rm);
++            int xd = sc_dst(c, rd);
++            uint64_t b = (uint64_t)(idx * 2) | ((uint64_t)(idx * 2 + 1) << 8);
++            b *= 0x0001000100010001ULL;
++            x_vmov_imm128(c, SC_S1, b, b);
++            x_vpshufb(c, SC_S1, xm, SC_S1);
++            e_sqdmulh_h(c, xd, xn, SC_S1, group == 4, q);
++            sc_put(c, rd, xd, q);
++            return true;
++        }
+         if (group == 0) {
+             gv3(c, (void *)(s ? HELPER(gvec_mul_idx_s) : HELPER(gvec_mul_idx_h)), rd, rn, rm, q, idx);
+         } else if (group == 1 || group == 2) {
+@@ -3680,6 +5479,9 @@ static bool simd_tr(MaclCtx *c, int id)
+ bool macl_tr_simd(MaclCtx *c)
+ {
+     int id;
++    SimdRunCache saved;
++    bool ok;
++
+     if (c->dc.fp_excp_el) {
+         return false;
+     }
+@@ -3687,5 +5489,17 @@ bool macl_tr_simd(MaclCtx *c)
+     if (id < 0 || id < SID_DUP_element_s) {
+         return false;
+     }
+-    return simd_tr(c, id);
++    saved = sc;
++    sc_enter(c);
++    sc_touched = false;
++    ok = simd_tr(c, id);
++    if (!ok) {
++        sc = saved;
++        return false;
++    }
++    if (!sc_touched) {
++        sc_drop();
++    }
++    sc_leave(c);
++    return true;
+ }
+-- 
+2.56.1
+

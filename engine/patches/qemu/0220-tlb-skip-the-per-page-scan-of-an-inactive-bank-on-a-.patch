@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:26:07 +0000
+Subject: [PATCH 220/225] tlb: skip the per-page scan of an inactive bank on a
+ user-half invalidation when its non-global summary has no bit in the range's
+ slots
+
+Same skip as the live table's, for the inactive banks in
+tlb_banks_flush_range_locked: a user-half page or range invalidation on a
+bank table without TTBR0-half globals can only match its non-global
+entries, and when the non-global summary has no bit in the slots the pages
+hash to, the per-page scan finds nothing.  QEMU_TLB_NGZERO=2 runs the loop
+as well and aborts on a difference (clean on every bench at smp4).
+16K Linux smp4, alternating order n=7: within noise (ctx 94/178 ->
+86/124 ms, churn/fork/exec within +/-5%); pflush 4060 -> 3689 cyc per
+page flush.  On macOS the inactive-bank scan was 5-8k cyc per range flush
+before batch 1.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 31 ++++++++++++++++++++++++++-----
+ 1 file changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 281d69c..6388422 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -597,6 +597,9 @@ static bool tlb_range_is_user(vaddr addr, vaddr len);
+ static void tb_jmp_cache_clear_vrange_exact(CPUJumpCache *jc, vaddr a, vaddr end);
+ static bool tlb_range_scan_wins(CPUTLBDesc *d, CPUTLBDescFast *f, vaddr addr, vaddr len);
+ static vaddr tlb_entry_page(const CPUTLBEntry *te);
++static int tlb_ngzero_on(void);
++static bool tlb_range_ng_empty(CPUTLBDesc *d, CPUTLBDescFast *f,
++                               vaddr addr, vaddr len);
+ static int tlb_table_range_clear_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
+                                         vaddr addr, vaddr len, vaddr mask);
+ static int tlb_vtlb_range_clear_mask_locked(CPUTLBDesc *d, vaddr addr, vaddr len, vaddr mask);
+@@ -765,11 +768,29 @@ static int tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+                 b->tlb_stale = b->jc_stale = true;
+                 break;
+             }
+-            for (vaddr off = 0; off < l; off += TARGET_PAGE_SIZE) {
+-                vaddr page = a + off;
+-                uintptr_t idx = (page >> TARGET_PAGE_BITS) & (f->mask >> CPU_TLB_ENTRY_BITS);
+-                if (tlb_flush_entry_mask_locked(&f->table[idx], page, mask)) {
+-                    d->n_used_entries--;
++            {
++                bool nge = tlb_fix() && tlb_ngzero_on() &&
++                           tlb_range_ng_empty(d, f, a, l);
++                int cleared = 0;
++
++                if (nge) {
++                    TLBSTAT(tlbstat_ngzero);
++                }
++                for (vaddr off = 0; (!nge || tlb_ngzero_on() == 2) && off < l;
++                     off += TARGET_PAGE_SIZE) {
++                    vaddr page = a + off;
++                    uintptr_t idx = (page >> TARGET_PAGE_BITS) &
++                                    (f->mask >> CPU_TLB_ENTRY_BITS);
++
++                    if (tlb_flush_entry_mask_locked(&f->table[idx], page, mask)) {
++                        d->n_used_entries--;
++                        cleared++;
++                    }
++                }
++                if (unlikely(nge && cleared)) {
++                    fprintf(stderr, "ngzero bank mismatch: %d %lx+%lx k %d\n",
++                            cleared, (unsigned long)a, (unsigned long)l, k);
++                    abort();
+                 }
+             }
+             if (vt) {
+-- 
+2.56.1
+

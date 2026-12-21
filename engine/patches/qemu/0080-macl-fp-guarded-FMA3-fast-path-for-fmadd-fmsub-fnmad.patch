@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:55:39 +0000
+Subject: [PATCH 080/225] macl fp: guarded FMA3 fast path for
+ fmadd/fmsub/fnmadd/fnmsub with exact error-free residual test
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 147 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 146 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 599ef09..7d0ccca 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -52,9 +52,15 @@ static void x_vmovq_xr(MaclCtx *c, int w, int xmm, int r)
+ { x_vex_rr(c, 1, 1, w, 0, 0x6e, xmm, 0, r); }
+ static void x_vmovq_rx(MaclCtx *c, int w, int r, int xmm)
+ { x_vex_rr(c, 1, 1, w, 0, 0x7e, xmm, 0, r); }
+-/* FMA3 231 form: dest = op(vvvv, rm, dest); opc bb=FMSUB bd=FNMADD */
++/* FMA3 231 form: dest = op(vvvv, rm, dest); opc b9=FMADD bb=FMSUB bd=FNMADD bf=FNMSUB */
+ static void x_vfma231(MaclCtx *c, int sz, int opc, int d, int vvvv, int rm)
+ { x_vex_rr(c, 1, 2, sz == FS_D, 0, opc, d, vvvv, rm); }
++/* scalar SSE op: dest = op(vvvv, rm); opc 58=add 5c=sub 59=mul 51=sqrt 5f=max 5d=min */
++static void x_vsd(MaclCtx *c, int sz, int opc, int d, int vvvv, int rm)
++{ x_vex_rr(c, sz == FS_D ? 3 : 2, 1, sz == FS_D, 0, opc, d, vvvv, rm); }
++/* btc reg, imm8: flip one bit */
++static void x_btc(MaclCtx *c, int w, int r, int bit)
++{ x_opc(c, 0xba | X_0F, w, 0, 0, r); x_e8(c, 0xc0 | (7 << 3) | (r & 7)); x_e8(c, bit); }
+ 
+ /* -------------------------------------------------------- helpers tables */
+ 
+@@ -614,6 +620,142 @@ static bool tr_fp3same(MaclCtx *c)
+ 
+ /* ----------------------------------------------------------- 3 source fma */
+ 
++/*
++ * Guarded FMA3 fast path for fmadd/fmsub/fnmadd/fnmsub (s and d).
++ *
++ * With exponent guards on N, M, A and the result (same bounds and meaning as fp_bin_fast), let
++ * P = N*M (exact), B = A for FMADD/FNMADD and -A for FMSUB/FNMSUB, E' = P + B.  E' is the guest's
++ * exact value up to sign: E' = E for FMADD/FNMSUB, E' = -E for FMSUB/FNMADD, and the FMA3 opcode
++ * computes r' = RN(E') directly (b9: N*M+A, bb: N*M-A).  Exactness of E' is decided with
++ * error-free transforms:
++ *   p = RN(N*M), e1 = N*M - p        (one mul + one FMA, both exact)
++ *   s + e2 = p + B                   (Knuth TwoSum, exact)
++ *   s2 + re = e1 + e2                (Knuth TwoSum, exact)
++ *   E' = s + s2 + re,  r' = RN(E'),  y = s - r' (exact by Sterbenz / bounds)
++ *   E' == r'  <=>  re == 0 && y + s2 == 0
++ * ("if" holds because exactness makes e1+e2 = r'-s representable so TwoSum returns re = 0 and
++ * s2 = r'-s; "only if": re == 0 makes s2 = e1+e2 exactly, so y+s2 = E'-r' != 0 when inexact).
++ * As with the other fast paths the only flag possible is Inexact; any guard failure runs the
++ * exact softfloat helper.
++ */
++static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, int ra, int rd)
++{
++    int w = sz == FS_D, upp = w ? 1 : 0;
++    int fl = fs_fl(sz);
++    bool neg_n = (b21 ^ b15) != 0, flip_b = b15 != 0;
++    int opc_r = flip_b ? 0xbb : 0xb9;
++    int j[4], nj = 0, j_done, j_ex, j_inex, slow_off;
++
++    if (sz == FS_H || c->dc.fpcr_ah) {
++        return false;
++    }
++    macl_slow_begin(c);
++    x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++    j[nj++] = x_jcc(c, XC_NE);
++    /* exponent guards for N, M and A (A's raw bits stay in RAX for the optional sign flip) */
++    x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
++    x_mov_rr(c, w, HR_RDX, HR_RAX);
++    if (w) {
++        x_shift_ri(c, XS_SHR, 1, HR_RDX, 52);
++        x_alu_ri(c, XA_AND, 0, HR_RDX, 0x7ff);
++    } else {
++        x_shift_ri(c, XS_SHR, 0, HR_RDX, 23);
++        x_alu_ri(c, XA_AND, 0, HR_RDX, 0xff);
++    }
++    x_alu_ri(c, XA_SUB, 0, HR_RDX, fp_elo[sz]);
++    x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rm));
++    if (w) {
++        x_shift_ri(c, XS_SHR, 1, HR_RAX, 52);
++        x_alu_ri(c, XA_AND, 0, HR_RAX, 0x7ff);
++    } else {
++        x_shift_ri(c, XS_SHR, 0, HR_RAX, 23);
++        x_alu_ri(c, XA_AND, 0, HR_RAX, 0xff);
++    }
++    x_alu_ri(c, XA_SUB, 0, HR_RAX, fp_elo[sz]);
++    x_alu_rr(c, XA_OR, 0, HR_RDX, HR_RAX);
++    x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(ra));
++    x_mov_rr(c, w, HR_RCX, HR_RAX);
++    if (w) {
++        x_shift_ri(c, XS_SHR, 1, HR_RCX, 52);
++        x_alu_ri(c, XA_AND, 0, HR_RCX, 0x7ff);
++    } else {
++        x_shift_ri(c, XS_SHR, 0, HR_RCX, 23);
++        x_alu_ri(c, XA_AND, 0, HR_RCX, 0xff);
++    }
++    x_alu_ri(c, XA_SUB, 0, HR_RCX, fp_elo[sz]);
++    x_alu_rr(c, XA_OR, 0, HR_RDX, HR_RCX);
++    x_test_ri(c, 0, HR_RDX, ~(fp_ehi[sz] - fp_elo[sz]));
++    j[nj++] = x_jcc(c, XC_NE);
++    /* xmm0 = N, xmm1 = M, xmm3 = A, xmm2 = B (= A or -A) */
++    x_vmovld(c, sz, 0, HR_ENV, MOFF_V(rn));
++    x_vmovld(c, sz, 1, HR_ENV, MOFF_V(rm));
++    x_vmovld(c, sz, 3, HR_ENV, MOFF_V(ra));
++    if (flip_b) {
++        x_btc(c, w, HR_RAX, w ? 63 : 31);
++        x_vmovq_xr(c, w, 2, HR_RAX);
++    } else {
++        x_vmovap(c, 2, 3);
++    }
++    x_vfma231(c, sz, opc_r, 3, 0, 1);             /* xmm3 = r' = RN(N*M + B) */
++    x_vmovq_rx(c, w, HR_RAX, 3);
++    j[nj++] = emit_exp_jcc(c, sz, HR_RAX, fp_elo[sz], fp_ehi[sz]);
++    /* exactness test */
++    x_vsd(c, sz, 0x59, 4, 0, 1);                  /* xmm4 = p = N*M */
++    x_vmovap(c, 5, 4);
++    x_vfma231(c, sz, 0xbb, 5, 0, 1);              /* xmm5 = e1 = N*M - p */
++    x_vsd(c, sz, 0x58, 6, 4, 2);                  /* xmm6 = s = p + B */
++    x_vsd(c, sz, 0x5c, 7, 6, 4);                  /* xmm7 = bv = s - p */
++    x_vsd(c, sz, 0x5c, 1, 6, 7);                  /* xmm1 = av = s - bv (M dead) */
++    x_vsd(c, sz, 0x5c, 0, 2, 7);                  /* xmm0 = br = B - bv (N dead) */
++    x_vsd(c, sz, 0x5c, 1, 4, 1);                  /* xmm1 = ar = p - av */
++    x_vsd(c, sz, 0x58, 0, 1, 0);                  /* xmm0 = e2 = ar + br */
++    x_vsd(c, sz, 0x58, 1, 5, 0);                  /* xmm1 = s2 = e1 + e2 */
++    x_vsd(c, sz, 0x5c, 7, 1, 5);                  /* xmm7 = bv2 = s2 - e1 */
++    x_vsd(c, sz, 0x5c, 4, 1, 7);                  /* xmm4 = av2 = s2 - bv2 */
++    x_vsd(c, sz, 0x5c, 2, 0, 7);                  /* xmm2 = br2 = e2 - bv2 */
++    x_vsd(c, sz, 0x5c, 4, 5, 4);                  /* xmm4 = ar2 = e1 - av2 */
++    x_vsd(c, sz, 0x58, 2, 4, 2);                  /* xmm2 = re = ar2 + br2 */
++    x_vsd(c, sz, 0x5c, 6, 6, 3);                  /* xmm6 = y = s - r' */
++    x_vsd(c, sz, 0x58, 6, 6, 1);                  /* xmm6 = t = y + s2 */
++    x_vzero(c, 7);
++    x_vex_rr(c, upp, 1, 0, 0, 0x2e, 2, 0, 7);
++    j_inex = x_jcc(c, XC_NE);
++    x_vex_rr(c, upp, 1, 0, 0, 0x2e, 6, 0, 7);
++    j_ex = x_jcc(c, XC_E);
++    x_patch_here(c, j_inex);
++    x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++    x_patch_here(c, j_ex);
++    if (neg_n) {
++        x_btc(c, w, HR_RAX, w ? 63 : 31);
++    }
++    fp_put(c, rd, ra, fs_bytes(sz), HR_RAX);
++    j_done = x_jmp(c);
++    slow_off = c->p - c->buf;
++    for (int i = 0; i < nj; i++) {
++        x_patch_to(c, j[i], slow_off);
++    }
++    /* slow body: exact softfloat helper with the guest's sign rules */
++    v_ld(c, sz, rn, HR_RDI);
++    if (neg_n) {
++        x_mov_rr(c, w, HR_RAX, HR_RDI);
++        fp_neg_rax(c, sz);
++        x_mov_rr(c, w, HR_RDI, HR_RAX);
++    }
++    v_ld(c, sz, rm, HR_RSI);
++    v_ld(c, sz, ra, HR_RDX);
++    if (b21) {
++        x_mov_rr(c, w, HR_RAX, HR_RDX);
++        fp_neg_rax(c, sz);
++        x_mov_rr(c, w, HR_RDX, HR_RAX);
++    }
++    arg_fpst(c, HR_RCX, fl);
++    x_call_abs(c, h_muladd[sz]);
++    fp_put(c, rd, ra, fs_bytes(sz), HR_RAX);
++    macl_slow_end(c, -1);
++    x_patch_here(c, j_done);
++    return true;
++}
++
+ static bool tr_fmadd(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -628,6 +770,9 @@ static bool tr_fmadd(MaclCtx *c)
+     if (sz < 0 || !fp16_ok(c, sz)) {
+         return false;
+     }
++    if (fp_fma_fast(c, sz, b21, b15, rn, rm, ra, rd)) {
++        return true;
++    }
+     macl_slow_begin(c);
+     v_ld(c, sz, rn, HR_RDI);
+     if (neg_n) {
+-- 
+2.56.1
+

@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:19:44 +0000
+Subject: [PATCH 020/225] macl-mem: user mode writes dirty guest registers back
+ before each access
+
+linux-user takes guest faults as host SIGSEGV on the access and unwinds with
+cpu_restore_state, which cannot see the register cache; env was stale for
+registers written earlier in the block (difftest repro-ldst-392/525/527).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index f426769..63467f8 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -714,9 +714,25 @@ int macl_mem_index(MaclCtx *c, bool unpriv)
+     return MMU_USER_IDX;
+ }
+ 
++/*
++ * linux-user takes guest faults as host SIGSEGV on the access itself and unwinds with
++ * cpu_restore_state, which knows nothing about the register cache: write dirty guest registers back
++ * first (they stay cached, now clean), so env is exact at the fault as with TCG.
++ */
++static void user_spill(MaclCtx *c)
++{
++    for (int g = 0; g < 32; g++) {
++        if (c->st.dirty & (1u << g)) {
++            x_st(c, 1, c->st.g2h[g], HR_ENV, MOFF_X(g));
++        }
++    }
++    c->st.dirty = 0;
++}
++
+ /* linux-user runs with TBI0: drop the tag byte without touching EFLAGS (BMI2).  RCX = guest_base. */
+ static void user_addr(MaclCtx *c)
+ {
++    user_spill(c);
+     x_mov_ri(c, HR_RCX, 8);
+     x_vex_rr(c, 1, 2, 1, 0, 0xf7, HR_RAX, HR_RCX, HR_RAX);   /* shlx rax, rax, rcx */
+     x_vex_rr(c, 3, 2, 1, 0, 0xf7, HR_RAX, HR_RCX, HR_RAX);   /* shrx rax, rax, rcx */
+-- 
+2.56.1
+

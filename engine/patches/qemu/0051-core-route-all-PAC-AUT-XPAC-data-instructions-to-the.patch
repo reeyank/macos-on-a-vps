@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:48:04 +0000
+Subject: [PATCH 051/225] core: route all PAC/AUT/XPAC data instructions to the
+ sys seam (mask 0xffff0000; 0xfffe0000 never matched dac1xxxx)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index c46be08..4df06c8 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -475,7 +475,7 @@ static bool tr_insn(MaclCtx *c)
+     }
+     if ((op0 & 0x7) == 0x5) {
+         /* PACIA..XPACD (dac1xxxx) and PACGA: a64-pac.c */
+-        return (c->insn & 0xfffe0000) == 0xdac10000 || (c->insn & 0xffe0fc00) == 0x9ac03000
++        return (c->insn & 0xffff0000) == 0xdac10000 || (c->insn & 0xffe0fc00) == 0x9ac03000
+                ? macl_tr_pac(c) : macl_tr_int(c);
+     }
+     if ((op0 & 0x7) == 0x7) {
+-- 
+2.56.1
+

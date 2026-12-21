@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:22:55 +0000
+Subject: [PATCH 031/225] macl-mem: user mode applies TBI from the TB flags
+ like TCG instead of always dropping the top byte
+
+An address with bit 55 set kept its tag under TBI0-only, so the host fault
+address mapped back to the right guest address (difftest repro-ldst-287).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 42 ++++++++++++++++------------------
+ 1 file changed, 20 insertions(+), 22 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index 63467f8..e7ba588 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -44,6 +44,24 @@ typedef struct MemAcc {
+     bool sign, ext64;
+ } MemAcc;
+ 
++/* Clean the address in RAX as gen_top_byte_ignore does.  EFLAGS are dead here. */
++static void clean_tbi(MaclCtx *c)
++{
++    int tbi = c->dc.tbid;
++
++    if (tbi == 0) {
++        return;
++    }
++    x_mov_rr(c, 1, HR_RCX, HR_RAX);
++    x_shift_ri(c, XS_SHL, 1, HR_RCX, 8);
++    x_shift_ri(c, XS_SAR, 1, HR_RCX, 8);
++    if (tbi == 3) {
++        x_mov_rr(c, 1, HR_RAX, HR_RCX);
++    } else {
++        x_alu_rr(c, tbi == 1 ? XA_AND : XA_OR, 1, HR_RAX, HR_RCX);
++    }
++}
++
+ #ifndef CONFIG_USER_ONLY
+ int macl_mem_index(MaclCtx *c, bool unpriv)
+ {
+@@ -349,24 +367,6 @@ bool macl_mem_block_end(MaclCtx *c, int n_insns)
+ 
+ /* ---- the inline part ---- */
+ 
+-/* Clean the address in RAX as gen_top_byte_ignore does.  EFLAGS are dead here. */
+-static void clean_tbi(MaclCtx *c)
+-{
+-    int tbi = c->dc.tbid;
+-
+-    if (tbi == 0) {
+-        return;
+-    }
+-    x_mov_rr(c, 1, HR_RCX, HR_RAX);
+-    x_shift_ri(c, XS_SHL, 1, HR_RCX, 8);
+-    x_shift_ri(c, XS_SAR, 1, HR_RCX, 8);
+-    if (tbi == 3) {
+-        x_mov_rr(c, 1, HR_RAX, HR_RCX);
+-    } else {
+-        x_alu_rr(c, tbi == 1 ? XA_AND : XA_OR, 1, HR_RAX, HR_RCX);
+-    }
+-}
+-
+ /* Common entry: flags out of EFLAGS, TBI, default mmu index. */
+ static void acc_begin(MaclCtx *c, MemAcc *a, int kind, MemOp mop, int memidx)
+ {
+@@ -729,13 +729,11 @@ static void user_spill(MaclCtx *c)
+     c->st.dirty = 0;
+ }
+ 
+-/* linux-user runs with TBI0: drop the tag byte without touching EFLAGS (BMI2).  RCX = guest_base. */
++/* TBI as TCG (flags already left EFLAGS), then RCX = guest_base */
+ static void user_addr(MaclCtx *c)
+ {
+     user_spill(c);
+-    x_mov_ri(c, HR_RCX, 8);
+-    x_vex_rr(c, 1, 2, 1, 0, 0xf7, HR_RAX, HR_RCX, HR_RAX);   /* shlx rax, rax, rcx */
+-    x_vex_rr(c, 3, 2, 1, 0, 0xf7, HR_RAX, HR_RCX, HR_RAX);   /* shrx rax, rax, rcx */
++    clean_tbi(c);
+     x_mov_ri(c, HR_RCX, guest_base);
+ }
+ 
+-- 
+2.56.1
+

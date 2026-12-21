@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:41:20 +0000
+Subject: [PATCH 139/225] macl sys: inline generic-timer count reads
+ (CNTPCT/CNTVCT_EL0 and SS forms) without the BQL or a block exit
+
+MRS CNTVCT_EL0 (and CNTPCT, CNTVCTSS, CNTPCTSS) went through the
+generic sysreg path: get_cp_reg64 takes the BQL for ARM_CP_IO registers
+and the block ends with exit_to_loop, so every userspace counter read
+(clock_gettime/mach_absolute_time; ~26M null exits in a macOS workload,
+the top entry of the null-exit histogram) paid a TB exit, a main-loop
+dispatch, a jump-cache miss and a BQL round trip that contends across
+vCPUs.
+
+gt_cnt_read / gt_virt_cnt_read only read the virtual clock and this
+vCPU's timer state, so run the accessfn check and the readfn inline
+(macl_cnt_read: no BQL) and let the block continue; the next TB entry
+still checks icount_decr, so kicks and interrupts are noticed at the same
+TB granularity as before.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 40 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 94cb1dd..a96a26b 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -444,6 +444,23 @@ static uint64_t macl_sys_exec(CPUARMState *env, uint32_t insn, uint32_t el,
+     return res;
+ }
+ 
++/*
++ * Inline generic-timer count read (CNTPCT/CNTVCT and the FEAT_ECV SS forms; MRS CNTVCT_EL0
++ * alone was ~26M block exits on macOS, as userspace reads the counter).  The accessfn check
++ * may trap and does not return; otherwise the readfn runs here without the BQL that
++ * get_cp_reg64 takes for ARM_CP_IO registers, since gt_cnt_read/gt_virt_cnt_read only read
++ * the virtual clock and this vCPU's timer state.
++ */
++static uint64_t macl_cnt_read(CPUARMState *env, const void *ri_p, uint32_t key, uint32_t syndrome)
++{
++    const ARMCPRegInfo *ri = ri_p;
++
++    if (key) {
++        macl_cp_access(env, ri, key, syndrome, 1);
++    }
++    return ri->readfn(env, ri);
++}
++
+ /* read: plain 64-bit field load into guest rt */
+ static void emit_field_read(MaclCtx *c, int rt, int32_t off)
+ {
+@@ -837,6 +854,29 @@ static bool tr_sysreg(MaclCtx *c)
+         return true;
+     }
+ 
++    /*
++     * Generic timer count reads: pure functions of the virtual clock and this vCPU's timer
++     * state.  Run them inline (macl_cnt_read) and keep the block going rather than ending it
++     * for ARM_CP_IO; the next TB entry still checks icount_decr for interrupts and kicks.
++     */
++    if (isread && op0 == 3 && op1 == 3 && crn == 14 && crm == 0 &&
++        (op2 == 1 || op2 == 2 || op2 == 5 || op2 == 6) && ri->readfn &&
++        (ri->type & (ARM_CP_IO | ARM_CP_CONST | ARM_CP_FPU | ARM_CP_SVE | ARM_CP_FPMR |
++                     ARM_CP_SME)) == ARM_CP_IO) {
++        macl_slow_begin(c);
++        set_pc(c, c->pc);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_mov_ri(c, HR_RSI, (uintptr_t)ri);
++        x_mov_ri(c, HR_RDX, need_helper ? key : 0);
++        x_mov_ri(c, HR_RCX, need_helper ? syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, 1) : 0);
++        x_call_abs(c, macl_cnt_read);
++        macl_slow_end(c, -1);
++        if (rt != 31) {
++            x_mov_rr(c, 1, macl_wx(c, rt), HR_RAX);
++        }
++        return true;
++    }
++
+     /* ---- generic path ---- */
+     exit_tb = (ri->type & ARM_CP_IO) ||
+               (isread ? false : !(ri->type & (ARM_CP_CONST | ARM_CP_SUPPRESS_TB_END)));
+-- 
+2.56.1
+

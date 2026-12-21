@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:43:53 +0000
+Subject: [PATCH 181/225] timer: skip the rearm notify when the new head
+ expires no earlier than the old
+
+timer_mod_ns notified the timer list (main loop eventfd write and wakeup)
+whenever the modified timer became the list head, even when the previous head
+expired earlier, so the sleeping poll would have woken in time anyway. Keep
+the notify for icount and record/replay.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ util/qemu-timer.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 6b99ba4..0c6ae75 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -464,6 +464,8 @@ void timer_del(QEMUTimer *ts)
+ void timer_mod_ns(QEMUTimer *ts, int64_t expire_time)
+ {
+     QEMUTimerList *timer_list = ts->timer_list;
++    QEMUTimer *old_head;
++    int64_t old_head_expire;
+     bool rearm;
+ 
+     if (unlikely(wake_stat_on)) {
+@@ -471,8 +473,17 @@ void timer_mod_ns(QEMUTimer *ts, int64_t expire_time)
+     }
+ 
+     qemu_mutex_lock(&timer_list->active_timers_lock);
++    old_head = timer_list->active_timers;
++    old_head_expire = old_head ? old_head->expire_time : -1;
+     timer_del_locked(timer_list, ts);
+     rearm = timer_mod_ns_locked(timer_list, ts, expire_time);
++    if (rearm && old_head && !icount_enabled() &&
++        replay_mode == REPLAY_MODE_NONE &&
++        timer_list->active_timers->expire_time >= old_head_expire) {
++        /* The old deadline is no later than the new one, so the pending
++         * poll timeout already wakes us in time; skip a spurious notify. */
++        rearm = false;
++    }
+     qemu_mutex_unlock(&timer_list->active_timers_lock);
+ 
+     if (rearm) {
+-- 
+2.56.1
+

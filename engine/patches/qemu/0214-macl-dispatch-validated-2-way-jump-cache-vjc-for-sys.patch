@@ -1,0 +1,592 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:38:59 +0000
+Subject: [PATCH 214/225] macl dispatch: validated 2-way jump cache (vjc) for
+ system-mode user-half exits
+
+A per-vCPU, ASID-independent, 2-way set-associative {tb, pc} table indexed by
+a 64-bit multiplicative hash of the full pc, probed inline at every
+system-mode indirect (br/blr/ret) and cross-page direct exit whose target is
+in the TTBR0 half.  It is never cleared by TLB maintenance or ASID switches;
+each hit is validated instead: tb->pc/cs_base/flags/cflags as tb_lookup
+tests them, then the code TLB entry of the target page must be exact and
+TLB addend + page == tb->macl_hpage (the host page the TB was translated
+from, new TB field set in tb_gen_code), i.e. the target maps to the same RAM
+page now.  Without an exact TLB entry (flushed, victim table) the TB is
+still taken when QEMU's own jump cache maps the target to it.  Misses go to
+dispatch_miss_vjc (tb_lookup via the new macl_lookup_tb, then a fill that
+swaps the code TLB entry into the fast table).  Site slots keep the most
+recent target; a direct site's slot first checks the jump cache at its
+constant index.  Kernel-half exits keep the shared kernel jump cache.
+tb_flush clears the table.
+
+Knobs: QEMU_MACL_VJC_BITS (sets, log2; default 15 = 1 MiB per vCPU; 0 off).
+DSTATS (QEMU_MACL_DSTATS=1) adds per-kind 'vjc' lines: slot / way0 / way1 /
+tag-miss / tlb-miss / fills / jc-valid / present-at-miss.
+
+Linux guest (-M virt, smp1, min of 7-9 interleaved, base 21ba42068c):
+lib (1024 fns over 256 pages, megamorphic blr + polymorphic ret)
+0.316 -> 0.271 s, plib (same, 4 processes) 0.264 -> 0.135 s, msg
+(objc_msgSend-style br) 0.322 -> 0.232 s; icall/rec/switch/exec/pipe/sys
+at parity; xpage +2% min.  User helper lookups on lib+plib: 2.68M -> 9K.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c                |  43 ++++
+ accel/tcg/tb-jmp-cache.h            |  24 ++
+ accel/tcg/translate-all.c           |   2 +
+ include/exec/translation-block.h    |   6 +
+ include/hw/core/cpu.h               |   6 +
+ target/arm/tcg/macl/macl-dispatch.c | 352 ++++++++++++++++++++++++++++
+ 6 files changed, 433 insertions(+)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 24374fd..e343246 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -35,6 +35,7 @@
+ #include "tcg/tcg.h"
+ #include "qemu/atomic.h"
+ #include "qemu/rcu.h"
++#include "qemu/memalign.h"
+ #include "exec/log.h"
+ #include "qemu/main-loop.h"
+ #include "exec/icount.h"
+@@ -229,6 +230,9 @@ void macl_tb_ujc_flush(CPUState *cpu)
+     if (jc && jc->ujc) {
+         tb_jmp_cache_clear_one(jc->ujc);
+     }
++    if (cpu->macl_vjc) {
++        memset(cpu->macl_vjc, 0, sizeof(MaclVjcEnt) << (macl_vjc_bits + 1));
++    }
+ }
+ 
+ static TranslationBlock * __attribute__((noinline))
+@@ -616,6 +620,32 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+     return tb->tc.ptr;
+ }
+ 
++/*
++ * MACL dispatch miss (macl-dispatch.c): helper_lookup_tb_ptr, but returning the TB so that the
++ * caller can fill its validated cache; NULL means "return to the main loop".
++ */
++TranslationBlock *macl_lookup_tb(CPUArchState *env)
++{
++    CPUState *cpu = env_cpu(env);
++    TranslationBlock *tb;
++
++    cpu->neg.can_do_io = true;
++
++    TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
++    s.cflags = curr_cflags(cpu);
++
++    if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
++        cpu_loop_exit(cpu);
++    }
++
++    macl_ds(cpu, s.pc, DS_HELPER);
++    tb = tb_lookup(cpu, &s);
++    if (tb && qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
++        log_cpu_exec(s.pc, cpu, tb);
++    }
++    return tb;
++}
++
+ /* Return the current PC from CPU, which may be cached in TB. */
+ static vaddr log_pc(CPUState *cpu, const TranslationBlock *tb)
+ {
+@@ -1406,6 +1436,10 @@ bool tcg_exec_realizefn(CPUState *cpu, Error **errp)
+ 
+             cpu->tb_jmp_cache->ujc = tb_jmp_cache_alloc(macl_ujc_bits, MIN(pb, macl_ujc_bits));
+         }
++        if (e && *e == '1' && macl_vjc_bits) {
++            cpu->macl_vjc = qemu_memalign(64, sizeof(MaclVjcEnt) << (macl_vjc_bits + 1));
++            memset(cpu->macl_vjc, 0, sizeof(MaclVjcEnt) << (macl_vjc_bits + 1));
++        }
+     }
+ #endif
+     tlb_init(cpu);
+@@ -1426,6 +1460,7 @@ int macl_kjc_bits = 19;
+ int macl_kjc_page_bits = 10;
+ int macl_ujc_bits = 17;             /* 0 disables the cross-address-space user cache */
+ int macl_ujc_page_bits = -1;        /* < 0: bits - 10 when bits >= 17, else bits / 2 */
++int macl_vjc_bits = 15;             /* validated jump cache: 2^15 sets x 2 ways (1 MiB per vCPU) */
+ 
+ #ifndef CONFIG_USER_ONLY
+ static void macl_jc_config(void)
+@@ -1461,6 +1496,10 @@ static void macl_jc_config(void)
+     if (e) {
+         macl_ujc_bits = MIN(MAX(atoi(e), 0), 20);
+     }
++    e = getenv("QEMU_MACL_VJC_BITS");
++    if (e) {
++        macl_vjc_bits = MIN(MAX(atoi(e), 0), 20);
++    }
+     e = getenv("QEMU_MACL_UJC_PAGE_BITS");
+     if (e) {
+         macl_ujc_page_bits = MIN(MAX(atoi(e), 0), 12);
+@@ -1482,5 +1521,9 @@ void tcg_exec_unrealizefn(CPUState *cpu)
+     if (cpu->tb_jmp_cache->ujc) {
+         g_free_rcu(cpu->tb_jmp_cache->ujc, rcu);
+     }
++    if (cpu->macl_vjc) {
++        qemu_vfree(cpu->macl_vjc);
++        cpu->macl_vjc = NULL;
++    }
+     g_free_rcu(cpu->tb_jmp_cache, rcu);
+ }
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index 04ad73d..5d9698f 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -64,6 +64,30 @@ typedef struct CPUJumpCache {
+     } array[];
+ } CPUJumpCache;
+ 
++/*
++ * MACL validated jump cache ("vjc", system mode; cpu->macl_vjc).  2^macl_vjc_bits sets of two
++ * {tb, pc} ways (32 bytes per set, way 0 most recently filled), indexed by a multiplicative hash
++ * of the full virtual pc, shared by every address space and both VA halves, and never cleared
++ * by TLB maintenance or ASID switches: every hit is validated instead.  A hit for target pc
++ * needs: way.pc == pc; tb cs_base/flags/cflags as tb_lookup tests them (CF_INVALID never hits);
++ * the code TLB entry of pc's page is present and exact (addr_code == page, so executable, RAM,
++ * no slow-path flags); and TLB addend + page == tb->macl_hpage, i.e. pc maps now to the host
++ * page, hence the ram page, the TB was translated from.  Only single-page TBs are filled.  TB
++ * memory is recycled only by tb_flush, which clears the table (macl_tb_ujc_flush).
++ */
++typedef struct MaclVjcEnt {
++    struct TranslationBlock *tb;
++    vaddr pc;
++} MaclVjcEnt;
++
++#define MACL_VJC_HASH 0x9e3779b97f4a7c15ull
++extern int macl_vjc_bits;            /* 0: off */
++
++static inline uint32_t macl_vjc_set(vaddr pc, int bits)
++{
++    return (uint64_t)(pc * MACL_VJC_HASH) >> (64 - bits);
++}
++
+ #define TB_JMP_KCACHE_BITS 17
+ #define TB_JMP_KPAGE_BITS 9
+ 
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index 016de18..375b5be 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -320,6 +320,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     tb->flags = s.flags;
+     tb->cflags = s.cflags;
+     tb_set_page_addr0(tb, phys_pc);
++    tb->macl_hpage = phys_pc != -1 && host_pc ?
++                     (uintptr_t)host_pc - (s.pc & ~TARGET_PAGE_MASK) : 0;
+     tb_set_page_addr1(tb, -1);
+     if (phys_pc != -1) {
+         tb_lock_page0(phys_pc);
+diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
+index 5ad74f1..78a591f 100644
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -139,6 +139,12 @@ struct TranslationBlock {
+     uint16_t macl_hot;
+     uint16_t macl_tramp[2];
+     uint16_t macl_tdata[2];
++    /*
++     * MACL (system mode): host address of the TB's first guest page when it was translated
++     * (0: not RAM).  A cached TB is valid for virtual pc exactly when the code TLB maps pc's page
++     * to this host page now: TLB addend + page == macl_hpage (see MaclVjcEnt).
++     */
++    uintptr_t macl_hpage;
+ 
+     /*
+      * Each TB has a NULL-terminated list (jmp_list_head) of incoming jumps.
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 87117c4..b7d9deb 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -542,6 +542,12 @@ struct CPUState {
+     MemoryRegion *memory;
+ 
+     struct CPUJumpCache *tb_jmp_cache;
++    /*
++     * MACL (system mode): the validated jump cache (tb-jmp-cache.h, MaclVjcEnt), a 2-way
++     * set-associative per-vCPU table probed inline at indirect and cross-page exits.  NULL
++     * when off.
++     */
++    void *macl_vjc;
+ 
+     GArray *gdb_regs;
+     int gdb_num_regs;
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 85bf248..289b175 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -572,6 +572,346 @@ static bool slots_ok(void)
+     return ok;
+ }
+ 
++#ifndef CONFIG_USER_ONLY
++/* ------------------------------------------------ validated jump cache (system mode) */
++
++TranslationBlock *macl_lookup_tb(CPUArchState *env);
++
++/*
++ * DSTATS (QEMU_MACL_DSTATS=1 when the TB is translated): inline outcome counters per exit kind:
++ * [0] slot hit, [1] vjc way 0 hit, [2] vjc way 1 hit, [3] tag/flags miss, [4] TLB validation
++ * miss; and C-side [5] fills, [6] fills skipped (no exact TLB entry / multi-page / not RAM).
++ */
++uint64_t macl_vjc_stat[4][9];
++
++static bool vjc_stats_on(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("QEMU_MACL_DSTATS");
++        on = e && *e == '1';
++    }
++    return on;
++}
++
++static void emit_vjc_count(MaclCtx *c, int kind, int what)
++{
++    if (vjc_stats_on()) {
++        x_mov_ri(c, HR_RCX, (uintptr_t)&macl_vjc_stat[kind & 3][what]);
++        x_alu_mi(c, XA_ADD, 1, HR_RCX, 0, 1);
++    }
++}
++
++void macl_vjc_print(void);
++void macl_vjc_print(void)
++{
++    static const char *const kn[4] = { "direct", "br/blr", "ret", "other" };
++
++    if (!vjc_stats_on() || !macl_vjc_bits) {
++        return;
++    }
++    for (int k = 0; k < 4; k++) {
++        uint64_t *v = macl_vjc_stat[k];
++        fprintf(stderr, "MACL dstats: vjc %-6s slot %12" PRIu64 " way0 %12" PRIu64 " way1 %12"
++                PRIu64 " tag-miss %12" PRIu64 " tlb-miss %12" PRIu64 " fills %12" PRIu64
++                " nofill %10" PRIu64 " jc-valid %12" PRIu64 " present-at-miss %10" PRIu64 "\n",
++                kn[k], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
++    }
++}
++
++static void __attribute__((constructor)) macl_vjc_print_install(void)
++{
++    if (vjc_stats_on()) {
++        atexit(macl_vjc_print);
++    }
++}
++
++/*
++ * Insert tb for pc into this vCPU's validated cache, as way 0 of its set.  The inline hit test
++ * re-validates everything, so this only has to avoid filling entries that could never hit:
++ * the code TLB entry for pc must be in the fast table and map pc to the TB's host page (if it
++ * is only in the victim table, the non-faulting probe swaps it in).
++ */
++static void macl_vjc_fill(CPUState *cpu, vaddr pc, TranslationBlock *tb, int kind)
++{
++    MaclVjcEnt *v = cpu->macl_vjc;
++    CPUARMState *env = cpu_env(cpu);
++    int mi = cpu_mmu_index(cpu, true);
++    CPUTLBDescFast *f = &cpu->neg.tlb.f[mmuidx_to_fast_index(mi)];
++    vaddr page = pc & TARGET_PAGE_MASK;
++    CPUTLBEntry *te;
++    uint32_t set;
++
++    if (!tb->macl_hpage || tb_page_addr1(tb) != (tb_page_addr_t)-1) {
++        goto nofill;
++    }
++    te = &f->table[(pc >> TARGET_PAGE_BITS) & (f->mask >> CPU_TLB_ENTRY_BITS)];
++    if (te->addr_code != page) {
++        CPUTLBEntryFull *full;
++        void *host;
++
++        if (probe_access_full(env, pc, 0, MMU_INST_FETCH, mi, true, &host, &full, 0) &
++            TLB_INVALID_MASK) {
++            goto nofill;
++        }
++        te = &f->table[(pc >> TARGET_PAGE_BITS) & (f->mask >> CPU_TLB_ENTRY_BITS)];
++        if (te->addr_code != page) {
++            goto nofill;
++        }
++    }
++    if (te->addend + page != tb->macl_hpage) {
++        goto nofill;
++    }
++    set = macl_vjc_set(pc, macl_vjc_bits) * 2;
++    if (v[set].pc != pc || v[set].tb != tb) {
++        if (v[set + 1].pc != pc) {
++            v[set + 1] = v[set];
++        }
++        v[set].tb = tb;
++        v[set].pc = pc;
++    }
++    if (unlikely(macl_stats_on || vjc_stats_on())) {
++        macl_vjc_stat[kind & 3][5]++;
++    }
++    return;
++nofill:
++    if (unlikely(vjc_stats_on())) {
++        macl_vjc_stat[kind & 3][6]++;
++    }
++}
++
++static const void *dispatch_miss_vjc(CPUArchState *env, int kind)
++{
++    extern uint64_t macl_ds_kind[4];
++    extern bool macl_ds_kind_on;
++    CPUState *cpu = env_cpu(env);
++    TranslationBlock *tb;
++
++    if (unlikely(macl_ds_kind_on)) {
++        qatomic_inc(&macl_ds_kind[kind & 3]);
++    }
++    if (macl_stats_on) {
++        qatomic_inc(&macl_dispatch_stat_miss[kind & 3]);
++    }
++    if (unlikely(vjc_stats_on()) && cpu->macl_vjc) {
++        MaclVjcEnt *v = cpu->macl_vjc;
++        uint32_t set = macl_vjc_set(env->pc, macl_vjc_bits) * 2;
++
++        if (v[set].pc == env->pc || v[set + 1].pc == env->pc) {
++            macl_vjc_stat[kind & 3][8]++;
++        }
++    }
++    tb = macl_lookup_tb(env);
++    if (tb == NULL) {
++        return tcg_code_gen_epilogue;
++    }
++    if (cpu->macl_vjc) {
++        macl_vjc_fill(cpu, env->pc, tb, kind);
++    }
++    return tb->tc.ptr;
++}
++
++static bool vjc_on(MaclCtx *c)
++{
++    return macl_vjc_bits && c->cpu->macl_vjc;
++}
++
++/*
++ * Validate TB rdx for target rax against the code TLB: the entry of the target page is in the
++ * fast table and exact, and addend + page == tb->macl_hpage.  Falls through on success.
++ * *nottlb: the entry is not in the fast table (or not exact); *other: the page maps elsewhere.
++ * Clobbers RCX, RSI.
++ */
++static void emit_tlb_validate(MaclCtx *c, int fi, int *nottlb, int *other)
++{
++    x_mov_rr(c, 1, HR_RSI, HR_RAX);
++    x_alu_ri(c, XA_AND, 1, HR_RSI, (int32_t)TARGET_PAGE_MASK);
++    x_mov_rr(c, 1, HR_RCX, HR_RAX);
++    x_shift_ri(c, XS_SHR, 1, HR_RCX, TARGET_PAGE_BITS - CPU_TLB_ENTRY_BITS);
++    x_alu_rm(c, XA_AND, 1, HR_RCX, HR_ENV, CPU_OFF(neg.tlb.f[fi].mask));
++    x_alu_rm(c, XA_ADD, 1, HR_RCX, HR_ENV, CPU_OFF(neg.tlb.f[fi].table));
++    x_alu_rm(c, XA_CMP, 1, HR_RSI, HR_RCX, offsetof(CPUTLBEntry, addr_code));
++    *nottlb = x_jcc(c, XC_NE);
++    x_alu_rm(c, XA_ADD, 1, HR_RSI, HR_RCX, offsetof(CPUTLBEntry, addend));
++    x_alu_rm(c, XA_CMP, 1, HR_RSI, HR_RDX, TB_OFF(macl_hpage));
++    *other = x_jcc(c, XC_NE);
++}
++
++/*
++ * System-mode exit through the validated cache.  RAX = target (also in env->pc), env holds the
++ * guest state except the pinned registers, which are live in their homes.
++ *
++ *   [slot]   site slot tb (the most recent target): tb->pc == target and cflags still this
++ *            TB's, and either QEMU's jump cache holds it at its constant index (direct target)
++ *            or the TLB validates it                                   -> enter (else probe)
++ *   [probe]  vjc set of target: way 0 / way 1 pc == target; cs_base/flags/cflags exactly as
++ *            tb_lookup tests them; refill the slot; then the TLB validates it, or, without an
++ *            exact TLB entry, QEMU's jump cache holds it                -> enter
++ *   [miss]   dispatch_miss_vjc: tb_lookup, fill the vjc
++ * A slot TB passed this site's constant cs_base/flags expectations when it was filled.  The
++ * jump-cache tests are exact because that cache only holds TBs whose pc hashes to the index and
++ * is cleared on every remap (cache 1 above).
++ * Uses RAX, RCX, RDX, RSI, RDI, R8 only.
++ */
++static void emit_dispatch_vjc(MaclCtx *c, int btype, int kind, int slot, uint64_t dest)
++{
++    int miss[16], nmiss = 0, toprobe[8], nprobe = 0, toenter[4], nenter = 0, tagmiss[8], ntag = 0;
++    int w0, chk, nottlb, other, jmiss;
++    SlotRefs refs = { .ndisp = 0 };
++    bool dconst = slot == SLOT_DIRECT;
++    int fi = mmuidx_to_fast_index(c->dc.base.code_mmuidx);
++    uint64_t csb = next_cs_base(c, btype < 0 ? 0 : btype);
++    uint32_t didx = dconst ? tb_jmp_cache_index(jc_geom(c, dest), dest) * JC_ENT_SIZE +
++                             offsetof(CPUJumpCache, array[0].tb) : 0;
++
++    if (btype < 0 || !slots_ok()) {
++        slot = SLOT_NONE;
++    }
++    x_alu_mi(c, XA_CMP, 1, HR_ENV, CPU_OFF(breakpoints.tqh_first), 0);
++    miss[nmiss++] = x_jcc(c, XC_NE);
++    if (slot != SLOT_NONE) {
++        x_rip(c, &refs, 0x8b, 1, HR_RDX, 0);                    /* rdx = slot.tb */
++        x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_RDX, TB_OFF(pc));
++        toprobe[nprobe++] = x_jcc(c, XC_NE);
++        x_alu_mi(c, XA_CMP, 0, HR_RDX, TB_OFF(cflags), tb_cflags(c->tb));
++        toprobe[nprobe++] = x_jcc(c, XC_NE);
++        emit_vjc_count(c, kind, 0);
++        if (dconst) {
++            /* a constant target's jump-cache index is a constant: validate without the TLB */
++            emit_load_jc(c, dest, true);
++            x_alu_rm(c, XA_CMP, 1, HR_RDX, HR_R8, didx);
++            toenter[nenter++] = x_jcc(c, XC_E);
++        }
++        emit_tlb_validate(c, fi, &nottlb, &other);
++        toprobe[nprobe++] = nottlb;
++        toprobe[nprobe++] = other;
++        toenter[nenter++] = x_jmp(c);
++    }
++    for (int i = 0; i < nprobe; i++) {
++        x_patch_here(c, toprobe[i]);
++    }
++    x_ld(c, 1, HR_R8, HR_ENV, CPU_OFF(macl_vjc));
++    if (dconst) {
++        x_alu_ri(c, XA_ADD, 1, HR_R8, macl_vjc_set(dest, macl_vjc_bits) * 2 * sizeof(MaclVjcEnt));
++    } else {
++        x_mov_ri(c, HR_RCX, MACL_VJC_HASH);
++        x_imul_rr(c, 1, HR_RCX, HR_RAX);
++        x_shift_ri(c, XS_SHR, 1, HR_RCX, 64 - macl_vjc_bits);
++        x_shift_ri(c, XS_SHL, 0, HR_RCX, 5);
++        x_alu_rr(c, XA_ADD, 1, HR_R8, HR_RCX);
++    }
++    QEMU_BUILD_BUG_ON(sizeof(MaclVjcEnt) != 16);
++    /* r8 = the set */
++    x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_R8, offsetof(MaclVjcEnt, pc));
++    w0 = x_jcc(c, XC_E);
++    x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_R8, 16 + offsetof(MaclVjcEnt, pc));
++    tagmiss[ntag++] = x_jcc(c, XC_NE);
++    x_ld(c, 1, HR_RDX, HR_R8, 16 + offsetof(MaclVjcEnt, tb));
++    emit_vjc_count(c, kind, 2);
++    chk = x_jmp(c);
++    x_patch_here(c, w0);
++    x_ld(c, 1, HR_RDX, HR_R8, offsetof(MaclVjcEnt, tb));
++    emit_vjc_count(c, kind, 1);
++    x_patch_here(c, chk);
++    if (btype < 0) {
++        x_ld(c, 0, HR_RSI, HR_ENV, offsetof(CPUARMState, btype));
++        x_shift_ri(c, XS_SHL, 1, HR_RSI, R_TBFLAG_A64_BTYPE_SHIFT);
++        x_mov_ri(c, HR_RDI, csb);
++        x_alu_rr(c, XA_OR, 1, HR_RSI, HR_RDI);
++        x_alu_rm(c, XA_CMP, 1, HR_RSI, HR_RDX, TB_OFF(cs_base));
++    } else if ((int64_t)csb == (int32_t)csb) {
++        x_alu_mi(c, XA_CMP, 1, HR_RDX, TB_OFF(cs_base), csb);
++    } else {
++        x_mov_ri(c, HR_RSI, csb);
++        x_alu_rm(c, XA_CMP, 1, HR_RSI, HR_RDX, TB_OFF(cs_base));
++    }
++    tagmiss[ntag++] = x_jcc(c, XC_NE);
++    x_alu_mi(c, XA_CMP, 0, HR_RDX, TB_OFF(flags), c->tb->flags);
++    tagmiss[ntag++] = x_jcc(c, XC_NE);
++    x_alu_mi(c, XA_CMP, 0, HR_RDX, TB_OFF(cflags), tb_cflags(c->tb));
++    tagmiss[ntag++] = x_jcc(c, XC_NE);
++    if (slot != SLOT_NONE) {
++        x_rip(c, &refs, 0x89, 1, HR_RDX, 0);                    /* slot.tb = rdx (most recent) */
++    }
++    emit_tlb_validate(c, fi, &nottlb, &other);
++    miss[nmiss++] = other;
++    for (int i = 0; i < nenter; i++) {
++        x_patch_here(c, toenter[i]);
++    }
++    x_st8_imm(c, HR_ENV, CPU_OFF(neg.can_do_io), 1);
++    emit_enter_tb_rdx(c);
++    /*
++     * No exact code TLB entry (TLB flushed or entry in the victim table): the TB is still valid
++     * if QEMU's own jump cache maps the target to it.  Executing code never refills the code
++     * TLB, so without this a TLB flush would send every hot target to the helper once.
++     */
++    x_patch_here(c, nottlb);
++    x_mov_rr(c, 1, HR_RSI, HR_RDX);
++    emit_load_jc(c, dest, dconst);
++    if (dconst) {
++        x_mov_ri(c, HR_RCX, didx);
++    } else {
++        const CPUJumpCache *gu = jc_geom(c, 0), *gk = jc_geom(c, -1);
++
++        if (gu->size == gk->size && gu->page_bits == gk->page_bits) {
++            emit_jc_hash(c, gu);
++        } else {
++            int kern, join;
++
++            x_bt_ri(c, 1, HR_RAX, 55);
++            kern = x_jcc(c, XC_B);
++            emit_jc_hash(c, gu);
++            join = x_jmp(c);
++            x_patch_here(c, kern);
++            emit_jc_hash(c, gk);
++            x_patch_here(c, join);
++        }
++        x_shift_ri(c, XS_SHL, 0, HR_RCX, 4);
++        x_alu_ri(c, XA_ADD, 0, HR_RCX, offsetof(CPUJumpCache, array[0].tb));
++    }
++    x_rmx(c, 0x3b, 1, HR_RSI, HR_R8, HR_RCX, 0, 0);
++    nottlb = x_jcc(c, XC_NE);
++    x_rmx(c, 0x3b, 1, HR_RAX, HR_R8, HR_RCX, 0,
++          offsetof(CPUJumpCache, array[0].pc) - offsetof(CPUJumpCache, array[0].tb));
++    jmiss = x_jcc(c, XC_NE);
++    x_mov_rr(c, 1, HR_RDX, HR_RSI);
++    emit_vjc_count(c, kind, 7);
++    x_st8_imm(c, HR_ENV, CPU_OFF(neg.can_do_io), 1);
++    emit_enter_tb_rdx(c);
++    if (vjc_stats_on()) {
++        int t;
++
++        x_patch_here(c, nottlb);
++        x_patch_here(c, jmiss);
++        emit_vjc_count(c, kind, 4);
++        t = x_jmp(c);
++        for (int i = 0; i < ntag; i++) {
++            x_patch_here(c, tagmiss[i]);
++        }
++        emit_vjc_count(c, kind, 3);
++        x_patch_here(c, t);
++    } else {
++        miss[nmiss++] = nottlb;
++        miss[nmiss++] = jmiss;
++        for (int i = 0; i < ntag; i++) {
++            miss[nmiss++] = tagmiss[i];
++        }
++    }
++    for (int i = 0; i < nmiss; i++) {
++        x_patch_here(c, miss[i]);
++    }
++    emit_pin_spill(c);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_mov_ri(c, HR_RSI, kind);
++    x_call_abs(c, dispatch_miss_vjc);
++    x_jmp_r(c, HR_RAX);
++    if (refs.ndisp) {
++        emit_slot(c, &refs, 0, 1, false);
++    }
++}
++#endif
++
+ /*
+  * Env holds the full guest state and env->pc the target, which is also in RAX.  Jump to the
+  * TB the target maps to.  btype: PSTATE.BTYPE at the target, or -1 to read env->btype at run
+@@ -601,6 +941,18 @@ static void emit_dispatch_slot(MaclCtx *c, int btype, int kind, int slot, uint64
+     if (!may_goto_ptr(c)) {
+         goto helper;
+     }
++#ifndef CONFIG_USER_ONLY
++    /*
++     * The vjc serves the TTBR0 half: user address spaces come and go (per-ASID banks, exec), and
++     * the per-bank jump cache thrashes on large user code.  Kernel targets keep the shared kernel
++     * jump cache, which only kernel-half invalidations clear and which needs no TLB check.  An
++     * indirect target is predicted to be in this block's half.
++     */
++    if (vjc_on(c) && !extract64(slot == SLOT_DIRECT ? dest : c->pc_first, 55, 1)) {
++        emit_dispatch_vjc(c, btype, kind, slot, dest);
++        return;
++    }
++#endif
+     if (btype < 0 || !slots_ok()) {
+         slot = SLOT_NONE;
+     }
+-- 
+2.56.1
+

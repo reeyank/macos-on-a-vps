@@ -1,0 +1,337 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:23:14 +0000
+Subject: [PATCH 162/225] macl/int: in-place ALU/bitfield/shift emission and
+ fewer flag moves
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 221 +++++++++++++++++++++++++++-------
+ 1 file changed, 178 insertions(+), 43 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index 5589ee3..dff3041 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -57,6 +57,13 @@ static void x_not(MaclCtx *c, int w, int r)
+     x_grp3(c, 2, w, r);
+ }
+ 
++/* d = (d << imm) | (s >> (W - imm)) (shld imm); clobbers EFLAGS */
++static void x_shld_imm(MaclCtx *c, int w, int d, int s, int imm)
++{
++    x_rr(c, 0xa4 | X_0F, w, s, d);
++    x_e8(c, imm);
++}
++
+ /* ----------------------------------------------------------- flag state */
+ 
+ /* the lazy flags are in EFLAGS and somebody reads them later: only flag-neutral code may be emitted */
+@@ -298,7 +305,7 @@ static bool tr_addsub_reg(MaclCtx *c)
+     int sf = extract32(insn, 31, 1), sub = extract32(insn, 30, 1), S = extract32(insn, 29, 1);
+     int type = extract32(insn, 22, 2), rm = extract32(insn, 16, 5), amount = extract32(insn, 10, 6);
+     int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
+-    int hn, hm, msh = 0;
++    int hn, hm, hd, msh = 0;
+ 
+     if (type == 3 || (!sf && amount >= 32)) {
+         return false;
+@@ -309,6 +316,53 @@ static bool tr_addsub_reg(MaclCtx *c)
+     if (S) {
+         fl_drop(c);
+     }
++    if (rn == 31 && type == 0 && amount == 0 && rm != 31) {
++        hn = macl_rx(c, rm);
++        if (!sub) {
++            if (!S) {
++                macl_flags_clobber(c);
++                hd = macl_wx(c, rd);
++                if (hd != hn) {
++                    x_mov_rr(c, sf, hd, hn);
++                }
++                return true;
++            }
++            hd = macl_wx(c, rd);
++            if (hd != hn) {
++                x_mov_rr(c, sf, hd, hn);
++            }
++            x_alu_ri(c, XA_ADD, sf, hd, 0);
++            macl_flags_set(c, MFK_ADD);
++            return true;
++        }
++        /* neg / negs: rd = -rm */
++        if (rd == 31) {
++            macl_flags_clobber(c);
++            x_mov_rr(c, sf, HR_RDX, hn);
++            x_grp3(c, 3, sf, HR_RDX);
++            macl_flags_set(c, MFK_SUB);
++            return true;
++        }
++        if (!S && fl_busy(c)) {
++            x_mov_rr(c, sf, HR_RDX, hn);
++            x_not(c, sf, HR_RDX);
++            hd = macl_wx(c, rd);
++            x_lea(c, sf, hd, HR_RDX, 1);
++            return true;
++        }
++        if (!S) {
++            macl_flags_clobber(c);
++        }
++        hd = macl_wx(c, rd);
++        if (hd != hn) {
++            x_mov_rr(c, sf, hd, hn);
++        }
++        x_grp3(c, 3, sf, hd);
++        if (S) {
++            macl_flags_set(c, MFK_SUB);
++        }
++        return true;
++    }
+     if (rm != 31 && type == 0 && amount <= 3) {
+         hm = macl_rx(c, rm);
+         msh = amount;
+@@ -395,11 +449,23 @@ static void logic(MaclCtx *c, int sf, int opc, bool N, int rd, int hn, int hm, i
+             }
+             return;
+         }
+-        if (hm != HR_RCX) {                      /* orn / eon */
+-            x_mov_rr(c, 1, HR_RCX, hm);
++        /* orn / eon in place: orn = ~(~hn & hm), eon = ~(hn ^ hm) */
++        hd = macl_wx(c, rd);
++        if (opc == 1) {
++            x_andn(c, sf, hd, hn, hm);
++            x_not(c, sf, hd);
++        } else {
++            if (hd == hn) {
++                x_alu_rr(c, XA_XOR, sf, hd, hm);
++            } else if (hd == hm) {
++                x_alu_rr(c, XA_XOR, sf, hd, hn);
++            } else {
++                x_mov_rr(c, sf, hd, hn);
++                x_alu_rr(c, XA_XOR, sf, hd, hm);
++            }
++            x_not(c, sf, hd);
+         }
+-        x_not(c, sf, HR_RCX);
+-        hm = HR_RCX;
++        return;
+     }
+     if (rd < 0) {
+         if (opc == 3) {
+@@ -765,9 +831,15 @@ static bool tr_extr(MaclCtx *c)
+     }
+     if (!fl_busy(c)) {
+         macl_flags_clobber(c);
+-        x_mov_rr(c, sf, HR_RAX, hm);
+-        x_shrd_imm(c, sf, HR_RAX, hn, lsb);
+-        x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
++        if (rd == rn) {
++            x_shld_imm(c, sf, macl_wx(c, rd), hm, W - lsb);
++        } else if (rd == rm) {
++            x_shrd_imm(c, sf, macl_wx(c, rd), hn, lsb);
++        } else {
++            x_mov_rr(c, sf, HR_RAX, hm);
++            x_shrd_imm(c, sf, HR_RAX, hn, lsb);
++            x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
++        }
+         return true;
+     }
+     x_mov_ri(c, HR_RCX, lsb);
+@@ -829,16 +901,19 @@ static bool tr_adc(MaclCtx *c)
+     int hd = rd == 31 ? -1 : macl_wx(c, rd);
+     MaclRegState fl = c->st;
+     bool held = !S && fl_hold(c);
++    int xa = sbc ? XA_SBB : XA_ADC;
+ 
+     if (hm < 0) {
+-        hm = zero_in(c, HR_RCX);
++        x_mov_ri(c, HR_RDX, 0);
++        hm = HR_RDX;
+     }
+     if (hn < 0) {
+-        zero_in(c, HR_RDX);
+-    } else {
+-        x_mov_rr(c, 1, HR_RDX, hn);
++        if (hm != HR_RDX) {
++            x_mov_ri(c, HR_RDX, 0);
++        }
++        hn = HR_RDX;
+     }
+-    /* x86 CF = C (adc) or !C (sbb), read from where NZCV was before any hold */
++    /* x86 CF = guest C (adc) or !guest C (sbc) */
+     if (fl.fl_state == MFL_HOST) {
+         switch (fl.fl_kind) {
+         case MFK_ADD:
+@@ -853,9 +928,7 @@ static bool tr_adc(MaclCtx *c)
+             break;
+         default:
+             if (sbc) {
+-                x_flag_stc(c);
+-            } else {
+-                x_flag_clc(c);
++                x_flag_stc(c);          /* logic leaves CF=0; adc needs none */
+             }
+             break;
+         }
+@@ -865,9 +938,30 @@ static bool tr_adc(MaclCtx *c)
+             x_flag_cmc(c);
+         }
+     }
+-    x_alu_rr(c, sbc ? XA_SBB : XA_ADC, sf, HR_RDX, hm);
+-    if (hd >= 0) {
+-        x_mov_rr(c, sf, hd, HR_RDX);
++    if (hd < 0) {
++        int tmp = HR_RCX;
++        x_mov_rr(c, 1, tmp, hn);
++        x_alu_rr(c, xa, sf, tmp, hm);
++    } else if (!sbc) {
++        if (hd == hn) {
++            x_alu_rr(c, xa, sf, hd, hm);
++        } else if (hd == hm) {
++            x_alu_rr(c, xa, sf, hd, hn);
++        } else {
++            x_mov_rr(c, sf, hd, hn);
++            x_alu_rr(c, xa, sf, hd, hm);
++        }
++    } else {
++        if (hd == hn) {
++            x_alu_rr(c, xa, sf, hd, hm);
++        } else if (hd == hm) {
++            x_mov_rr(c, sf, HR_RCX, hn);
++            x_alu_rr(c, xa, sf, HR_RCX, hm);
++            x_mov_rr(c, sf, hd, HR_RCX);
++        } else {
++            x_mov_rr(c, sf, hd, hn);
++            x_alu_rr(c, xa, sf, hd, hm);
++        }
+     }
+     if (S) {
+         macl_flags_set(c, sbc ? MFK_SUB : MFK_ADD);
+@@ -1067,6 +1161,16 @@ static bool tr_csel(MaclCtx *c)
+         uint64_t v = (inv && !inc) ? (sf ? ~0ull : 0xffffffffull) : (inc && !inv) ? 1 : 0;
+         hf = HR_RDX;
+         x_mov_ri(c, hf, v);
++    } else if (hd == hm && hn != hm) {
++        hf = hd;
++        if (inv) {
++            x_not(c, sf, hf);
++            if (inc) {
++                x_lea(c, sf, hf, hf, 1);
++            }
++        } else if (inc) {
++            x_lea(c, sf, hf, hf, 1);
++        }
+     } else if (inv) {
+         hf = HR_RDX;
+         x_mov_rr(c, 1, hf, hm);
+@@ -1181,10 +1285,13 @@ static bool tr_dp2(MaclCtx *c)
+         }
+         {
+             bool held = fl_hold(c);
+-            x_mov_rr(c, sf, HR_RDX, hn);
+-            x_mov_rr(c, 0, HR_RCX, hm);
+-            x_shift_cl(c, XS_ROR, sf, HR_RDX);
+-            x_mov_rr(c, sf, hd, HR_RDX);
++            if (hm != HR_RCX) {
++                x_mov_rr(c, 0, HR_RCX, hm);
++            }
++            if (hd != hn) {
++                x_mov_rr(c, sf, hd, hn);
++            }
++            x_shift_cl(c, XS_ROR, sf, hd);
+             fl_release(c, held);
+         }
+         return true;
+@@ -1409,41 +1516,69 @@ static bool tr_dp3(MaclCtx *c)
+     }
+     if (!fl_busy(c)) {
+         macl_flags_clobber(c);
+-        if (ha < 0 && !o0) {                     /* mul, in place */
+-            hd = macl_wx(c, rd);
+-            if (hd == hn) {
+-                x_imul_rr(c, w, hd, hm);
+-            } else if (hd == hm) {
+-                x_imul_rr(c, w, hd, hn);
++        hd = macl_wx(c, rd);
++        if (ha >= 0 && ha == hd) {
++            /* keep the old accumulator (still in hd) while forming the product */
++            if (hn != HR_RAX) {
++                x_mov_rr(c, w, HR_RAX, hn);
++            }
++            x_imul_rr(c, w, HR_RAX, hm);
++            if (!o0) {
++                x_leax(c, sf, hd, hd, HR_RAX, 0, 0);
+             } else {
+-                x_mov_rr(c, w, hd, hn);
+-                x_imul_rr(c, w, hd, hm);
++                x_grp3(c, 3, sf, HR_RAX);
++                x_leax(c, sf, hd, hd, HR_RAX, 0, 0);
+             }
+             return true;
+         }
+-        if (hn != HR_RAX) {
+-            x_mov_rr(c, w, HR_RAX, hn);
++        if (hd == hn) {
++            x_imul_rr(c, w, hd, hm);
++        } else if (hd == hm) {
++            x_imul_rr(c, w, hd, hn);
++        } else {
++            x_mov_rr(c, w, hd, hn);
++            x_imul_rr(c, w, hd, hm);
+         }
+-        x_imul_rr(c, w, HR_RAX, hm);
+-    } else {
++        if (!o0) {
++            if (ha >= 0) {
++                x_leax(c, sf, hd, ha, hd, 0, 0);
++            }
++        } else {
++            x_grp3(c, 3, sf, hd);
++            if (ha >= 0) {
++                x_leax(c, sf, hd, ha, hd, 0, 0);
++            }
++        }
++        return true;
++    }
++    hd = macl_wx(c, rd);
++    if (ha >= 0 && ha == hd) {
+         if (hm != HR_RDX) {
+             x_mov_rr(c, w, HR_RDX, hm);
+         }
+         x_mulx(c, w, HR_RCX, HR_RAX, hn);
++        if (!o0) {
++            x_leax(c, sf, hd, ha, HR_RAX, 0, 0);
++        } else {
++            x_not(c, w, HR_RAX);
++            x_leax(c, sf, hd, ha, HR_RAX, 0, 1);
++        }
++        return true;
+     }
+-    hd = macl_wx(c, rd);
++    if (hm != HR_RDX) {
++        x_mov_rr(c, w, HR_RDX, hm);
++    }
++    x_mulx(c, w, HR_RCX, hd, hn);
+     if (!o0) {
+-        if (ha < 0) {
+-            x_mov_rr(c, sf, hd, HR_RAX);
+-        } else {
+-            x_leax(c, sf, hd, ha, HR_RAX, 0, 0);
++        if (ha >= 0) {
++            x_leax(c, sf, hd, ha, hd, 0, 0);
+         }
+     } else {
+-        x_not(c, w, HR_RAX);
++        x_not(c, w, hd);
+         if (ha < 0) {
+-            x_lea(c, sf, hd, HR_RAX, 1);
++            x_lea(c, sf, hd, hd, 1);
+         } else {
+-            x_leax(c, sf, hd, ha, HR_RAX, 0, 1);
++            x_leax(c, sf, hd, ha, hd, 0, 1);
+         }
+     }
+     return true;
+-- 
+2.56.1
+

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:06:34 +0000
+Subject: [PATCH 042/225] macl-mem: user-mode 16-byte vector store as two qword
+ stores (TCG's fault shape)
+
+TCG lowers a 16-byte qemu_st to two 8-byte stores, so a vector store crossing into an
+unmapped page commits its low qword before faulting. One vmovdqu lost both halves. Found by
+the difftest ldst sweep: repro-ldst-5583 (stp q26, q2, [x10], #-272 straddling the guard page).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index b37698b..f847146 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -88,12 +88,12 @@ int macl_mem_index(MaclCtx *c, bool unpriv)
+ 
+ /* ---- VEX moves (x86-64-v3 host baseline) ---- */
+ static void v_movd_x_r(MaclCtx *c, int x, int r) { x_vex_rr(c, 1, 1, 0, 0, 0x6e, x, 0, r); }   /* vmovd x, r32 */
++static void v_movq_r_x(MaclCtx *c, int r, int x) { x_vex_rr(c, 1, 1, 1, 0, 0x7e, x, 0, r); }   /* vmovq r64, x */
++static void v_pextrq1(MaclCtx *c, int r, int x) { x_vex_rr(c, 1, 3, 1, 0, 0x16, x, 0, r); x_e8(c, 1); }
+ #ifndef CONFIG_USER_ONLY
+ 
+ static void v_movq_x_r(MaclCtx *c, int x, int r) { x_vex_rr(c, 1, 1, 1, 0, 0x6e, x, 0, r); }   /* vmovq x, r64 */
+-static void v_movq_r_x(MaclCtx *c, int r, int x) { x_vex_rr(c, 1, 1, 1, 0, 0x7e, x, 0, r); }   /* vmovq r64, x */
+ static void v_pinsrq1(MaclCtx *c, int x, int r) { x_vex_rr(c, 1, 3, 1, 0, 0x22, x, x, r); x_e8(c, 1); }
+-static void v_pextrq1(MaclCtx *c, int r, int x) { x_vex_rr(c, 1, 3, 1, 0, 0x16, x, 0, r); x_e8(c, 1); }
+ 
+ static void *const ld_fn[2][5] = {
+     { helper_ldub_mmu, helper_lduw_mmu, helper_ldul_mmu, helper_ldq_mmu, helper_ld16_mmu },
+@@ -910,7 +910,13 @@ void macl_mem_stv(MaclCtx *c, int xmm, MemOp mop, int memidx)
+     } else if (size == MO_64) {
+         x_vex_rm(c, 1, 1, 0, 0, 0xd6, xmm, 0, HR_RCX, 0);
+     } else {
+-        x_vex_rm(c, 2, 1, 0, 0, 0x7f, xmm, 0, HR_RCX, 0);
++        /* TCG lowers a 16-byte vector store to two 8-byte qemu_st; the low qword is committed
++         * before the high one faults (as on a page-crossing guard access), so do the same.
++         * One vmovdqu would lose the low qword.  RDX is scratch here. */
++        v_movq_r_x(c, HR_RDX, xmm);
++        x_st(c, 1, HR_RDX, HR_RCX, 0);
++        v_pextrq1(c, HR_RDX, xmm);
++        x_st(c, 1, HR_RDX, HR_RCX, 8);
+     }
+ }
+ 
+-- 
+2.56.1
+

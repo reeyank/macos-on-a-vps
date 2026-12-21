@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:57:51 +0000
+Subject: [PATCH 184/225] tlb: QEMU_TLB_LEAF_EVICT=0 and
+ QEMU_TLB_VICTIM_FLAGS=0 A/B knobs for the sibling eviction and flagged victim
+ matching
+
+QEMU_TLB_LEAF_EVICT=0 restores the small-leaf fill before fe9c24db82
+(requested page always, siblings only into empty slots);
+QEMU_TLB_VICTIM_FLAGS=0 restores victim matching before 8b139c42e7
+(entries with TLB_NOTDIRTY/TLB_FORCE_SLOW never hit).  Defaults are
+unchanged; both exist so the macOS bench can A/B them in one binary.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 37 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 8379848..d1b48fb 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -546,6 +546,33 @@ static inline bool tlb_fix(void)
+ }
+ #define TLBFIX_SMALL_MAX 16 /* leaves up to 64K are tracked precisely */
+ 
++/*
++ * QEMU_TLB_LEAF_EVICT=0: a small-leaf fill installs the requested page and
++ * only those sibling pages whose slot is empty (the behaviour before
++ * fe9c24db82); 1 (default) installs every sibling, evicting a conflicting
++ * entry into the victim TLB.  QEMU_TLB_VICTIM_FLAGS=0: victim lookups match
++ * only entries without TLB_NOTDIRTY/TLB_FORCE_SLOW (before 8b139c42e7).
++ * Both are A/B knobs for macOS measurements.
++ */
++static int tlb_leaf_evict_on = -1;
++static inline bool tlb_leaf_evict(void)
++{
++    if (unlikely(tlb_leaf_evict_on < 0)) {
++        const char *e = getenv("QEMU_TLB_LEAF_EVICT");
++        tlb_leaf_evict_on = e ? atoi(e) != 0 : 1;
++    }
++    return tlb_leaf_evict_on;
++}
++static uint64_t tlb_victim_ign = (uint64_t)-1;
++static inline uint64_t tlb_victim_ignore_mask(void)
++{
++    if (unlikely(tlb_victim_ign == (uint64_t)-1)) {
++        const char *e = getenv("QEMU_TLB_VICTIM_FLAGS");
++        tlb_victim_ign = e && atoi(e) == 0 ? 0 : (uint64_t)(TLB_NOTDIRTY | TLB_FORCE_SLOW);
++    }
++    return tlb_victim_ign;
++}
++
+ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+ {
+     desc->n_used_entries = 0;
+@@ -2448,7 +2475,8 @@ static bool tlb_set_leaf_ram(CPUState *cpu, int mmu_idx, vaddr addr,
+     int asidx, prot = full->prot;
+     unsigned int read_flags = full->tlb_fill_flags;
+     TlbLeafRam r;
+-    vaddr leaf, vbase;
++    vaddr leaf, vbase, me = addr & TARGET_PAGE_MASK;
++    bool evict = tlb_leaf_evict();
+     hwaddr pbase;
+ 
+     if (lg <= TARGET_PAGE_BITS || lg > TLBFIX_SMALL_MAX || !(tlb_fix() & 2)) {
+@@ -2482,6 +2510,9 @@ static bool tlb_set_leaf_ram(CPUState *cpu, int mmu_idx, vaddr addr,
+         uintptr_t addend = r.host + xlat;
+         unsigned int index;
+ 
++        if (!evict && v != me && !tlb_entry_is_empty(te)) {
++            continue;
++        }
+         TLBSTAT(tlbstat_fill[mmu_idx & 15]);
+         assert(!(iotlb & ~TARGET_PAGE_MASK));
+         wf = rf;
+@@ -2972,7 +3003,7 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+ {
+     CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
+     uint64_t t0 = tlbprof_t();
+-    uint64_t m = 0;
++    uint64_t m = 0, ign = ~tlb_victim_ignore_mask();
+     bool r;
+ 
+     assert_cpu_is_self(cpu);
+@@ -2991,7 +3022,7 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+     for (size_t vidx = 0; vidx < CPU_VTLB_SIZE; ++vidx) {
+         uint64_t cmp = tlb_read_idx(&d->vtable[vidx], access_type);
+ 
+-        m |= (uint64_t)((cmp & ~(uint64_t)(TLB_NOTDIRTY | TLB_FORCE_SLOW)) == page) << vidx;
++        m |= (uint64_t)((cmp & ign) == page) << vidx;
+     }
+     if (m) {
+         size_t vidx = ctz64(m);
+-- 
+2.56.1
+

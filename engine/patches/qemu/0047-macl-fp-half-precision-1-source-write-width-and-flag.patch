@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:30:33 +0000
+Subject: [PATCH 047/225] macl fp: half-precision 1-source write width and
+ flag/AH-exact sign operations
+
+- FABS/FNEG (and FMOV_s) on h write the 16-bit lane per write_fp_hreg_merging
+  (FPCR.NEP merges, so bits 31:16 of the low word are preserved, not cleared).
+- FABS/FNEG inline sign arithmetic declares macl_flags_clobber so lazy NZCV from a
+  preceding integer instruction survives them.
+- AH=1 negation flips the sign bit of the original value (was xoring the absolute
+  value, a no-op), fixing FNMADD/FMSUB/FNEG with FPCR.AH.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 0067c1f..8623ec8 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -235,16 +235,17 @@ static void fp_neg_rax(MaclCtx *c, int sz)
+         x_alu_rr(c, XA_XOR, w, HR_RAX, HR_RCX);
+         return;
+     }
+-    x_mov_rr(c, w, HR_RDX, HR_RAX);
++    x_mov_rr(c, w, HR_RDX, HR_RAX);            /* rdx = s */
+     x_btr(c, w, HR_RAX, w ? 63 : sz == FS_S ? 31 : 15);
+     x_mov_ri(c, HR_RCX, f_inf(sz));
+     x_alu_rr(c, XA_CMP, w, HR_RAX, HR_RCX);
+     int j = x_jcc(c, XC_A);
+     x_mov_ri(c, HR_RCX, sign);
+-    x_alu_rr(c, XA_XOR, w, HR_RAX, HR_RCX);
++    x_alu_rr(c, XA_XOR, w, HR_RDX, HR_RCX);    /* rdx = s ^ sign */
++    x_mov_rr(c, w, HR_RAX, HR_RDX);
+     int j2 = x_jmp(c);
+     x_patch_here(c, j);
+-    x_mov_rr(c, w, HR_RAX, HR_RDX);
++    x_mov_rr(c, w, HR_RAX, HR_RDX);            /* NaN: unchanged */
+     x_patch_here(c, j2);
+ }
+ 
+@@ -556,14 +557,14 @@ static bool tr_fp1(MaclCtx *c)
+         if (sz < 0 || !fp16_ok(c, sz)) {
+             return false;
+         }
++        macl_flags_clobber(c);      /* the sign-bit arithmetic below trashes EFLAGS */
+         v_ld(c, sz, rn, HR_RAX);
+         if (op6 == 0x01) {
+             fp_abs_rax(c, sz);
+         } else {
+             fp_neg_rax(c, sz);
+         }
+-        /* do_fp1_scalar_int merging: h writes 4 bytes (write_fp_sreg_merging) */
+-        fp_put(c, rd, rd, sz == FS_H ? 4 : fs_bytes(sz), HR_RAX);
++        fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
+         return true;
+     case 0x03:  /* FSQRT_s */
+         if (sz < 0 || !fp16_ok(c, sz)) {
+-- 
+2.56.1
+

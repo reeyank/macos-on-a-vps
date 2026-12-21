@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:35:44 +0000
+Subject: [PATCH 167/225] tb-jmp-cache: hoist the clear statistics out of the
+ per-entry loops
+
+The clear_one / clear_range / exact page clear loops tested the stats global
+on every region and every entry they emptied.  Take the count once per region
+and add it at the end when the stats are on; the loops themselves are then
+free of stats branches.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c       | 11 ++++++++---
+ accel/tcg/tb-jmp-cache.h | 33 +++++++++++++++++++++------------
+ 2 files changed, 29 insertions(+), 15 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 4585de6..2c3c81d 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -242,8 +242,10 @@ static void tb_jmp_cache_clear_page_exact(CPUJumpCache *jc, vaddr page)
+     uint32_t i0 = tb_jmp_cache_page_index(jc, page);
+     uint32_t end0 = i0 + tb_jmp_cache_page_size(jc);
+     int r0 = i0 >> jc->region_shift, r1 = (end0 - 1) >> jc->region_shift;
++    bool on = unlikely(macl_jcstat_on);
++    uint32_t entries = 0;
+ 
+-    if (unlikely(macl_jcstat_on)) {
++    if (on) {
+         macl_jcstat[4]++;
+     }
+     for (int r = r0; r <= r1; r++) {
+@@ -257,12 +259,15 @@ static void tb_jmp_cache_clear_page_exact(CPUJumpCache *jc, vaddr page)
+         for (uint32_t k = lo; k < hi; k++) {
+             if ((qatomic_read(&jc->array[k].pc) & TARGET_PAGE_MASK) == page) {
+                 qatomic_set(&jc->array[k].tb, NULL);
+-                if (unlikely(macl_jcstat_on)) {
+-                    macl_jcstat[5]++;
++                if (on) {
++                    entries++;
+                 }
+             }
+         }
+     }
++    if (on) {
++        macl_jcstat[5] += entries;
++    }
+ }
+ 
+ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index a35d81c..2554c4c 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -138,46 +138,55 @@ extern uint64_t macl_jcstat[12];    /* see cpu-exec.c macl_dstats_print */
+ 
+ static inline void tb_jmp_cache_clear_one(CPUJumpCache *jc)
+ {
+-    if (unlikely(macl_jcstat_on)) {
++    bool on = unlikely(macl_jcstat_on);
++    uint32_t regions = 0, entries = 0;
++
++    if (on) {
+         macl_jcstat[0]++;
+     }
+     TB_JMP_CACHE_FOREACH_DIRTY(jc, true, i0, n) {
+-        if (unlikely(macl_jcstat_on)) {
+-            macl_jcstat[2]++;
++        if (on) {
++            regions++;
++            entries += i0 < jc->size ? MIN(n, jc->size - i0) : 0;
+         }
+         for (uint32_t i = i0; i < i0 + n && i < jc->size; i++) {
+             qatomic_set(&jc->array[i].tb, NULL);
+-            if (unlikely(macl_jcstat_on)) {
+-                macl_jcstat[3]++;
+-            }
+         }
+     }
++    if (on) {
++        macl_jcstat[2] += regions;
++        macl_jcstat[3] += entries;
++    }
+ }
+ 
+ /* Empty entries [i0, i0 + n), skipping regions nothing was filled into since their last clear. */
+ static inline void tb_jmp_cache_clear_range(CPUJumpCache *jc, uint32_t i0, uint32_t n)
+ {
+     uint32_t step = 1u << jc->region_shift;
++    bool on = unlikely(macl_jcstat_on);
++    uint32_t regions = 0, entries = 0;
+ 
+-    if (unlikely(macl_jcstat_on)) {
++    if (on) {
+         macl_jcstat[1]++;
+     }
+     for (uint32_t i = i0; i < i0 + n; ) {
+         uint32_t r = i >> jc->region_shift, end = MIN((r + 1) * step, i0 + n);
+ 
+         if (qatomic_read(&jc->dirty[r / 64]) & (1ull << (r % 64))) {
+-            if (unlikely(macl_jcstat_on)) {
+-                macl_jcstat[2]++;
++            if (on) {
++                regions++;
++                entries += end - i;
+             }
+             for (; i < end; i++) {
+                 qatomic_set(&jc->array[i].tb, NULL);
+-                if (unlikely(macl_jcstat_on)) {
+-                    macl_jcstat[3]++;
+-                }
+             }
+         }
+         i = end;
+     }
++    if (on) {
++        macl_jcstat[2] += regions;
++        macl_jcstat[3] += entries;
++    }
+ }
+ 
+ /* Clear @jc, and its kernel cache if that is @jc's own. */
+-- 
+2.56.1
+

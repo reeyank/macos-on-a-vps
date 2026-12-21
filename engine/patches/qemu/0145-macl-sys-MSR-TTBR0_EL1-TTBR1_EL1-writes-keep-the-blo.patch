@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:54:23 +0000
+Subject: [PATCH 145/225] macl sys: MSR TTBR0_EL1/TTBR1_EL1 writes keep the
+ block going
+
+The TTBR writes went through the generic sysreg path and ended the block
+(exit_to_loop) after the writefn.  On a context switch that is the
+hottest kernel sysreg write: MSR TTBR0_EL1 was ~41K of the kernel
+null-exits in a Linux exec loop (594K -> 373K after this change) and
+~1.8M in a macOS workload.
+
+The writefn (vmsa_ttbr_write: ASID bank swap or flush) and the hflags
+rebuild run inline through macl_ttbr_write, without the BQL, exactly as
+set_cp_reg64 + rebuild_hflags_a64 would.  TTBR does not change the flags
+a TB was translated under, and the inline TLB probe reloads its fast
+table and mask on every access, so the rest of the block stays valid.
+Linux guest exec/sys unchanged (interleaved 10 rounds, min 0.477/0.473
+and 0.1807/0.1801 s, box loaded).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 44 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index a96a26b..8607230 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -461,6 +461,25 @@ static uint64_t macl_cnt_read(CPUARMState *env, const void *ri_p, uint32_t key,
+     return ri->readfn(env, ri);
+ }
+ 
++/*
++ * Inline write to TTBR0_EL1/TTBR1_EL1: the runtime access check, then the writefn (whose ASID
++ * change swaps the TLB bank in vmsa_ttbr_write, or flushes) and the hflags rebuild, exactly as
++ * the generic path's set_cp_reg64 + rebuild_hflags_a64 do.  Returns to let the block go on:
++ * TTBR does not change the flags a TB was translated under, and the inline TLB probe reloads
++ * its fast table and mask on every access.
++ */
++static void macl_ttbr_write(CPUARMState *env, const void *ri_p, uint32_t key,
++                            uint32_t syndrome, uint64_t val, uint32_t el)
++{
++    const ARMCPRegInfo *ri = ri_p;
++
++    if (key) {
++        macl_cp_access(env, ri, key, syndrome, 0);
++    }
++    HELPER(set_cp_reg64)(env, ri, val);
++    HELPER(rebuild_hflags_a64)(env, el);
++}
++
+ /* read: plain 64-bit field load into guest rt */
+ static void emit_field_read(MaclCtx *c, int rt, int32_t off)
+ {
+@@ -877,6 +896,31 @@ static bool tr_sysreg(MaclCtx *c)
+         return true;
+     }
+ 
++    /*
++     * TTBR0_EL1/TTBR1_EL1 writes (MSR TTBR0_EL1 every context switch: ~41K block exits in a
++     * Linux exec loop, ~1.8M in a macOS workload).  Inline the writefn and keep the block
++     * going, as for the plain-field writes above.
++     */
++    if (!isread && op0 == 3 && op1 == 0 && crn == 2 && crm == 0 && (op2 == 0 || op2 == 1) &&
++        ri->writefn && !(ri->type & (ARM_CP_IO | ARM_CP_CONST | ARM_CP_FPU | ARM_CP_SVE |
++                                      ARM_CP_FPMR | ARM_CP_SME | ARM_CP_SPECIAL_MASK))) {
++        macl_slow_begin(c);
++        set_pc(c, c->pc);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_mov_ri(c, HR_RSI, (uintptr_t)ri);
++        x_mov_ri(c, HR_RDX, need_helper ? key : 0);
++        x_mov_ri(c, HR_RCX, need_helper ? syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, 0) : 0);
++        if (rt == 31) {
++            x_mov_ri(c, HR_R8, 0);
++        } else {
++            macl_arg_gpr(c, HR_R8, rt);
++        }
++        x_mov_ri(c, HR_R9, c->dc.current_el);
++        x_call_abs(c, macl_ttbr_write);
++        macl_slow_end(c, -1);
++        return true;
++    }
++
+     /* ---- generic path ---- */
+     exit_tb = (ri->type & ARM_CP_IO) ||
+               (isread ? false : !(ri->type & (ARM_CP_CONST | ARM_CP_SUPPRESS_TB_END)));
+-- 
+2.56.1
+

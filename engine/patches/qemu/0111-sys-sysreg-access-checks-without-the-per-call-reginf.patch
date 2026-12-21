@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:31:50 +0000
+Subject: [PATCH 111/225] sys: sysreg access checks without the per-call
+ reginfo hash lookup; inline plain-field MRS
+
+HELPER(access_check_cp_reg) looks the register up by key in the cp_regs
+GHashTable on every call (g_hash_table_lookup + g_direct_hash were ~4%
+of a syscall loop).  macl_cp_access runs the translating vCPU's ri
+accessfn directly (ARMCPRegInfo holds no per-vCPU data) and decides the
+common case (AArch64, CP_ACCESS_OK, no active fine-grained trap) itself;
+any other outcome falls back to the TCG helper, which re-runs the
+side-effect-free accessfn and raises the exact exception.
+
+MRS of a plain env field (no readfn, not IO/CONST) is now an inline
+64-bit load after that check, as TCG's handle_sys emits, instead of a
+macl_sys_exec call (ELR/SPSR/ESR/FAR/... on every exception entry).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 48 ++++++++++++++++++++++++++++-------
+ 1 file changed, 39 insertions(+), 9 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 663fbb1..0ba5e18 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -364,6 +364,25 @@ static bool tr_pstate(MaclCtx *c)
+  * are mirrored in tr_sysreg; this function performs the runtime steps in C for the forms that
+  * are not worth an inline fast path.  Returns the value read (0 for writes).
+  */
++/*
++ * access_check_cp_reg without its per-call hash lookup of the register.  ri is the translating
++ * vCPU's copy; ARMCPRegInfo carries no per-vCPU data (all state is in env), so its accessfn may
++ * run on it directly.  Only the common outcome (AArch64, access allowed, no fine-grained
++ * trap in play) is decided here; everything else goes through TCG's helper unchanged, which
++ * re-runs the (side-effect free) accessfn and raises the exact exception.  Returns NULL or
++ * the executing vCPU's ri (as the TCG helper does).
++ */
++static const void *macl_cp_access(CPUARMState *env, const ARMCPRegInfo *ri, uint32_t key,
++                                  uint32_t syndrome, uint32_t isread)
++{
++    if (is_a64(env) &&
++        (!ri->fgt || ((ri->access & ~PL3_RW) && !arm_fgt_active(env, arm_current_el(env)))) &&
++        (!ri->accessfn || ri->accessfn(env, ri, isread) == CP_ACCESS_OK)) {
++        return NULL;
++    }
++    return HELPER(access_check_cp_reg)(env, key, syndrome, isread);
++}
++
+ static uint64_t macl_sys_exec(CPUARMState *env, uint32_t insn, uint32_t el,
+                               const void *ri_p, uint64_t val, uint32_t check)
+ {
+@@ -378,7 +397,7 @@ static uint64_t macl_sys_exec(CPUARMState *env, uint32_t insn, uint32_t el,
+     uint64_t res = 0;
+ 
+     if (check) {
+-        tcg_ri = HELPER(access_check_cp_reg)(env, key, syndrome, isread);
++        tcg_ri = macl_cp_access(env, ri, key, syndrome, isread);
+     }
+     if (isread) {
+         if (ri->type & ARM_CP_CONST) {
+@@ -574,15 +593,17 @@ static bool sysreg_undef(MaclCtx *c, bool isread, int op0, int op1, int op2,
+ }
+ 
+ /* runtime accessfn / fine-grained-trap check for a sysreg: access_check_cp_reg(env, key, syn, isread) */
+-static void emit_cp_access_check(MaclCtx *c, uint32_t key, uint32_t syn, bool isread)
++static void emit_cp_access_check(MaclCtx *c, const ARMCPRegInfo *ri, uint32_t key, uint32_t syn,
++                                 bool isread)
+ {
+     macl_slow_begin(c);
+     set_pc(c, c->pc);
+     x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-    x_mov_ri(c, HR_RSI, key);
+-    x_mov_ri(c, HR_RDX, syn);
+-    x_mov_ri(c, HR_RCX, isread ? 1 : 0);
+-    x_call_abs(c, HELPER(access_check_cp_reg));
++    x_mov_ri(c, HR_RSI, (uintptr_t)ri);
++    x_mov_ri(c, HR_RDX, key);
++    x_mov_ri(c, HR_RCX, syn);
++    x_mov_ri(c, HR_R8, isread ? 1 : 0);
++    x_call_abs(c, macl_cp_access);
+     macl_slow_end(c, -1);
+ }
+ 
+@@ -658,7 +679,7 @@ static bool tr_sysreg(MaclCtx *c)
+         break;
+     case ARM_CP_NOP:
+         if (need_helper) {
+-            emit_cp_access_check(c, key, syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread), isread);
++            emit_cp_access_check(c, ri, key, syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread), isread);
+         }
+         return true;
+     case ARM_CP_NZCV:
+@@ -684,7 +705,7 @@ static bool tr_sysreg(MaclCtx *c)
+         macl_slow_begin(c);
+         set_pc(c, c->pc);
+         if (need_helper) {
+-            emit_cp_access_check(c, key, syn, isread);
++            emit_cp_access_check(c, ri, key, syn, isread);
+         }
+         if (rt == 31) {
+             x_mov_ri(c, HR_RSI, 0);
+@@ -779,10 +800,19 @@ static bool tr_sysreg(MaclCtx *c)
+         return true;
+     }
+ 
++    /* plain field read (TCG: tcg_gen_ld_i64 from fieldoffset), after the runtime access check */
++    if (isread && ri->fieldoffset && !ri->readfn && !(ri->type & (ARM_CP_IO | ARM_CP_CONST))) {
++        if (need_helper) {
++            emit_cp_access_check(c, ri, key, syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread),
++                                 isread);
++        }
++        emit_field_read(c, rt, (int32_t)ri->fieldoffset);
++        return true;
++    }
+     /* plain field: inline load/store after the runtime access check, no block end */
+     if (!isread && sysreg_write_continues(ri)) {
+         if (need_helper) {
+-            emit_cp_access_check(c, key, syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread),
++            emit_cp_access_check(c, ri, key, syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread),
+                                  isread);
+         }
+         emit_field_write(c, rt, (int32_t)ri->fieldoffset);
+-- 
+2.56.1
+

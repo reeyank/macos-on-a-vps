@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:11:32 +0000
+Subject: [PATCH 024/225] core: per-insn data-abort syndrome (MaclCtx.syn) into
+ insn_start word 2
+
+The ldst seam sets c->syn exactly as translate-a64.c's disas_set_insn_syndrome
+so ESR_ELx.ISS on a data abort is identical to TCG.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c | 4 +++-
+ target/arm/tcg/macl/macl.h      | 1 +
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 4024ffd..95cdc09 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -484,6 +484,7 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+             c->insn = ldl_le_p(c->code + n * 4);
+             c->pinned = 0;
+             c->fl_live_after = live_after[n];
++            c->syn = 0;
+             if (!tr_insn(c)) {
+                 c->st = save;
+                 c->p = p0;
+@@ -500,7 +501,8 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+             }
+             tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 0] = c->pc;
+             tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 1] = 0;
+-            tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 2] = 0;
++            tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 2] =
++                (c->syn & ARM_INSN_START_WORD2_MASK) >> ARM_INSN_START_WORD2_SHIFT;
+             tcg_ctx->gen_insn_end_off[n] = c->p - c->buf;
+             if (c->ended) {
+                 n++;
+diff --git a/target/arm/tcg/macl/macl.h b/target/arm/tcg/macl/macl.h
+index ef33d43..1d342f1 100644
+--- a/target/arm/tcg/macl/macl.h
++++ b/target/arm/tcg/macl/macl.h
+@@ -58,6 +58,7 @@ typedef struct MaclCtx {
+     bool fl_live_after;    /* guest NZCV is read after this instruction before being overwritten */
+     bool ended;            /* an exit was emitted; the block is complete */
+     uint8_t goto_used;     /* goto_tb slots consumed */
++    uint32_t syn;          /* data-abort syndrome for this insn (as disas_set_insn_syndrome), 0 = none */
+ } MaclCtx;
+ 
+ #include "macl-x86.h"
+-- 
+2.56.1
+

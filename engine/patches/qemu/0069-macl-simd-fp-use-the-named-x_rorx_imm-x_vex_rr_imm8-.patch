@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:02:01 +0000
+Subject: [PATCH 069/225] macl simd-fp: use the named x_rorx_imm /
+ x_vex_rr_imm8 encoder helpers
+
+Pure refactor for the tier2 recorder (tier2 track): SM3SS1's two rorx emissions and the
+vcmpunordps/pd imm8 in emit_vfp_fast now go through the named helpers in macl-x86.h.
+No emitted byte changes; bench KATs and the simd-fp differential are unchanged.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index 0ee7869..040a03b 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -605,10 +605,10 @@ static bool trans_SM3SS1(DisasContext *s, arg_SM3SS1 *a)
+         x_ld(c, 0, HR_RDX, HR_ENV, MOFF_V(a->rm) + 12);
+         x_ld(c, 0, HR_RCX, HR_ENV, MOFF_V(a->ra) + 12);
+         /* rorx eax, eax, 20 (flag-neutral) */
+-        x_vex_rr(c, 3, 3, 0, 0, 0xf0, HR_RAX, 0, HR_RAX); x_e8(c, 20);
++        x_rorx_imm(c, 0, HR_RAX, HR_RAX, 20);
+         x_leax(c, 0, HR_RAX, HR_RAX, HR_RDX, 0, 0);
+         x_leax(c, 0, HR_RAX, HR_RAX, HR_RCX, 0, 0);
+-        x_vex_rr(c, 3, 3, 0, 0, 0xf0, HR_RAX, 0, HR_RAX); x_e8(c, 25);
++        x_rorx_imm(c, 0, HR_RAX, HR_RAX, 25);
+         vec_clear_from(c, a->rd, 0);
+         x_st(c, 0, HR_RAX, HR_ENV, MOFF_V(a->rd) + 12);
+     }
+@@ -2081,8 +2081,7 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+     x_mxcsr(c, 3, HR_RSP, -12);                     /* stmxcsr [rsp-12] */
+ 
+     /* any NaN lane in the result, or any exception flag other than inexact? */
+-    x_vex_rr(c, dbl, 1, 0, 0, 0xc2, 3, 2, 2);
+-    x_e8(c, 3);                                     /* vcmpunordps/pd xmm3, xmm2, xmm2 */
++    x_vex_rr_imm8(c, 1, 1, dbl, 0, 0xc2, 3, 2, 2, 3);   /* vcmpunordps/pd xmm3, xmm2, xmm2 */
+     x_vex_rr(c, dbl, 1, 0, 0, 0x50, HR_RAX, 0, 3);  /* vmovmskps/pd eax, xmm3 */
+     x_shift_ri(c, XS_SHL, 0, HR_RAX, 8);            /* NaN lane bits out of the flag field */
+     x_ld(c, 0, HR_RCX, HR_RSP, -12);
+-- 
+2.56.1
+

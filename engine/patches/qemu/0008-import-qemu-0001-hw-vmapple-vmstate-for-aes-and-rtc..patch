@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:36:37 +0000
+Subject: [PATCH 008/225] import:
+ qemu-0001-hw-vmapple-vmstate-for-aes-and-rtc.patch
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ hw/vmapple/aes.c | 70 ++++++++++++++++++++++++++++++++++++++++++++++++
+ hw/vmapple/rtc.c | 19 +++++++++++++
+ 2 files changed, 89 insertions(+)
+
+diff --git a/hw/vmapple/aes.c b/hw/vmapple/aes.c
+index 92c4a1a..387df6d 100644
+--- a/hw/vmapple/aes.c
++++ b/hw/vmapple/aes.c
+@@ -134,6 +134,7 @@ struct AESState {
+     IV iv[4];
+     bool is_encrypt;
+     QCryptoCipherMode block_mode;
++    uint32_t block_mode_saved;
+ };
+ 
+ static void aes_update_irq(AESState *s)
+@@ -611,12 +612,81 @@ static void aes_realize(DeviceState *dev, Error **errp)
+     }
+ }
+ 
++static int aes_pre_save(void *opaque)
++{
++    AESState *s = opaque;
++
++    s->block_mode_saved = s->block_mode;
++    return 0;
++}
++
++static int aes_post_load(void *opaque, int version_id)
++{
++    AESState *s = opaque;
++
++    if (s->fifo_idx > MAX_FIFO_SIZE) {
++        return -EINVAL;
++    }
++    if (s->key[0].key_len > sizeof(s->key[0].key) ||
++        s->key[1].key_len > sizeof(s->key[1].key)) {
++        return -EINVAL;
++    }
++    s->block_mode = s->block_mode_saved;
++    aes_update_irq(s);
++    return 0;
++}
++
++static const VMStateDescription vmstate_aes_key = {
++    .name = "apple-aes/key",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(key_len, Key),
++        VMSTATE_UINT8_ARRAY(key, Key, 32),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const VMStateDescription vmstate_aes_iv = {
++    .name = "apple-aes/iv",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(iv, IV, 4),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const VMStateDescription vmstate_aes = {
++    .name = TYPE_APPLE_AES,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .pre_save = aes_pre_save,
++    .post_load = aes_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(status, AESState),
++        VMSTATE_UINT32(q_status, AESState),
++        VMSTATE_UINT32(irq_status, AESState),
++        VMSTATE_UINT32(irq_enable, AESState),
++        VMSTATE_UINT32(watermark, AESState),
++        VMSTATE_UINT32(flag_info, AESState),
++        VMSTATE_UINT32_ARRAY(fifo, AESState, MAX_FIFO_SIZE),
++        VMSTATE_UINT32(fifo_idx, AESState),
++        VMSTATE_STRUCT_ARRAY(key, AESState, 2, 1, vmstate_aes_key, Key),
++        VMSTATE_STRUCT_ARRAY(iv, AESState, 4, 1, vmstate_aes_iv, IV),
++        VMSTATE_BOOL(is_encrypt, AESState),
++        VMSTATE_UINT32(block_mode_saved, AESState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ static void aes_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     ResettableClass *rc = RESETTABLE_CLASS(klass);
+ 
+     dc->realize = aes_realize;
++    dc->vmsd = &vmstate_aes;
+     rc->phases.hold = aes_reset;
+ }
+ 
+diff --git a/hw/vmapple/rtc.c b/hw/vmapple/rtc.c
+index 0a4f880..b91701f 100644
+--- a/hw/vmapple/rtc.c
++++ b/hw/vmapple/rtc.c
+@@ -44,6 +44,7 @@
+ #include "qemu/timer.h"
+ #include "system/rtc.h"
+ #include "system/system.h"
++#include "migration/vmstate.h"
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(VMAppleRTCState, VMAPPLE_RTC)
+ 
+@@ -171,12 +172,30 @@ static void vmapple_rtc_init(Object *obj)
+         qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND;
+ }
+ 
++/*
++ * tick_offset is kept as is: the counter then reads the restoring host's
++ * rtc_clock plus the guest's offset, so a guest resumed later or elsewhere
++ * reads the wall time of that moment, as after a sleep.
++ */
++static const VMStateDescription vmstate_vmapple_rtc = {
++    .name = "vmapple-rtc",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_INT64(tick_offset, VMAppleRTCState),
++        VMSTATE_UINT64(ctrl, VMAppleRTCState),
++        VMSTATE_UINT64(int_en, VMAppleRTCState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
+ static void vmapple_rtc_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     ResettableClass *rc = RESETTABLE_CLASS(klass);
+ 
+     dc->desc = "VMApple RTC";
++    dc->vmsd = &vmstate_vmapple_rtc;
+     rc->phases.hold = vmapple_rtc_reset;
+ }
+ 
+-- 
+2.56.1
+

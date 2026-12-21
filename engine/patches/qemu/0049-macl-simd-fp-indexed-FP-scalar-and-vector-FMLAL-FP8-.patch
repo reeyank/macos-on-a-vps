@@ -1,0 +1,547 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:24:39 +0000
+Subject: [PATCH 049/225] macl simd-fp: indexed FP (scalar and vector),
+ FMLAL/FP8/BF16 dot and multiply-add, FCADD/FCMLA, scalar pairwise and
+ across-lanes reductions
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 509 ++++++++++++++++++++++++++----
+ 1 file changed, 453 insertions(+), 56 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index 28408ea..2b51243 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -1256,6 +1256,414 @@ TRANS_FEAT(FCVTZU_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_ZERO, a->sf ? MO
+ TRANS_FEAT(FCVTAS_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_TIEAWAY, a->sf ? MO_64 : MO_32, true)
+ TRANS_FEAT(FCVTAU_g_simd, aa64_fprcvt, do_fcvt_f, a, FPROUNDING_TIEAWAY, a->sf ? MO_64 : MO_32, false)
+ 
++/* ------------------------------------------------------------ indexed, pairwise, across lanes */
++
++/* rt_fp3s variants: n = Vn[0], m = Vm[idx] (MISC 8, idx in SHIFT) or the pair Vn[0], Vn[1] (MISC 16) */
++static void rt_fp3x(CPUARMState *env, uint64_t pk, RtFn2 *fn)
++{
++    float_status *st = rt_fpst(env, pk);
++    int esz = U_ESZ(pk), misc = U_MISC(pk);
++    uint64_t n = rt_get(env, U_RN(pk), 0, esz);
++    uint64_t m = misc & 16 ? rt_get(env, U_RN(pk), 1, esz) : rt_get(env, U_RM(pk), U_SHIFT(pk), esz);
++    uint64_t r = fn(n, m, st);
++
++    if (esz != MO_64) {
++        r = (uint32_t)r;
++    }
++    if (misc & 16) {
++        rt_write_fp(env, U_RD(pk), esz, r, U_VL(pk));
++    } else {
++        rt_write_fp_merging(env, U_RD(pk), U_MRG(pk), esz, r, U_NEP(pk), U_VL(pk));
++    }
++}
++
++typedef uint64_t RtFn3(uint64_t, uint64_t, uint64_t, void *);
++
++/* do_fmla_scalar_idx: rd = muladd(neg? -rn : rn, rm[idx], rd); MISC 1 = neg, MISC 2 = FPCR.AH */
++static void rt_fmla_si(CPUARMState *env, uint64_t pk, RtFn3 *fn)
++{
++    float_status *st = rt_fpst(env, pk);
++    int esz = U_ESZ(pk), misc = U_MISC(pk);
++    int bits = 8 << esz;
++    uint64_t sign = 1ull << (bits - 1), mag = sign - 1;
++    uint64_t inf = esz == MO_64 ? 0x7ff0000000000000ull : esz == MO_32 ? 0x7f800000 : 0x7c00;
++    uint64_t t0 = rt_get(env, U_RD(pk), 0, esz);
++    uint64_t t1 = rt_get(env, U_RN(pk), 0, esz);
++    uint64_t t2 = rt_get(env, U_RM(pk), U_SHIFT(pk), esz);
++    uint64_t r;
++
++    if (misc & 1) {
++        /* gen_vfp_maybe_ah_neg*: with FPCR.AH a NaN keeps its sign */
++        if (!(misc & 2) || (t1 & mag) <= inf) {
++            t1 ^= sign;
++        }
++        if (esz != MO_64) {
++            t1 = (uint32_t)t1;
++        }
++    }
++    r = fn(t1, t2, t0, st);
++    if (esz != MO_64) {
++        r = (uint32_t)r;
++    }
++    rt_write_fp_merging(env, U_RD(pk), U_RD(pk), esz, r, U_NEP(pk), U_VL(pk));
++}
++
++static uint64_t rt_reduce(CPUARMState *env, int rn, MemOp esz, int ebase, int ecount,
++                          float_status *st, RtFn2 *fn)
++{
++    if (ecount == 1) {
++        return rt_get(env, rn, ebase, esz);
++    } else {
++        int half = ecount >> 1;
++        uint64_t hi = rt_reduce(env, rn, esz, ebase + half, half, st, fn);
++        uint64_t lo = rt_reduce(env, rn, esz, ebase, half, st, fn);
++        return (uint32_t)fn(lo, hi, st);
++    }
++}
++
++static void rt_fp_reduction(CPUARMState *env, uint64_t pk, RtFn2 *fn)
++{
++    int esz = U_ESZ(pk);
++    uint64_t r = rt_reduce(env, U_RN(pk), esz, 0, (U_Q(pk) ? 16 : 8) >> esz, rt_fpst(env, pk), fn);
++    rt_write_fp(env, U_RD(pk), MO_32, r, U_VL(pk));
++}
++
++static const FPScalar f_scalar_fadd = { HELPER(vfp_addh), HELPER(vfp_adds), HELPER(vfp_addd) };
++static const FPScalar f_scalar_fmul = { HELPER(vfp_mulh), HELPER(vfp_muls), HELPER(vfp_muld) };
++static const FPScalar f_scalar_fmax = { HELPER(vfp_maxh), HELPER(vfp_maxs), HELPER(vfp_maxd) };
++static const FPScalar f_scalar_fmax_ah = {
++    HELPER(vfp_ah_maxh), HELPER(vfp_ah_maxs), HELPER(vfp_ah_maxd),
++};
++static const FPScalar f_scalar_fmin = { HELPER(vfp_minh), HELPER(vfp_mins), HELPER(vfp_mind) };
++static const FPScalar f_scalar_fmin_ah = {
++    HELPER(vfp_ah_minh), HELPER(vfp_ah_mins), HELPER(vfp_ah_mind),
++};
++static const FPScalar f_scalar_fmaxnm = {
++    HELPER(vfp_maxnumh), HELPER(vfp_maxnums), HELPER(vfp_maxnumd),
++};
++static const FPScalar f_scalar_fminnm = {
++    HELPER(vfp_minnumh), HELPER(vfp_minnums), HELPER(vfp_minnumd),
++};
++
++static bool do_fp3_scalar_idx(DisasContext *s, arg_rrx_e *a, const FPScalar *f)
++{
++    if (a->esz == MO_16 && !dc_isar_feature(aa64_fp16, s)) {
++        return false;
++    }
++    if (fp_access_check(s)) {
++        emit_rt(mc(s), rt_fp3x, PK_RD(a->rd) | PK_RN(a->rn) | PK_RM(a->rm) | PK_MRG(a->rn) |
++                PK_ESZ(a->esz) | PK_NEP(s->fpcr_nep) |
++                PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64) | PK_SHIFT(a->idx) | PK_MISC(8),
++                fps_fn(f, a->esz));
++    }
++    return true;
++}
++
++TRANS(FMUL_si, do_fp3_scalar_idx, a, &f_scalar_fmul)
++TRANS(FMULX_si, do_fp3_scalar_idx, a, &f_scalar_fmulx)
++
++static bool do_fmla_scalar_idx(DisasContext *s, arg_rrx_e *a, bool neg)
++{
++    static const FPScalar f = {
++        HELPER(advsimd_muladdh), HELPER(vfp_muladds), HELPER(vfp_muladdd),
++    };
++    if (a->esz == MO_16 && !dc_isar_feature(aa64_fp16, s)) {
++        return false;
++    }
++    if (fp_access_check(s)) {
++        emit_rt(mc(s), rt_fmla_si, PK_RD(a->rd) | PK_RN(a->rn) | PK_RM(a->rm) | PK_ESZ(a->esz) |
++                PK_NEP(s->fpcr_nep) | PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64) |
++                PK_SHIFT(a->idx) | PK_MISC(neg | s->fpcr_ah << 1), fps_fn(&f, a->esz));
++    }
++    return true;
++}
++
++TRANS(FMLA_si, do_fmla_scalar_idx, a, false)
++TRANS(FMLS_si, do_fmla_scalar_idx, a, true)
++
++static bool do_fp3_vector_idx(DisasContext *s, arg_qrrx_e *a, MFn * const fns[3])
++{
++    MemOp esz = a->esz;
++    int check = fp_access_check_vector_hsd(s, a->q, esz);
++
++    if (check <= 0) {
++        return check == 0;
++    }
++    gen_gvec_op3_fpst(s, a->q, a->rd, a->rn, a->rm, esz == MO_16 ? FPST_A64_F16 : FPST_A64,
++                      a->idx, fns[esz - 1]);
++    return true;
++}
++
++FN3(f_vector_idx_fmul, gvec_fmul_idx_h, gvec_fmul_idx_s, gvec_fmul_idx_d)
++TRANS(FMUL_vi, do_fp3_vector_idx, a, f_vector_idx_fmul)
++FN3(f_vector_idx_fmulx, gvec_fmulx_idx_h, gvec_fmulx_idx_s, gvec_fmulx_idx_d)
++TRANS(FMULX_vi, do_fp3_vector_idx, a, f_vector_idx_fmulx)
++
++static bool do_fmla_vector_idx(DisasContext *s, arg_qrrx_e *a, bool neg)
++{
++    static MFn * const fns[3][3] = {
++        { HELPER(gvec_fmla_idx_h), HELPER(gvec_fmla_idx_s), HELPER(gvec_fmla_idx_d) },
++        { HELPER(gvec_fmls_idx_h), HELPER(gvec_fmls_idx_s), HELPER(gvec_fmls_idx_d) },
++        { HELPER(gvec_ah_fmls_idx_h), HELPER(gvec_ah_fmls_idx_s), HELPER(gvec_ah_fmls_idx_d) },
++    };
++    MemOp esz = a->esz;
++    int check = fp_access_check_vector_hsd(s, a->q, esz);
++
++    if (check <= 0) {
++        return check == 0;
++    }
++    gen_gvec_op4_fpst(s, a->q, a->rd, a->rn, a->rm, a->rd, esz == MO_16 ? FPST_A64_F16 : FPST_A64,
++                      a->idx, fns[neg ? 1 + s->fpcr_ah : 0][esz - 1]);
++    return true;
++}
++
++TRANS(FMLA_vi, do_fmla_vector_idx, a, false)
++TRANS(FMLS_vi, do_fmla_vector_idx, a, true)
++
++static bool do_fmlal(DisasContext *s, arg_qrrr_e *a, bool is_s, bool is_2)
++{
++    if (fp_access_check(s)) {
++        gen_gvec_op3_env(s, a->q ? 16 : 8, a->rd, a->rn, a->rm, (is_2 << 1) | is_s,
++                         HELPER(gvec_fmlal_a64));
++    }
++    return true;
++}
++
++TRANS_FEAT(FMLAL_v, aa64_fhm, do_fmlal, a, false, false)
++TRANS_FEAT(FMLSL_v, aa64_fhm, do_fmlal, a, true, false)
++TRANS_FEAT(FMLAL2_v, aa64_fhm, do_fmlal, a, false, true)
++TRANS_FEAT(FMLSL2_v, aa64_fhm, do_fmlal, a, true, true)
++
++static bool do_fmlal_idx(DisasContext *s, arg_qrrx_e *a, bool is_s, bool is_2)
++{
++    if (fp_access_check(s)) {
++        gen_gvec_op3_env(s, a->q ? 16 : 8, a->rd, a->rn, a->rm, (a->idx << 2) | (is_2 << 1) | is_s,
++                         HELPER(gvec_fmlal_idx_a64));
++    }
++    return true;
++}
++
++TRANS_FEAT(FMLAL_vi, aa64_fhm, do_fmlal_idx, a, false, false)
++TRANS_FEAT(FMLSL_vi, aa64_fhm, do_fmlal_idx, a, true, false)
++TRANS_FEAT(FMLAL2_vi, aa64_fhm, do_fmlal_idx, a, false, true)
++TRANS_FEAT(FMLSL2_vi, aa64_fhm, do_fmlal_idx, a, true, true)
++
++static bool do_fmla_fp8(DisasContext *s, arg_rxx *a, MFn *fn)
++{
++    if (fpmr_access_check(s) && fp_access_check(s)) {
++        gen_gvec_op3_env(s, 16, a->rd, a->rn, a->rm, a->idxn | (a->idxm << 2), fn);
++    }
++    return true;
++}
++
++TRANS_FEAT(FMLAL_hb_v, aa64_f8fma, do_fmla_fp8, a, HELPER(gvec_fmla_hb))
++TRANS_FEAT(FMLAL_hb_vi, aa64_f8fma, do_fmla_fp8, a, HELPER(gvec_fmla_idx_hb))
++TRANS_FEAT(FMLALL_sb_v, aa64_f8fma, do_fmla_fp8, a, HELPER(gvec_fmla_sb))
++TRANS_FEAT(FMLALL_sb_vi, aa64_f8fma, do_fmla_fp8, a, HELPER(gvec_fmla_idx_sb))
++
++static bool do_f8dot(DisasContext *s, arg_qrrr_e *a, MFn *fn)
++{
++    if (fpmr_access_check(s) && fp_access_check(s)) {
++        gen_gvec_op3_env(s, a->q ? 16 : 8, a->rd, a->rn, a->rm, 0, fn);
++    }
++    return true;
++}
++
++TRANS_FEAT(FDOT_sb_v, aa64_f8dp4, do_f8dot, a, HELPER(gvec_fdot_sb))
++TRANS_FEAT(FDOT_hb_v, aa64_f8dp2, do_f8dot, a, HELPER(gvec_fdot_hb))
++TRANS_FEAT(FMMLA_sb, aa64_f8mm8, do_f8dot, a, HELPER(gvec_fmmla_sb))
++TRANS_FEAT(FMMLA_hb, aa64_f8mm4, do_f8dot, a, HELPER(gvec_fmmla_hb))
++
++static bool do_f8dot_idx(DisasContext *s, arg_qrrx_e *a, MFn *fn)
++{
++    if (fpmr_access_check(s) && fp_access_check(s)) {
++        gen_gvec_op3_env(s, a->q ? 16 : 8, a->rd, a->rn, a->rm, a->idx, fn);
++    }
++    return true;
++}
++
++TRANS_FEAT(FDOT_sb_vi, aa64_f8dp4, do_f8dot_idx, a, HELPER(gvec_fdot_idx_sb))
++TRANS_FEAT(FDOT_hb_vi, aa64_f8dp2, do_f8dot_idx, a, HELPER(gvec_fdot_idx_hb))
++
++static bool trans_FCVTN_bh(DisasContext *s, arg_qrrr_e *a)
++{
++    if (!dc_isar_feature(aa64_f8cvt, s)) {
++        return false;
++    }
++    if (fpmr_access_check(s) && fp_access_check(s)) {
++        gen_gvec_op3_env(s, a->q ? 16 : 8, a->rd, a->rn, a->rm, FPST_A64 << 2,
++                         HELPER(gvec_fcvt_bh));
++    }
++    return true;
++}
++
++static bool trans_FCVTN_bs(DisasContext *s, arg_qrrr_e *a)
++{
++    if (!dc_isar_feature(aa64_f8cvt, s)) {
++        return false;
++    }
++    if (fpmr_access_check(s) && fp_access_check(s)) {
++        gen_gvec_op3_env(s, 16, a->rd, a->rn, a->rm, (a->q << 1) | FPST_A64 << 2,
++                         HELPER(advsimd_fcvt_bs));
++    }
++    return true;
++}
++
++static bool do_f8cvt(DisasContext *s, arg_qrr_e *a, MFn *fn, bool issrc2)
++{
++    if (fpmr_access_check(s) && fp_access_check(s)) {
++        int v[] = { a->rd, a->rn };
++        emit_gvec(mc(s), fn, 2, v, PTR_ENV, 16, issrc2 | (a->q << 1) | (FPST_A64 << 2));
++    }
++    return true;
++}
++
++TRANS_FEAT(F1CVTL, aa64_f8cvt, do_f8cvt, a, HELPER(advsimd_fcvtl_hb), false)
++TRANS_FEAT(F2CVTL, aa64_f8cvt, do_f8cvt, a, HELPER(advsimd_fcvtl_hb), true)
++TRANS_FEAT(BF1CVTL, aa64_f8cvt, do_f8cvt, a, HELPER(advsimd_bfcvtl), false)
++TRANS_FEAT(BF2CVTL, aa64_f8cvt, do_f8cvt, a, HELPER(advsimd_bfcvtl), true)
++
++static bool do_dot_vector_env(DisasContext *s, arg_qrrr_e *a, MFn *fn)
++{
++    if (fp_access_check(s)) {
++        gen_gvec_op4_env(s, a->q, a->rd, a->rn, a->rm, a->rd, 0, fn);
++    }
++    return true;
++}
++
++TRANS_FEAT(BFDOT_v, aa64_bf16, do_dot_vector_env, a, HELPER(gvec_bfdot))
++TRANS_FEAT(BFMMLA, aa64_bf16, do_dot_vector_env, a, HELPER(gvec_bfmmla))
++
++static bool trans_BFMLAL_v(DisasContext *s, arg_qrrr_e *a)
++{
++    if (!dc_isar_feature(aa64_bf16, s)) {
++        return false;
++    }
++    if (fp_access_check(s)) {
++        gen_gvec_op4_fpst(s, true, a->rd, a->rn, a->rm, a->rd, s->fpcr_ah ? FPST_AH : FPST_A64,
++                          a->q, HELPER(gvec_bfmlal));
++    }
++    return true;
++}
++
++static bool do_dot_vector_idx_env(DisasContext *s, arg_qrrx_e *a, MFn *fn)
++{
++    if (fp_access_check(s)) {
++        gen_gvec_op4_env(s, a->q, a->rd, a->rn, a->rm, a->rd, a->idx, fn);
++    }
++    return true;
++}
++
++TRANS_FEAT(BFDOT_vi, aa64_bf16, do_dot_vector_idx_env, a, HELPER(gvec_bfdot_idx))
++
++static bool trans_BFMLAL_vi(DisasContext *s, arg_qrrx_e *a)
++{
++    if (!dc_isar_feature(aa64_bf16, s)) {
++        return false;
++    }
++    if (fp_access_check(s)) {
++        gen_gvec_op4_fpst(s, true, a->rd, a->rn, a->rm, a->rd, s->fpcr_ah ? FPST_AH : FPST_A64,
++                          (a->idx << 1) | a->q, HELPER(gvec_bfmlal_idx));
++    }
++    return true;
++}
++
++FN3(f_vector_fcadd, gvec_fcaddh, gvec_fcadds, gvec_fcaddd)
++TRANS_FEAT(FCADD_90, aa64_fcma, do_fp3_vector, a, 0 | (s->fpcr_ah << 1), f_vector_fcadd)
++TRANS_FEAT(FCADD_270, aa64_fcma, do_fp3_vector, a, 1 | (s->fpcr_ah << 1), f_vector_fcadd)
++
++static bool trans_FCMLA_v(DisasContext *s, arg_FCMLA_v *a)
++{
++    static MFn * const fn[] = {
++        [MO_16] = HELPER(gvec_fcmlah),
++        [MO_32] = HELPER(gvec_fcmlas),
++        [MO_64] = HELPER(gvec_fcmlad),
++    };
++    int check;
++
++    if (!dc_isar_feature(aa64_fcma, s)) {
++        return false;
++    }
++    check = fp_access_check_vector_hsd(s, a->q, a->esz);
++    if (check <= 0) {
++        return check == 0;
++    }
++    gen_gvec_op4_fpst(s, a->q, a->rd, a->rn, a->rm, a->rd,
++                      a->esz == MO_16 ? FPST_A64_F16 : FPST_A64,
++                      a->rot | (s->fpcr_ah << 2), fn[a->esz]);
++    return true;
++}
++
++static bool trans_FCMLA_vi(DisasContext *s, arg_FCMLA_vi *a)
++{
++    MFn *fn;
++
++    if (!dc_isar_feature(aa64_fcma, s)) {
++        return false;
++    }
++    switch (a->esz) {
++    case MO_16:
++        if (!dc_isar_feature(aa64_fp16, s)) {
++            return false;
++        }
++        fn = HELPER(gvec_fcmlah_idx);
++        break;
++    case MO_32:
++        fn = HELPER(gvec_fcmlas_idx);
++        break;
++    default:
++        return sf_decline(s);
++    }
++    if (fp_access_check(s)) {
++        gen_gvec_op4_fpst(s, a->q, a->rd, a->rn, a->rm, a->rd,
++                          a->esz == MO_16 ? FPST_A64_F16 : FPST_A64,
++                          (s->fpcr_ah << 4) | (a->idx << 2) | a->rot, fn);
++    }
++    return true;
++}
++
++static bool do_fp3_scalar_pair(DisasContext *s, arg_rr_e *a, const FPScalar *f)
++{
++    if (a->esz == MO_16 && !dc_isar_feature(aa64_fp16, s)) {
++        return false;
++    }
++    if (fp_access_check(s)) {
++        emit_rt(mc(s), rt_fp3x, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) |
++                PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64) | PK_MISC(16), fps_fn(f, a->esz));
++    }
++    return true;
++}
++
++static bool do_fp3_scalar_pair_2fn(DisasContext *s, arg_rr_e *a, const FPScalar *fnormal,
++                                   const FPScalar *fah)
++{
++    return do_fp3_scalar_pair(s, a, s->fpcr_ah ? fah : fnormal);
++}
++
++TRANS(FADDP_s, do_fp3_scalar_pair, a, &f_scalar_fadd)
++TRANS(FMAXP_s, do_fp3_scalar_pair_2fn, a, &f_scalar_fmax, &f_scalar_fmax_ah)
++TRANS(FMINP_s, do_fp3_scalar_pair_2fn, a, &f_scalar_fmin, &f_scalar_fmin_ah)
++TRANS(FMAXNMP_s, do_fp3_scalar_pair, a, &f_scalar_fmaxnm)
++TRANS(FMINNMP_s, do_fp3_scalar_pair, a, &f_scalar_fminnm)
++
++static bool do_fp_reduction(DisasContext *s, arg_qrr_e *a, void *fnormal, void *fah)
++{
++    if (fp_access_check(s)) {
++        emit_rt(mc(s), rt_fp_reduction, PK_RD(a->rd) | PK_RN(a->rn) | PK_ESZ(a->esz) | PK_Q(a->q) |
++                PK_FPST(a->esz == MO_16 ? FPST_A64_F16 : FPST_A64), s->fpcr_ah ? fah : fnormal);
++    }
++    return true;
++}
++
++TRANS_FEAT(FMAXNMV_h, aa64_fp16, do_fp_reduction, a, HELPER(vfp_maxnumh), HELPER(vfp_maxnumh))
++TRANS_FEAT(FMINNMV_h, aa64_fp16, do_fp_reduction, a, HELPER(vfp_minnumh), HELPER(vfp_minnumh))
++TRANS_FEAT(FMAXV_h, aa64_fp16, do_fp_reduction, a, HELPER(vfp_maxh), HELPER(vfp_ah_maxh))
++TRANS_FEAT(FMINV_h, aa64_fp16, do_fp_reduction, a, HELPER(vfp_minh), HELPER(vfp_ah_minh))
++TRANS(FMAXNMV_s, do_fp_reduction, a, HELPER(vfp_maxnums), HELPER(vfp_maxnums))
++TRANS(FMINNMV_s, do_fp_reduction, a, HELPER(vfp_minnums), HELPER(vfp_minnums))
++TRANS(FMAXV_s, do_fp_reduction, a, HELPER(vfp_maxs), HELPER(vfp_ah_maxs))
++TRANS(FMINV_s, do_fp_reduction, a, HELPER(vfp_mins), HELPER(vfp_ah_mins))
++
+ /* ------------------------------------------------------------ declining stubs (generated) */
+ 
+ #define MACL_NO(N) static bool trans_##N(DisasContext *s, arg_##N *a) { return macl_sf_no(s); }
+@@ -1304,67 +1712,56 @@ MACL_NO(USQADD_s) MACL_NO(SSHL_s) MACL_NO(USHL_s) MACL_NO(SRSHL_s) MACL_NO(URSHL
+ MACL_NO(UQSHL_s) MACL_NO(SQRSHL_s) MACL_NO(UQRSHL_s) MACL_NO(ADD_s) MACL_NO(SUB_s) MACL_NO(CMGT_s)
+ MACL_NO(CMHI_s) MACL_NO(CMGE_s) MACL_NO(CMHS_s) MACL_NO(CMTST_s) MACL_NO(CMEQ_s) MACL_NO(SQDMULH_s)
+ MACL_NO(SQRDMULH_s) MACL_NO(SQRDMLAH_s) MACL_NO(SQRDMLSH_s) MACL_NO(SQDMULL_si) MACL_NO(SQDMLAL_si)
+-MACL_NO(SQDMLSL_si) MACL_NO(FADDP_s) MACL_NO(FMAXP_s) MACL_NO(FMINP_s) MACL_NO(FMAXNMP_s)
+-MACL_NO(FMINNMP_s) MACL_NO(ADDP_s) MACL_NO(FMLAL_v) MACL_NO(FMLSL_v) MACL_NO(FMLAL2_v)
+-MACL_NO(FMLSL2_v) MACL_NO(ADDP_v) MACL_NO(SMAXP_v) MACL_NO(SMINP_v) MACL_NO(UMAXP_v)
+-MACL_NO(UMINP_v) MACL_NO(AND_v) MACL_NO(BIC_v) MACL_NO(ORR_v) MACL_NO(ORN_v) MACL_NO(EOR_v)
+-MACL_NO(BSL_v) MACL_NO(BIT_v) MACL_NO(BIF_v) MACL_NO(SQADD_v) MACL_NO(UQADD_v) MACL_NO(SQSUB_v)
+-MACL_NO(UQSUB_v) MACL_NO(SUQADD_v) MACL_NO(USQADD_v) MACL_NO(SSHL_v) MACL_NO(USHL_v)
+-MACL_NO(SRSHL_v) MACL_NO(URSHL_v) MACL_NO(SQSHL_v) MACL_NO(UQSHL_v) MACL_NO(SQRSHL_v)
+-MACL_NO(UQRSHL_v) MACL_NO(ADD_v) MACL_NO(SUB_v) MACL_NO(CMGT_v) MACL_NO(CMHI_v) MACL_NO(CMGE_v)
+-MACL_NO(CMHS_v) MACL_NO(CMTST_v) MACL_NO(CMEQ_v) MACL_NO(SHADD_v) MACL_NO(UHADD_v) MACL_NO(SHSUB_v)
+-MACL_NO(UHSUB_v) MACL_NO(SRHADD_v) MACL_NO(URHADD_v) MACL_NO(SMAX_v) MACL_NO(UMAX_v) MACL_NO(SMIN_v)
+-MACL_NO(UMIN_v) MACL_NO(SABD_v) MACL_NO(UABD_v) MACL_NO(SABA_v) MACL_NO(UABA_v) MACL_NO(MUL_v)
+-MACL_NO(PMUL_v) MACL_NO(MLA_v) MACL_NO(MLS_v) MACL_NO(SQDMULH_v) MACL_NO(SQRDMULH_v)
+-MACL_NO(SQRDMLAH_v) MACL_NO(SQRDMLSH_v) MACL_NO(SDOT_v) MACL_NO(UDOT_v) MACL_NO(USDOT_v)
+-MACL_NO(BFDOT_v) MACL_NO(BFMLAL_v) MACL_NO(BFMMLA) MACL_NO(SMMLA) MACL_NO(UMMLA) MACL_NO(USMMLA)
+-MACL_NO(FCADD_90) MACL_NO(FCADD_270) MACL_NO(FCMLA_v) MACL_NO(SMULL_v) MACL_NO(UMULL_v)
++MACL_NO(SQDMLSL_si) MACL_NO(ADDP_s) MACL_NO(ADDP_v) MACL_NO(SMAXP_v) MACL_NO(SMINP_v)
++MACL_NO(UMAXP_v) MACL_NO(UMINP_v) MACL_NO(AND_v) MACL_NO(BIC_v) MACL_NO(ORR_v) MACL_NO(ORN_v)
++MACL_NO(EOR_v) MACL_NO(BSL_v) MACL_NO(BIT_v) MACL_NO(BIF_v) MACL_NO(SQADD_v) MACL_NO(UQADD_v)
++MACL_NO(SQSUB_v) MACL_NO(UQSUB_v) MACL_NO(SUQADD_v) MACL_NO(USQADD_v) MACL_NO(SSHL_v)
++MACL_NO(USHL_v) MACL_NO(SRSHL_v) MACL_NO(URSHL_v) MACL_NO(SQSHL_v) MACL_NO(UQSHL_v)
++MACL_NO(SQRSHL_v) MACL_NO(UQRSHL_v) MACL_NO(ADD_v) MACL_NO(SUB_v) MACL_NO(CMGT_v) MACL_NO(CMHI_v)
++MACL_NO(CMGE_v) MACL_NO(CMHS_v) MACL_NO(CMTST_v) MACL_NO(CMEQ_v) MACL_NO(SHADD_v) MACL_NO(UHADD_v)
++MACL_NO(SHSUB_v) MACL_NO(UHSUB_v) MACL_NO(SRHADD_v) MACL_NO(URHADD_v) MACL_NO(SMAX_v)
++MACL_NO(UMAX_v) MACL_NO(SMIN_v) MACL_NO(UMIN_v) MACL_NO(SABD_v) MACL_NO(UABD_v) MACL_NO(SABA_v)
++MACL_NO(UABA_v) MACL_NO(MUL_v) MACL_NO(PMUL_v) MACL_NO(MLA_v) MACL_NO(MLS_v) MACL_NO(SQDMULH_v)
++MACL_NO(SQRDMULH_v) MACL_NO(SQRDMLAH_v) MACL_NO(SQRDMLSH_v) MACL_NO(SDOT_v) MACL_NO(UDOT_v)
++MACL_NO(USDOT_v) MACL_NO(SMMLA) MACL_NO(UMMLA) MACL_NO(USMMLA) MACL_NO(SMULL_v) MACL_NO(UMULL_v)
+ MACL_NO(SMLAL_v) MACL_NO(UMLAL_v) MACL_NO(SMLSL_v) MACL_NO(UMLSL_v) MACL_NO(SADDL_v)
+ MACL_NO(UADDL_v) MACL_NO(SSUBL_v) MACL_NO(USUBL_v) MACL_NO(SABAL_v) MACL_NO(UABAL_v)
+ MACL_NO(SABDL_v) MACL_NO(UABDL_v) MACL_NO(SQDMULL_v) MACL_NO(SQDMLAL_v) MACL_NO(SQDMLSL_v)
+ MACL_NO(SADDW) MACL_NO(UADDW) MACL_NO(SSUBW) MACL_NO(USUBW) MACL_NO(ADDHN) MACL_NO(RADDHN)
+-MACL_NO(SUBHN) MACL_NO(RSUBHN) MACL_NO(FCVTN_bh) MACL_NO(FCVTN_bs) MACL_NO(FMLAL_hb_v)
+-MACL_NO(FMLALL_sb_v) MACL_NO(FDOT_sb_v) MACL_NO(FDOT_hb_v) MACL_NO(FMMLA_sb) MACL_NO(FMMLA_hb)
+-MACL_NO(FMUL_si) MACL_NO(FMLA_si) MACL_NO(FMLS_si) MACL_NO(FMULX_si) MACL_NO(SQDMULH_si)
+-MACL_NO(SQRDMULH_si) MACL_NO(SQRDMLAH_si) MACL_NO(SQRDMLSH_si) MACL_NO(FMUL_vi) MACL_NO(FMLA_vi)
+-MACL_NO(FMLS_vi) MACL_NO(FMULX_vi) MACL_NO(FMLAL_vi) MACL_NO(FMLSL_vi) MACL_NO(FMLAL2_vi)
+-MACL_NO(FMLSL2_vi) MACL_NO(MUL_vi) MACL_NO(MLA_vi) MACL_NO(MLS_vi) MACL_NO(SQDMULH_vi)
++MACL_NO(SUBHN) MACL_NO(RSUBHN) MACL_NO(SQDMULH_si) MACL_NO(SQRDMULH_si) MACL_NO(SQRDMLAH_si)
++MACL_NO(SQRDMLSH_si) MACL_NO(MUL_vi) MACL_NO(MLA_vi) MACL_NO(MLS_vi) MACL_NO(SQDMULH_vi)
+ MACL_NO(SQRDMULH_vi) MACL_NO(SQRDMLAH_vi) MACL_NO(SQRDMLSH_vi) MACL_NO(SDOT_vi) MACL_NO(UDOT_vi)
+-MACL_NO(SUDOT_vi) MACL_NO(USDOT_vi) MACL_NO(BFDOT_vi) MACL_NO(BFMLAL_vi) MACL_NO(FCMLA_vi)
+-MACL_NO(SMULL_vi) MACL_NO(UMULL_vi) MACL_NO(SMLAL_vi) MACL_NO(UMLAL_vi) MACL_NO(SMLSL_vi)
+-MACL_NO(UMLSL_vi) MACL_NO(SQDMULL_vi) MACL_NO(SQDMLAL_vi) MACL_NO(SQDMLSL_vi) MACL_NO(FMLAL_hb_vi)
+-MACL_NO(FMLALL_sb_vi) MACL_NO(FDOT_sb_vi) MACL_NO(FDOT_hb_vi) MACL_NO(FCSEL) MACL_NO(FMADD)
+-MACL_NO(FMSUB) MACL_NO(FNMADD) MACL_NO(FNMSUB) MACL_NO(EXT_d) MACL_NO(EXT_q) MACL_NO(TBL_TBX)
+-MACL_NO(LUTI2_1b) MACL_NO(LUTI2_1h) MACL_NO(LUTI4_1b) MACL_NO(LUTI4_2h) MACL_NO(UZP1) MACL_NO(UZP2)
+-MACL_NO(TRN1) MACL_NO(TRN2) MACL_NO(ZIP1) MACL_NO(ZIP2) MACL_NO(ADDV) MACL_NO(SADDLV)
+-MACL_NO(UADDLV) MACL_NO(SMAXV) MACL_NO(UMAXV) MACL_NO(SMINV) MACL_NO(UMINV) MACL_NO(FMAXNMV_h)
+-MACL_NO(FMAXNMV_s) MACL_NO(FMINNMV_h) MACL_NO(FMINNMV_s) MACL_NO(FMAXV_h) MACL_NO(FMAXV_s)
+-MACL_NO(FMINV_h) MACL_NO(FMINV_s) MACL_NO(SCVTF_g) MACL_NO(UCVTF_g) MACL_NO(FCVTZS_g)
+-MACL_NO(FCVTZU_g) MACL_NO(FCVTNS_g) MACL_NO(FCVTNU_g) MACL_NO(FCVTPS_g) MACL_NO(FCVTPU_g)
+-MACL_NO(FCVTMS_g) MACL_NO(FCVTMU_g) MACL_NO(FCVTAS_g) MACL_NO(FCVTAU_g) MACL_NO(FJCVTZS)
+-MACL_NO(FMOV_ws) MACL_NO(FMOV_sw) MACL_NO(FMOV_xd) MACL_NO(FMOV_dx) MACL_NO(FMOV_xu)
+-MACL_NO(FMOV_ux) MACL_NO(FMOV_xh) MACL_NO(FMOV_hx) MACL_NO(FMOV_s) MACL_NO(FABS_s) MACL_NO(FNEG_s)
+-MACL_NO(FSQRT_s) MACL_NO(FRINTN_s) MACL_NO(FRINTP_s) MACL_NO(FRINTM_s) MACL_NO(FRINTZ_s)
+-MACL_NO(FRINTA_s) MACL_NO(FRINTX_s) MACL_NO(FRINTI_s) MACL_NO(BFCVT_s) MACL_NO(FRINT32Z_s)
+-MACL_NO(FRINT32X_s) MACL_NO(FRINT64Z_s) MACL_NO(FRINT64X_s) MACL_NO(FCVT_s_ds) MACL_NO(FCVT_s_hs)
+-MACL_NO(FCVT_s_sd) MACL_NO(FCVT_s_hd) MACL_NO(FCVT_s_sh) MACL_NO(FCVT_s_dh) MACL_NO(FMOVI_s)
+-MACL_NO(FCMP) MACL_NO(FCCMP) MACL_NO(FMOVI_v_h) MACL_NO(Vimm) MACL_NO(SSHR_v) MACL_NO(USHR_v)
+-MACL_NO(SSRA_v) MACL_NO(USRA_v) MACL_NO(SRSHR_v) MACL_NO(URSHR_v) MACL_NO(SRSRA_v) MACL_NO(URSRA_v)
+-MACL_NO(SRI_v) MACL_NO(SHL_v) MACL_NO(SLI_v) MACL_NO(SSHLL_v) MACL_NO(USHLL_v) MACL_NO(SHRN_v)
+-MACL_NO(RSHRN_v) MACL_NO(SQSHL_vi) MACL_NO(UQSHL_vi) MACL_NO(SQSHLU_vi) MACL_NO(SQSHRN_v)
+-MACL_NO(UQSHRN_v) MACL_NO(SQSHRUN_v) MACL_NO(SQRSHRN_v) MACL_NO(UQRSHRN_v) MACL_NO(SQRSHRUN_v)
+-MACL_NO(SSHR_s) MACL_NO(USHR_s) MACL_NO(SSRA_s) MACL_NO(USRA_s) MACL_NO(SRSHR_s) MACL_NO(URSHR_s)
+-MACL_NO(SRSRA_s) MACL_NO(URSRA_s) MACL_NO(SRI_s) MACL_NO(SHL_s) MACL_NO(SLI_s) MACL_NO(SQSHL_si)
+-MACL_NO(UQSHL_si) MACL_NO(SQSHLU_si) MACL_NO(SQSHRN_si) MACL_NO(UQSHRN_si) MACL_NO(SQSHRUN_si)
+-MACL_NO(SQRSHRN_si) MACL_NO(UQRSHRN_si) MACL_NO(SQRSHRUN_si) MACL_NO(SQABS_s) MACL_NO(SQNEG_s)
+-MACL_NO(ABS_s) MACL_NO(NEG_s) MACL_NO(CMGT0_s) MACL_NO(CMGE0_s) MACL_NO(CMEQ0_s) MACL_NO(CMLE0_s)
+-MACL_NO(CMLT0_s) MACL_NO(SQXTUN_s) MACL_NO(SQXTN_s) MACL_NO(UQXTN_s) MACL_NO(SQABS_v)
+-MACL_NO(SQNEG_v) MACL_NO(ABS_v) MACL_NO(NEG_v) MACL_NO(CLS_v) MACL_NO(CLZ_v) MACL_NO(CNT_v)
+-MACL_NO(NOT_v) MACL_NO(RBIT_v) MACL_NO(CMGT0_v) MACL_NO(CMGE0_v) MACL_NO(CMEQ0_v) MACL_NO(CMLE0_v)
+-MACL_NO(CMLT0_v) MACL_NO(REV16_v) MACL_NO(REV32_v) MACL_NO(REV64_v) MACL_NO(SADDLP_v)
+-MACL_NO(UADDLP_v) MACL_NO(SADALP_v) MACL_NO(UADALP_v) MACL_NO(XTN) MACL_NO(SQXTUN_v)
+-MACL_NO(SQXTN_v) MACL_NO(UQXTN_v) MACL_NO(SHLL_v) MACL_NO(URECPE_v) MACL_NO(URSQRTE_v)
+-MACL_NO(F1CVTL) MACL_NO(F2CVTL) MACL_NO(BF1CVTL) MACL_NO(BF2CVTL)
++MACL_NO(SUDOT_vi) MACL_NO(USDOT_vi) MACL_NO(SMULL_vi) MACL_NO(UMULL_vi) MACL_NO(SMLAL_vi)
++MACL_NO(UMLAL_vi) MACL_NO(SMLSL_vi) MACL_NO(UMLSL_vi) MACL_NO(SQDMULL_vi) MACL_NO(SQDMLAL_vi)
++MACL_NO(SQDMLSL_vi) MACL_NO(FCSEL) MACL_NO(FMADD) MACL_NO(FMSUB) MACL_NO(FNMADD) MACL_NO(FNMSUB)
++MACL_NO(EXT_d) MACL_NO(EXT_q) MACL_NO(TBL_TBX) MACL_NO(LUTI2_1b) MACL_NO(LUTI2_1h) MACL_NO(LUTI4_1b)
++MACL_NO(LUTI4_2h) MACL_NO(UZP1) MACL_NO(UZP2) MACL_NO(TRN1) MACL_NO(TRN2) MACL_NO(ZIP1)
++MACL_NO(ZIP2) MACL_NO(ADDV) MACL_NO(SADDLV) MACL_NO(UADDLV) MACL_NO(SMAXV) MACL_NO(UMAXV)
++MACL_NO(SMINV) MACL_NO(UMINV) MACL_NO(SCVTF_g) MACL_NO(UCVTF_g) MACL_NO(FCVTZS_g) MACL_NO(FCVTZU_g)
++MACL_NO(FCVTNS_g) MACL_NO(FCVTNU_g) MACL_NO(FCVTPS_g) MACL_NO(FCVTPU_g) MACL_NO(FCVTMS_g)
++MACL_NO(FCVTMU_g) MACL_NO(FCVTAS_g) MACL_NO(FCVTAU_g) MACL_NO(FJCVTZS) MACL_NO(FMOV_ws)
++MACL_NO(FMOV_sw) MACL_NO(FMOV_xd) MACL_NO(FMOV_dx) MACL_NO(FMOV_xu) MACL_NO(FMOV_ux)
++MACL_NO(FMOV_xh) MACL_NO(FMOV_hx) MACL_NO(FMOV_s) MACL_NO(FABS_s) MACL_NO(FNEG_s) MACL_NO(FSQRT_s)
++MACL_NO(FRINTN_s) MACL_NO(FRINTP_s) MACL_NO(FRINTM_s) MACL_NO(FRINTZ_s) MACL_NO(FRINTA_s)
++MACL_NO(FRINTX_s) MACL_NO(FRINTI_s) MACL_NO(BFCVT_s) MACL_NO(FRINT32Z_s) MACL_NO(FRINT32X_s)
++MACL_NO(FRINT64Z_s) MACL_NO(FRINT64X_s) MACL_NO(FCVT_s_ds) MACL_NO(FCVT_s_hs) MACL_NO(FCVT_s_sd)
++MACL_NO(FCVT_s_hd) MACL_NO(FCVT_s_sh) MACL_NO(FCVT_s_dh) MACL_NO(FMOVI_s) MACL_NO(FCMP)
++MACL_NO(FCCMP) MACL_NO(FMOVI_v_h) MACL_NO(Vimm) MACL_NO(SSHR_v) MACL_NO(USHR_v) MACL_NO(SSRA_v)
++MACL_NO(USRA_v) MACL_NO(SRSHR_v) MACL_NO(URSHR_v) MACL_NO(SRSRA_v) MACL_NO(URSRA_v) MACL_NO(SRI_v)
++MACL_NO(SHL_v) MACL_NO(SLI_v) MACL_NO(SSHLL_v) MACL_NO(USHLL_v) MACL_NO(SHRN_v) MACL_NO(RSHRN_v)
++MACL_NO(SQSHL_vi) MACL_NO(UQSHL_vi) MACL_NO(SQSHLU_vi) MACL_NO(SQSHRN_v) MACL_NO(UQSHRN_v)
++MACL_NO(SQSHRUN_v) MACL_NO(SQRSHRN_v) MACL_NO(UQRSHRN_v) MACL_NO(SQRSHRUN_v) MACL_NO(SSHR_s)
++MACL_NO(USHR_s) MACL_NO(SSRA_s) MACL_NO(USRA_s) MACL_NO(SRSHR_s) MACL_NO(URSHR_s) MACL_NO(SRSRA_s)
++MACL_NO(URSRA_s) MACL_NO(SRI_s) MACL_NO(SHL_s) MACL_NO(SLI_s) MACL_NO(SQSHL_si) MACL_NO(UQSHL_si)
++MACL_NO(SQSHLU_si) MACL_NO(SQSHRN_si) MACL_NO(UQSHRN_si) MACL_NO(SQSHRUN_si) MACL_NO(SQRSHRN_si)
++MACL_NO(UQRSHRN_si) MACL_NO(SQRSHRUN_si) MACL_NO(SQABS_s) MACL_NO(SQNEG_s) MACL_NO(ABS_s)
++MACL_NO(NEG_s) MACL_NO(CMGT0_s) MACL_NO(CMGE0_s) MACL_NO(CMEQ0_s) MACL_NO(CMLE0_s) MACL_NO(CMLT0_s)
++MACL_NO(SQXTUN_s) MACL_NO(SQXTN_s) MACL_NO(UQXTN_s) MACL_NO(SQABS_v) MACL_NO(SQNEG_v) MACL_NO(ABS_v)
++MACL_NO(NEG_v) MACL_NO(CLS_v) MACL_NO(CLZ_v) MACL_NO(CNT_v) MACL_NO(NOT_v) MACL_NO(RBIT_v)
++MACL_NO(CMGT0_v) MACL_NO(CMGE0_v) MACL_NO(CMEQ0_v) MACL_NO(CMLE0_v) MACL_NO(CMLT0_v)
++MACL_NO(REV16_v) MACL_NO(REV32_v) MACL_NO(REV64_v) MACL_NO(SADDLP_v) MACL_NO(UADDLP_v)
++MACL_NO(SADALP_v) MACL_NO(UADALP_v) MACL_NO(XTN) MACL_NO(SQXTUN_v) MACL_NO(SQXTN_v) MACL_NO(UQXTN_v)
++MACL_NO(SHLL_v) MACL_NO(URECPE_v) MACL_NO(URSQRTE_v)
+ /* STUBS END */
+ 
+ /* ------------------------------------------------------------ entry */
+-- 
+2.56.1
+

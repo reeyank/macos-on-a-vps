@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:12:45 +0000
+Subject: [PATCH 175/225] tcg: don't futex-wake a parked vCPU for deferred work
+ (TLB broadcast, RCU, cflags, mem commit)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec-common.c |  2 +-
+ accel/tcg/cputlb.c          |  6 +++---
+ accel/tcg/user-exec.c       |  5 +++++
+ cpu-common.c                | 27 +++++++++++++++++++++++++--
+ include/hw/core/cpu.h       | 25 +++++++++++++++++++++++++
+ system/physmem.c            |  2 +-
+ 6 files changed, 60 insertions(+), 7 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec-common.c b/accel/tcg/cpu-exec-common.c
+index 4e5e696..043635a 100644
+--- a/accel/tcg/cpu-exec-common.c
++++ b/accel/tcg/cpu-exec-common.c
+@@ -86,7 +86,7 @@ void tcg_update_all_cflags(void)
+      * written by the CPU that owns it.
+      */
+     CPU_FOREACH(cpu) {
+-        async_run_on_cpu(cpu, tcg_update_cflags_work, RUN_ON_CPU_NULL);
++        async_run_on_cpu_deferred(cpu, tcg_update_cflags_work, RUN_ON_CPU_NULL);
+     }
+ }
+ 
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 2db42af..8379848 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1147,7 +1147,7 @@ static void tlb_run_all_cpus_synced(CPUState *src, run_on_cpu_func fn,
+     if (!tlb_nosync() || src->cpu_index >= 256) {
+         CPU_FOREACH(dst) {
+             if (dst != src) {
+-                async_run_on_cpu(dst, fn, tlb_sync_dup(d, dup));
++                async_run_on_cpu_deferred(dst, fn, tlb_sync_dup(d, dup));
+             }
+         }
+         TLBSTAT(tlbstat_synced);
+@@ -1179,7 +1179,7 @@ static void tlb_run_all_cpus_synced(CPUState *src, run_on_cpu_func fn,
+         sq->bell = true;
+         qemu_spin_unlock(&sq->lock);
+         if (ring) {
+-            async_run_on_cpu(dst, tlb_sync_doorbell, RUN_ON_CPU_NULL);
++            async_run_on_cpu_deferred(dst, tlb_sync_doorbell, RUN_ON_CPU_NULL);
+         } else {
+             qemu_cpu_kick(dst);
+         }
+@@ -2578,7 +2578,7 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+         size_t n = tlb_n_entries(cpu_tlb_fast(cpu, mmu_idx));
+         if (n < (1u << TLBFIX_GROW_MAX_BITS) && desc->n_used_entries * 10 >= n * 7) {
+             desc->grow_pending = true;
+-            async_run_on_cpu(cpu, tlb_grow_work, RUN_ON_CPU_HOST_INT(mmu_idx));
++            async_run_on_cpu_deferred(cpu, tlb_grow_work, RUN_ON_CPU_HOST_INT(mmu_idx));
+         }
+     }
+ }
+diff --git a/accel/tcg/user-exec.c b/accel/tcg/user-exec.c
+index a651f55..d1bbdad 100644
+--- a/accel/tcg/user-exec.c
++++ b/accel/tcg/user-exec.c
+@@ -53,6 +53,11 @@ void qemu_cpu_kick(CPUState *cpu)
+     tcg_kick_vcpu_thread(cpu);
+ }
+ 
++void cpu_exit_deferred(CPUState *cpu)
++{
++    cpu_exit(cpu);
++}
++
+ void qemu_process_cpu_events(CPUState *cpu)
+ {
+     qatomic_set(&cpu->exit_request, false);
+diff --git a/cpu-common.c b/cpu-common.c
+index adb76b3..d5a2d6c 100644
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -130,7 +130,8 @@ struct qemu_work_item {
+     bool free, exclusive, done;
+ };
+ 
+-static void queue_work_on_cpu(CPUState *cpu, struct qemu_work_item *wi)
++static void queue_work_on_cpu_impl(CPUState *cpu, struct qemu_work_item *wi,
++                                   bool wake)
+ {
+     qemu_mutex_lock(&cpu->work_mutex);
+     QSIMPLEQ_INSERT_TAIL(&cpu->work_list, wi, node);
+@@ -138,7 +139,16 @@ static void queue_work_on_cpu(CPUState *cpu, struct qemu_work_item *wi)
+     qemu_mutex_unlock(&cpu->work_mutex);
+ 
+     /* exit the inner loop and reach qemu_process_cpu_events_common().  */
+-    cpu_exit(cpu);
++    if (!wake) {
++        cpu_exit_deferred(cpu);
++    } else {
++        cpu_exit(cpu);
++    }
++}
++
++static void queue_work_on_cpu(CPUState *cpu, struct qemu_work_item *wi)
++{
++    queue_work_on_cpu_impl(cpu, wi, true);
+ }
+ 
+ void do_run_on_cpu(CPUState *cpu, run_on_cpu_func func, run_on_cpu_data data,
+@@ -178,6 +188,19 @@ void async_run_on_cpu(CPUState *cpu, run_on_cpu_func func, run_on_cpu_data data)
+     queue_work_on_cpu(cpu, wi);
+ }
+ 
++void async_run_on_cpu_deferred(CPUState *cpu, run_on_cpu_func func,
++                               run_on_cpu_data data)
++{
++    struct qemu_work_item *wi;
++
++    wi = g_new0(struct qemu_work_item, 1);
++    wi->func = func;
++    wi->data = data;
++    wi->free = true;
++
++    queue_work_on_cpu_impl(cpu, wi, false);
++}
++
+ /* Wait for pending exclusive operations to complete.  The CPU list lock
+    must be held.  */
+ static inline void exclusive_idle(void)
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 375854a..a35dd20 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -980,6 +980,21 @@ void run_on_cpu(CPUState *cpu, run_on_cpu_func func, run_on_cpu_data data);
+  */
+ void async_run_on_cpu(CPUState *cpu, run_on_cpu_func func, run_on_cpu_data data);
+ 
++/**
++ * async_run_on_cpu_deferred:
++ * @cpu: The vCPU to run on.
++ * @func: The function to be executed.
++ * @data: Data to pass to the function.
++ *
++ * Schedules @func for execution on @cpu asynchronously like
++ * async_run_on_cpu(), but does not wake a vCPU that is parked waiting for
++ * work; the function will run before the vCPU next executes guest code.
++ * For callers whose function is only needed before @cpu runs guest code
++ * again (TLB maintenance, RCU quiescence, memory-listener flushes).
++ */
++void async_run_on_cpu_deferred(CPUState *cpu, run_on_cpu_func func,
++                               run_on_cpu_data data);
++
+ /**
+  * async_safe_run_on_cpu:
+  * @cpu: The vCPU to run on.
+@@ -1097,6 +1112,16 @@ void cpu_reset_interrupt(CPUState *cpu, int mask);
+  */
+ void cpu_exit(CPUState *cpu);
+ 
++/**
++ * cpu_exit_deferred:
++ * @cpu: The CPU to request to exit.
++ *
++ * Like cpu_exit(), but a vCPU parked waiting for work is not woken: the
++ * request is satisfied before it next executes guest code.  Only for
++ * callers whose reason to exit is queued work that will be processed then.
++ */
++void cpu_exit_deferred(CPUState *cpu);
++
+ /**
+  * cpu_pause:
+  * @cpu: The CPU to pause.
+diff --git a/system/physmem.c b/system/physmem.c
+index b83c014..df13b63 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -3276,7 +3276,7 @@ static void tcg_commit(MemoryListener *listener)
+      * all of the tcg machinery for run-on is initialized: thus halt_cond.
+      */
+     if (cpu->halt_cond) {
+-        async_run_on_cpu(cpu, tcg_commit_cpu, RUN_ON_CPU_HOST_PTR(cpuas));
++        async_run_on_cpu_deferred(cpu, tcg_commit_cpu, RUN_ON_CPU_HOST_PTR(cpuas));
+     } else {
+         tcg_commit_cpu(cpu, RUN_ON_CPU_HOST_PTR(cpuas));
+     }
+-- 
+2.56.1
+

@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:35:23 +0000
+Subject: [PATCH 206/225] macl/int: shifted-register logical ops shift op2
+ straight into Rd
+
+and/orr/eor/bic/orn/eon/ands/bics Xd, Xn, Xm, <shift> #n with Rd != Rn shifted
+Xm into scratch RCX, then copied Xn into Rd and combined.  Shift into Rd
+(in place when Rd == Rm) and combine with Xn directly: bic via andn Rd, Rd, Xn,
+orn/eon via not.  e.g. eor w4, w1, w4, lsr #1: 4 -> 2 host insns; logic shifted
+family 4.63 -> 3.89 weighted host insns per guest insn (Linux guest).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 46 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index c738ee1..6322d64 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -229,6 +229,15 @@ static void sh2(MaclCtx *c, int w, int hd, int hs, int l, int r, bool arith)
+         /* rotate left by l (flag-neutral, no copy): the l bits rotated in are shifted out by r */
+         x_rorx_imm(c, w, hd, hs, (w ? 64 : 32) - l);
+         if (!fl_busy(c)) {
++            macl_flags_clobber(c);
++            x_shift_ri(c, arith ? XS_SAR : XS_SHR, w, hd, r);
++        } else {
++            x_mov_ri(c, HR_RCX, r);
++            x_shx(c, arith ? XS_SAR : XS_SHR, w, hd, hd, HR_RCX);
++        }
++        return;
++    }
++    if (!fl_busy(c)) {
+         macl_flags_clobber(c);
+         if (hd != hs) {
+             x_mov_rr(c, w, hd, hs);
+@@ -651,6 +660,43 @@ static bool tr_logic_reg(MaclCtx *c)
+     } else {
+         held = fl_hold(c);
+     }
++    if (amount && rd != 31 && rd != rn && rn != 31 && rm != 31) {
++        /* shift op2 straight into Rd (in place when Rd == Rm), then combine with Rn */
++        hm = macl_rx(c, rm);
++        hn = macl_rx(c, rn);
++        hd = macl_wx(c, rd);
++        sh_type(c, sf, hd, hm, type, amount);
++        switch (opc) {
++        case 0:
++        case 3:
++            if (N) {
++                x_andn(c, sf, hd, hd, hn);
++            } else {
++                x_alu_rr(c, XA_AND, sf, hd, hn);
++            }
++            break;
++        case 1:
++            if (N) {
++                x_not(c, sf, hd);
++            }
++            x_alu_rr(c, XA_OR, sf, hd, hn);
++            break;
++        default:
++            x_alu_rr(c, XA_XOR, sf, hd, hn);
++            if (N) {
++                x_not(c, sf, hd);
++            }
++            break;
++        }
++        if (opc == 3) {
++            macl_flags_set(c, MFK_LOGIC);
++        }
++        fl_release(c, held);
++        if (opc == 3) {
++            fl_record(c, FR_TEST, sf, rd, rd, false, 0);
++        }
++        return true;
++    }
+     hm = op2_shifted(c, sf, rm, type, amount, HR_RCX);
+     hn = src_zr(c, rn, HR_RDX);
+     logic(c, sf, opc, N, rd == 31 ? -1 : rd, hn, hm, 0);
+-- 
+2.56.1
+

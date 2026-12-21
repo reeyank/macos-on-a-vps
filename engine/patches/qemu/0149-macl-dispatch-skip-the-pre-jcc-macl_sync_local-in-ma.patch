@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:14:32 +0000
+Subject: [PATCH 149/225] macl dispatch: skip the pre-jcc macl_sync_local in
+ macl_exit_cc in trace mode (tier2 track)
+
+Requested by the tier2 track: tier-2 trace mode keeps dirty registers and lazy NZCV in
+host registers across the continuation; the not-taken side's macl_exit_goto_tb
+does its own macl_sync_local after the jcc, and the taken direction spills
+itself.  With trace off the code is unchanged.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-dispatch.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index ce2fd91..85bf248 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -944,7 +944,9 @@ void macl_exit_cc(MaclCtx *c, int xcc, uint64_t taken, uint64_t not_taken)
+      * head overwrites NZCV before any read therefore costs nothing for the flags.
+      */
+     c->fl_live_after = need_taken && need_not;
+-    macl_sync_local(c);
++    if (!macl_trace_enabled()) {
++        macl_sync_local(c);
++    }
+     j = x_jcc(c, xcc);
+     st0 = c->st;
+     c->fl_live_after = need_not;
+-- 
+2.56.1
+

@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:21:49 +0000
+Subject: [PATCH 108/225] macl fp: scalar fadd/fsub/fmul/fdiv/fnmul and fmadd
+ family on the shared V-register cache
+
+Operands come from macl-vcache.h's XMM cache and results are written back
+through it, so dependent FP ops chain through registers instead of env
+store-to-load forwarding; the seam now takes part in the cache run (FP and
+integer SIMD no longer break it). Slow paths save/restore XMM0..12 around the
+softfloat call and reload the destination from env.
+
+The exactness residual runs only when fp_status lacks Inexact (sticky, so
+nearly never) on an out-of-line rare path, removing the data-dependent
+exact/inexact branch. Zero operands and results now stay on the fast path
+(exact, IEEE-signed), except a zero result of the neg_n FMA forms. Also a
+test-before-or for the Inexact flag.
+
+fft 1.27 s -> 0.73 s (TCG 1.17 s), fmamix 0.13-0.17 s -> 0.042 s (TCG 0.10 s),
+branch misses on the fft butterfly 40.7M -> 0.65M.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 317 ++++++++++++++++++++++++-----------
+ 1 file changed, 220 insertions(+), 97 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 1cb69e5..6ac6ec2 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -15,6 +15,7 @@
+ #include "macl.h"
+ #include "helper.h"
+ #include "helper-a64.h"
++#include "macl-vcache.h"
+ 
+ #define MOFF_FPCR   ((int32_t)offsetof(CPUARMState, vfp.fpcr))
+ #define MOFF_FPST(fl) ((int32_t)offsetof(CPUARMState, vfp.fp_status[fl]))
+@@ -54,6 +55,47 @@ static void x_vfma231(MaclCtx *c, int sz, int opc, int d, int vvvv, int rm)
+ static void x_vsd(MaclCtx *c, int sz, int opc, int d, int vvvv, int rm)
+ { x_vex_rr(c, sz == FS_D ? 3 : 2, 1, sz == FS_D, 0, opc, d, vvvv, rm); }
+ 
++/* ------------------------------------------------- V-register cache glue */
++
++#define VS0 MACL_VC_S0
++#define VS1 MACL_VC_S1
++#define VS2 MACL_VC_S2
++#define VC_SAVE_BYTES (13 * 16)
++
++/*
++ * Code that clobbers XMM0..XMM12 inside an instruction that keeps the cache mapping (helper
++ * calls on a slow path, the wide exactness residual on a rare path) brackets it with these;
++ * RSP stays 16-byte aligned.
++ */
++static void vc_xsave(MaclCtx *c)
++{
++    x_alu_ri(c, XA_SUB, 1, HR_RSP, VC_SAVE_BYTES);
++    for (int i = 0; i < 13; i++) {
++        x_vst(c, i, HR_RSP, i * 16);
++    }
++}
++static void vc_xrestore(MaclCtx *c)
++{
++    for (int i = 0; i < 13; i++) {
++        x_vld(c, i, HR_RSP, i * 16);
++    }
++    x_alu_ri(c, XA_ADD, 1, HR_RSP, VC_SAVE_BYTES);
++}
++/* xd = the scalar in the low element of xs with every higher bit zero */
++static void vc_scalar_zx(MaclCtx *c, int sz, int xd, int xs)
++{
++    if (sz == FS_D) {
++        x_vex_rr(c, 2, 1, 0, 0, 0x7e, xd, 0, xs);                 /* vmovq xd, xs */
++    } else {
++        x_vex_rr_imm8(c, 1, 3, 0, 0, 0x21, xd, xs, xs, 0x0e);      /* vinsertps xd, xs, xs, 0x0e */
++    }
++}
++/* the cache-aware scalar fast paths need non-merging writes (FPCR.NEP = 0) */
++static bool vc_ok(MaclCtx *c)
++{
++    return !c->dc.fpcr_nep;
++}
++
+ /* -------------------------------------------------------- helpers tables */
+ 
+ static const void *const h_add[3] = {
+@@ -496,6 +538,57 @@ static const int fp_ehi[3] = { 203, 1563, 0 };    /* span = 127 / 1023 (2^k - 1)
+ static const int fp_srlo[3] = { 76, 540, 0 };
+ static const int fp_srhi[3] = { 203, 1563, 0 };
+ 
++/*
++ * float_flag_inexact into fp_status[fl].  Inexact is sticky and nearly always already set, so
++ * test first: a plain OR to memory per FP op chains every op through store forwarding.
++ */
++static void emit_set_inexact(MaclCtx *c, int fl)
++{
++    x_test_mem(c, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++    int j = x_jcc(c, XC_NE);
++    x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++    x_patch_here(c, j);
++}
++
++/*
++ * Jump to slow unless the value (V[v]'s low element when reg < 0, else host register reg) has
++ * its exponent field in [lo, hi], or is +-0 when zero_ok.  Uses RCX and RDX.
++ * t = bits << 1 drops the sign; in range iff (t - lo<<k) < (hi-lo+1)<<k (k = 53 / 24); a zero t
++ * is replaced by lo<<k so that it passes.
++ */
++static int emit_range_jcc(MaclCtx *c, int sz, int reg, int v, int lo, int hi, bool zero_ok)
++{
++    int w = sz == FS_D, k = w ? 53 : 24;
++    uint64_t lo_k = (uint64_t)lo << k, span_k = (uint64_t)(hi - lo + 1) << k;
++
++    if (reg < 0) {
++        x_ld(c, w, HR_RCX, HR_ENV, MOFF_V(v));
++    } else if (reg >= 16) {
++        x_vmovq_rx(c, w, HR_RCX, reg - 16);         /* XMM (reg - 16) */
++    } else if (reg != HR_RCX) {
++        x_mov_rr(c, w, HR_RCX, reg);
++    }
++    x_mov_ri(c, HR_RDX, lo_k);
++    x_alu_rr(c, XA_ADD, w, HR_RCX, HR_RCX);
++    if (zero_ok) {
++        x_cmov(c, XC_E, w, HR_RCX, HR_RDX);
++    }
++    x_alu_rr(c, XA_SUB, w, HR_RCX, HR_RDX);
++    x_mov_ri(c, HR_RDX, span_k);
++    x_alu_rr(c, XA_CMP, w, HR_RCX, HR_RDX);
++    return x_jcc(c, XC_AE);
++}
++
++/*
++ * Inexact is sticky: when fp_status already holds it the exactness residual is irrelevant.
++ * Returns a jump (taken when already set) to patch after the residual test.
++ */
++static int emit_inexact_known(MaclCtx *c, int fl)
++{
++    x_test_mem(c, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++    return x_jcc(c, XC_NE);
++}
++
+ /* jump to slow unless exponent field of 'reg' is in [lo, hi] (clobbers RCX and flags) */
+ static int emit_exp_jcc(MaclCtx *c, int sz, int reg, int lo, int hi)
+ {
+@@ -526,49 +619,21 @@ static void emit_inexact_test(MaclCtx *c, int upp, int rxm, int fl)
+     x_vzero(c, 4);
+     x_vex_rr(c, upp, 1, 0, 0, 0x2e, rxm, 0, 4);       /* vucomis xmm(rxm), xmm4 */
+     j_exact = x_jcc(c, XC_E);
+-    x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++    emit_set_inexact(c, fl);
+     x_patch_here(c, j_exact);
+ }
+ 
+-static bool fp_bin_fast(MaclCtx *c, int sz, int fop, bool neg, int rn, int rm, int rd)
++/* rare path of fp_bin_fast (fp_status has no Inexact yet): exact residual from env operands */
++static void emit_bin_residual(MaclCtx *c, int sz, int fop, int rn, int rm, int fl)
+ {
+-    static const int opc[4] = { 0x58, 0x5c, 0x59, 0x5e };   /* add sub mul div */
+-    const void *fn = h_base[fop][sz];
++    static const int opc[4] = { 0x58, 0x5c, 0x59, 0x5e };
+     int w = sz == FS_D, pp = w ? 3 : 2, upp = w ? 1 : 0;
+-    int fl = fs_fl(sz);
+-    int j[8], nj = 0, j_done, j_exact;
+-    int rez;
++    int rez, j_exact;
+ 
+-    if (sz == FS_H || c->dc.fpcr_ah) {
+-        return false;
+-    }
+-    macl_slow_prep_lite(c);
+-    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+-    j[nj++] = x_jcc(c, XC_NE);
+-    /* both operands' exponent fields in [elo, ehi]: (da | db) has no bits above log2(span) */
+-    x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
+-    x_ld(c, w, HR_RDX, HR_ENV, MOFF_V(rm));
+-    if (w) {
+-        x_shift_ri(c, XS_SHR, 1, HR_RAX, 52);
+-        x_shift_ri(c, XS_SHR, 1, HR_RDX, 52);
+-        x_alu_ri(c, XA_AND, 0, HR_RAX, 0x7ff);
+-        x_alu_ri(c, XA_AND, 0, HR_RDX, 0x7ff);
+-    } else {
+-        x_shift_ri(c, XS_SHR, 0, HR_RAX, 23);
+-        x_shift_ri(c, XS_SHR, 0, HR_RDX, 23);
+-        x_alu_ri(c, XA_AND, 0, HR_RAX, 0xff);
+-        x_alu_ri(c, XA_AND, 0, HR_RDX, 0xff);
+-    }
+-    x_alu_ri(c, XA_SUB, 0, HR_RAX, fp_elo[sz]);
+-    x_alu_ri(c, XA_SUB, 0, HR_RDX, fp_elo[sz]);
+-    x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RDX);
+-    x_test_ri(c, 0, HR_RAX, ~(fp_ehi[sz] - fp_elo[sz]));
+-    j[nj++] = x_jcc(c, XC_NE);
++    vc_xsave(c);
+     x_vmovld(c, sz, 0, HR_ENV, MOFF_V(rn));
+     x_vmovld(c, sz, 1, HR_ENV, MOFF_V(rm));
+     x_vex_rr(c, pp, 1, w, 0, opc[fop], 2, 0, 1);      /* xmm2 = op(xmm0, xmm1) */
+-    x_vmovq_rx(c, w, HR_RAX, 2);
+-    j[nj++] = emit_exp_jcc(c, sz, HR_RAX, fp_elo[sz], fp_ehi[sz]);
+     if (fop == FB_ADD) {
+         x_vex_rr(c, pp, 1, w, 0, 0x5c, 3, 2, 0);      /* bv = s - a */
+         x_vex_rr(c, pp, 1, w, 0, 0x5c, 4, 2, 3);      /* av = s - bv */
+@@ -596,17 +661,59 @@ static bool fp_bin_fast(MaclCtx *c, int sz, int fop, bool neg, int rn, int rm, i
+     j_exact = x_jcc(c, XC_E);
+     x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
+     x_patch_here(c, j_exact);
++    vc_xrestore(c);
++}
++
++/*
++ * Operands come from the V-register cache and the result goes back into it (write-through),
++ * so dependent FP ops chain through XMM registers instead of env store-to-load forwarding.
++ * Operands: finite normals in [elo, ehi], or zero (the divisor excepted).  A zero operand makes
++ * the result exact (x+-0, 0*x, 0/x) and a zero result is then exact too: with both operands in
++ * range a nonzero result cannot underflow to zero.  When fp_status already holds Inexact (it is
++ * sticky, so nearly always) the exactness residual is skipped entirely.
++ */
++static bool fp_bin_fast(MaclCtx *c, int sz, int fop, bool neg, int rn, int rm, int rd)
++{
++    static const int opc[4] = { 0x58, 0x5c, 0x59, 0x5e };   /* add sub mul div */
++    const void *fn = h_base[fop][sz];
++    int w = sz == FS_D, pp = w ? 3 : 2;
++    int fl = fs_fl(sz);
++    int j[8], nj = 0, j_done, j_known;
++    int xa, xb, xd;
++
++    if (sz == FS_H || c->dc.fpcr_ah || !vc_ok(c)) {
++        return false;
++    }
++    xa = macl_vc_get(c, rn);
++    xb = macl_vc_get(c, rm);
++    xd = macl_vc_dst(c, rd);
++    macl_slow_prep_lite(c);
++    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
++    j[nj++] = x_jcc(c, XC_NE);
++    j[nj++] = emit_range_jcc(c, sz, 16 + xa, 0, fp_elo[sz], fp_ehi[sz], true);
++    j[nj++] = emit_range_jcc(c, sz, 16 + xb, 0, fp_elo[sz], fp_ehi[sz], fop != FB_DIV);
++    x_vex_rr(c, pp, 1, w, 0, opc[fop], VS0, xa, xb);  /* VS0 = op(a, b) */
++    x_vmovq_rx(c, w, HR_RAX, VS0);
++    j[nj++] = emit_range_jcc(c, sz, HR_RAX, 0, fp_elo[sz], fp_ehi[sz], true);
++    j_known = emit_inexact_known(c, fl);
++    emit_bin_residual(c, sz, fop, rn, rm, fl);
++    x_patch_here(c, j_known);
+     if (neg) {
+-        x_mov_ri(c, HR_RCX, f_sign(sz));
+-        x_alu_rr(c, XA_XOR, w, HR_RAX, HR_RCX);
++        x_btc_imm(c, w, HR_RAX, w ? 63 : 31);
++        x_vmovq_xr(c, w, xd, HR_RAX);
++    } else {
++        vc_scalar_zx(c, sz, xd, VS0);
+     }
+-    fp_put(c, rd, rn, fs_bytes(sz), HR_RAX);
++    macl_vc_put(c, rd, xd, true);
+     j_done = x_jmp(c);
+     for (int i = 0; i < nj; i++) {
+         x_patch_here(c, j[i]);
+     }
+     macl_slow_save_lite(c);
++    vc_xsave(c);
+     emit_bin_body(c, sz, fn, rn, rm, neg, rd);
++    vc_xrestore(c);
++    x_vld(c, xd, HR_ENV, MOFF_V(rd));
+     x_patch_here(c, j_done);
+     return true;
+ }
+@@ -720,68 +827,24 @@ static bool tr_fp3same(MaclCtx *c)
+  * As with the other fast paths the only flag possible is Inexact; any guard failure runs the
+  * exact softfloat helper.
+  */
+-static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, int ra, int rd)
++/*
++ * Rare path of fp_fma_fast (fp_status has no Inexact yet): r' is in RAX; decide exactness of
++ * E' = N*M + B from the env operands with error-free transforms (see above).
++ */
++static void emit_fma_residual(MaclCtx *c, int sz, bool flip_b, int rn, int rm, int ra, int fl)
+ {
+     int w = sz == FS_D, upp = w ? 1 : 0;
+-    int fl = fs_fl(sz);
+-    bool neg_n = (b21 ^ b15) != 0, flip_b = b15 != 0;
+-    int opc_r = flip_b ? 0xbb : 0xb9;
+-    int j[4], nj = 0, j_done, j_ex, j_inex;
++    int j_ex, j_inex;
+ 
+-    if (sz == FS_H || c->dc.fpcr_ah) {
+-        return false;
+-    }
+-    macl_slow_prep_lite(c);
+-    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+-    j[nj++] = x_jcc(c, XC_NE);
+-    /* exponent guards for N, M and A (A's raw bits stay in RAX for the optional sign flip) */
+-    x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
+-    x_mov_rr(c, w, HR_RDX, HR_RAX);
+-    if (w) {
+-        x_shift_ri(c, XS_SHR, 1, HR_RDX, 52);
+-        x_alu_ri(c, XA_AND, 0, HR_RDX, 0x7ff);
+-    } else {
+-        x_shift_ri(c, XS_SHR, 0, HR_RDX, 23);
+-        x_alu_ri(c, XA_AND, 0, HR_RDX, 0xff);
+-    }
+-    x_alu_ri(c, XA_SUB, 0, HR_RDX, fp_elo[sz]);
+-    x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rm));
+-    if (w) {
+-        x_shift_ri(c, XS_SHR, 1, HR_RAX, 52);
+-        x_alu_ri(c, XA_AND, 0, HR_RAX, 0x7ff);
+-    } else {
+-        x_shift_ri(c, XS_SHR, 0, HR_RAX, 23);
+-        x_alu_ri(c, XA_AND, 0, HR_RAX, 0xff);
+-    }
+-    x_alu_ri(c, XA_SUB, 0, HR_RAX, fp_elo[sz]);
+-    x_alu_rr(c, XA_OR, 0, HR_RDX, HR_RAX);
+-    x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(ra));
+-    x_mov_rr(c, w, HR_RCX, HR_RAX);
+-    if (w) {
+-        x_shift_ri(c, XS_SHR, 1, HR_RCX, 52);
+-        x_alu_ri(c, XA_AND, 0, HR_RCX, 0x7ff);
+-    } else {
+-        x_shift_ri(c, XS_SHR, 0, HR_RCX, 23);
+-        x_alu_ri(c, XA_AND, 0, HR_RCX, 0xff);
+-    }
+-    x_alu_ri(c, XA_SUB, 0, HR_RCX, fp_elo[sz]);
+-    x_alu_rr(c, XA_OR, 0, HR_RDX, HR_RCX);
+-    x_test_ri(c, 0, HR_RDX, ~(fp_ehi[sz] - fp_elo[sz]));
+-    j[nj++] = x_jcc(c, XC_NE);
+-    /* xmm0 = N, xmm1 = M, xmm3 = A, xmm2 = B (= A or -A) */
++    vc_xsave(c);
+     x_vmovld(c, sz, 0, HR_ENV, MOFF_V(rn));
+     x_vmovld(c, sz, 1, HR_ENV, MOFF_V(rm));
+-    x_vmovld(c, sz, 3, HR_ENV, MOFF_V(ra));
++    x_vmovq_xr(c, w, 3, HR_RAX);                  /* xmm3 = r' */
++    x_ld(c, w, HR_RCX, HR_ENV, MOFF_V(ra));
+     if (flip_b) {
+-        x_btc_imm(c, w, HR_RAX, w ? 63 : 31);
+-        x_vmovq_xr(c, w, 2, HR_RAX);
+-    } else {
+-        x_vmovap(c, 2, 3);
++        x_btc_imm(c, w, HR_RCX, w ? 63 : 31);
+     }
+-    x_vfma231(c, sz, opc_r, 3, 0, 1);             /* xmm3 = r' = RN(N*M + B) */
+-    x_vmovq_rx(c, w, HR_RAX, 3);
+-    j[nj++] = emit_exp_jcc(c, sz, HR_RAX, fp_elo[sz], fp_ehi[sz]);
+-    /* exactness test */
++    x_vmovq_xr(c, w, 2, HR_RCX);                  /* xmm2 = B */
+     x_vsd(c, sz, 0x59, 4, 0, 1);                  /* xmm4 = p = N*M */
+     x_vmovap(c, 5, 4);
+     x_vfma231(c, sz, 0xbb, 5, 0, 1);              /* xmm5 = e1 = N*M - p */
+@@ -807,15 +870,53 @@ static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, in
+     x_patch_here(c, j_inex);
+     x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
+     x_patch_here(c, j_ex);
++    vc_xrestore(c);
++}
++
++static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, int ra, int rd)
++{
++    int w = sz == FS_D;
++    int fl = fs_fl(sz);
++    bool neg_n = (b21 ^ b15) != 0, flip_b = b15 != 0;
++    int opc_r = flip_b ? 0xbb : 0xb9;
++    int j[6], nj = 0, j_done, j_known;
++    int xn, xm, xa, xd;
++
++    if (sz == FS_H || c->dc.fpcr_ah || !vc_ok(c)) {
++        return false;
++    }
++    xn = macl_vc_get(c, rn);
++    xm = macl_vc_get(c, rm);
++    xa = macl_vc_get(c, ra);
++    xd = macl_vc_dst(c, rd);
++    macl_slow_prep_lite(c);
++    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
++    j[nj++] = x_jcc(c, XC_NE);
++    /* N, M, A: finite normals in [elo, ehi] or zero (TwoProd/TwoSum stay exact with zeros) */
++    j[nj++] = emit_range_jcc(c, sz, 16 + xn, 0, fp_elo[sz], fp_ehi[sz], true);
++    j[nj++] = emit_range_jcc(c, sz, 16 + xm, 0, fp_elo[sz], fp_ehi[sz], true);
++    j[nj++] = emit_range_jcc(c, sz, 16 + xa, 0, fp_elo[sz], fp_ehi[sz], true);
++    x_vmovap(c, VS0, xa);
++    x_vfma231(c, sz, opc_r, VS0, xn, xm);         /* VS0 = r' = RN(N*M + B), B = A or -A */
++    x_vmovq_rx(c, w, HR_RAX, VS0);
++    /* an exact zero is +0 in RN for the guest's sum but would come out -0 after the neg_n flip */
++    j[nj++] = emit_range_jcc(c, sz, HR_RAX, 0, fp_elo[sz], fp_ehi[sz], !neg_n);
++    j_known = emit_inexact_known(c, fl);
++    emit_fma_residual(c, sz, flip_b, rn, rm, ra, fl);
++    x_patch_here(c, j_known);
+     if (neg_n) {
+         x_btc_imm(c, w, HR_RAX, w ? 63 : 31);
++        x_vmovq_xr(c, w, xd, HR_RAX);
++    } else {
++        vc_scalar_zx(c, sz, xd, VS0);
+     }
+-    fp_put(c, rd, ra, fs_bytes(sz), HR_RAX);
++    macl_vc_put(c, rd, xd, true);
+     j_done = x_jmp(c);
+     for (int i = 0; i < nj; i++) {
+         x_patch_here(c, j[i]);
+     }
+     macl_slow_save_lite(c);
++    vc_xsave(c);
+     /* slow body: exact softfloat helper with the guest's sign rules */
+     v_ld(c, sz, rn, HR_RDI);
+     if (neg_n) {
+@@ -834,6 +935,8 @@ static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, in
+     x_call_abs(c, h_muladd[sz]);
+     fp_put(c, rd, ra, fs_bytes(sz), HR_RAX);
+     macl_slow_end_lite(c, -1);
++    vc_xrestore(c);
++    x_vld(c, xd, HR_ENV, MOFF_V(rd));
+     x_patch_here(c, j_done);
+     return true;
+ }
+@@ -1110,7 +1213,7 @@ static bool fp_rint_fast(MaclCtx *c, int sz, int mode, bool dyn, bool exact, con
+     if (exact) {
+         x_vex_rr(c, upp, 1, 0, 0, 0x2e, 1, 0, 0);     /* vucomis xmm1, xmm0 */
+         int j_ex = x_jcc(c, XC_E);
+-        x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++        emit_set_inexact(c, fl);
+         x_patch_here(c, j_ex);
+     }
+     x_vmovq_rx(c, w, HR_RAX, 1);
+@@ -1354,7 +1457,7 @@ static bool fp_cvtf_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sgn)
+     x_vex_rr(c, pp, 1, 1, 0, 0x2c, HR_RCX, 0, 0);     /* cvtt{s,s}{s,d}2si rcx, xmm0 */
+     x_alu_rr(c, XA_CMP, 1, HR_RCX, HR_RDX);
+     j_ex = x_jcc(c, XC_E);
+-    x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++    emit_set_inexact(c, fl);
+     x_patch_here(c, j_ex);
+     x_vmovq_rx(c, w, HR_RAX, 0);
+     fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
+@@ -1407,7 +1510,7 @@ static bool fp_fcvt_size_fast(MaclCtx *c, bool to_double, int rn, int rd)
+         x_vex_rr(c, 2, 1, 0, 0, 0x5a, 2, 0, 1);       /* cvtss2sd xmm2, xmm1 */
+         x_vex_rr(c, 1, 1, 0, 0, 0x2e, 2, 0, 0);       /* vucomisd xmm2, xmm0 */
+         j_ex = x_jcc(c, XC_E);
+-        x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(FPST_A64), 0x10);
++        emit_set_inexact(c, FPST_A64);
+         x_patch_here(c, j_ex);
+         x_vmovq_rx(c, 0, HR_RAX, 1);
+         fp_put(c, rd, rd, 4, HR_RAX);
+@@ -1612,7 +1715,7 @@ static bool fp_fcvt_int_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sg
+     j_done = x_jmp(c);
+     x_patch_here(c, j_ix1);
+     x_patch_here(c, j_ix2);
+-    x_alu_mi(c, XA_OR, 0, HR_ENV, MOFF_FPST(fl), 0x10);
++    emit_set_inexact(c, fl);
+     x_mov_rr(c, 1, HR_RAX, HR_RCX);
+     int j_ix_done = x_jmp(c);
+     for (int i = 0; i < nj; i++) {
+@@ -1809,7 +1912,27 @@ static bool tr_cvt(MaclCtx *c)
+ 
+ /* --------------------------------------------------------------- driver */
+ 
++static bool tr_fp_insn(MaclCtx *c);
++
++/*
++ * Every instruction of this seam takes part in the shared V-register cache run (macl-vcache.h):
++ * forms that use it keep values in XMM0..XMM12 across FP and SIMD instructions; every other form
++ * touches nothing in the cache, so macl_vc_end drops the mapping after it.
++ */
+ bool macl_tr_fp(MaclCtx *c)
++{
++    bool ok;
++
++    if (c->dc.fp_excp_el != 0) {
++        return false;
++    }
++    macl_vc_begin(c);
++    ok = tr_fp_insn(c);
++    macl_vc_end(c, ok);
++    return ok;
++}
++
++static bool tr_fp_insn(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+     uint32_t op6 = (insn >> 16) & 0x3f;
+-- 
+2.56.1
+

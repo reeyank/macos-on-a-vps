@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:17:18 +0000
+Subject: [PATCH 218/225] macl mem: inline TLB probes honour the MemOp's
+ alignment (LDXP/LDAXP Xt pair, SCTLR.A)
+
+System-mode loads and stores passed an alignment mask of 0 to emit_probe,
+so a MemOp that demands alignment only faulted on the slow path (TLB
+miss). On a TLB hit a misaligned 'ldaxp x2, x18, [x30]' (MO_128 |
+MO_ALIGN) loaded instead of taking the alignment fault TCG raises
+(ESR ISS 0x21). TCG's TLB compare folds memop_tlb_alignment_bits into
+every access; do the same in acc_probe. Accesses without MO_ALIGN emit
+the same code as before. Found by the difftest system runner with the new
+secondary-vCPU TLB stress (ldst, 16K smp2, intermittent), deterministic
+once the TLB is primed by an aligned load to the same page.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index f2a9317..280e9a6 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -416,6 +416,8 @@ static MemStub *acc_probe(MaclCtx *c, const MemAcc *a, uint32_t keep_clean, uint
+ 
+     /* destinations allocated for this access are not written yet: keep their old dirtiness */
+     snap.dirty &= ~keep_clean | dirty_before;
++    /* as TCG's TLB compare: a MemOp that demands alignment (MO_ALIGN, SCTLR.A) misses on a misaligned address */
++    a_mask |= (1u << memop_tlb_alignment_bits(a->mop, false)) - 1;
+     if (!use_stub(c)) {
+         emit_slow(c, a, &snap, -1);
+         return NULL;
+-- 
+2.56.1
+

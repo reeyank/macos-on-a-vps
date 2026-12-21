@@ -1,0 +1,1505 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:06:40 +0000
+Subject: [PATCH 073/225] macl tier2: recorded-x86 IR, encoder recording mode
+ and round-trip test
+
+Every x_* helper in macl-x86.h records one IR op (kind + tagged operands)
+when macl_rec_active is set, with labels/relocs as explicit operands and
+raw primitives for not-yet-converted seam sites.  macl-rec.c re-emits the
+recorded op list through the same helpers at the same code address and,
+with QEMU_MACL_REC_TEST=1, compares it byte for byte with the tier-1 code
+(printing tb pc, offset, hex and both disassemblies, then aborting), and
+prints an IR op-kind stats summary.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-rec.c | 518 ++++++++++++++++++++++++++++++
+ target/arm/tcg/macl/macl-rec.h | 192 +++++++++++
+ target/arm/tcg/macl/macl-x86.h | 560 ++++++++++++++++++++++++++++-----
+ 3 files changed, 1193 insertions(+), 77 deletions(-)
+ create mode 100644 target/arm/tcg/macl/macl-rec.c
+ create mode 100644 target/arm/tcg/macl/macl-rec.h
+
+diff --git a/target/arm/tcg/macl/macl-rec.c b/target/arm/tcg/macl/macl-rec.c
+new file mode 100644
+index 0000000..bc444c1
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-rec.c
+@@ -0,0 +1,518 @@
++/*
++ * MACL tier 2: x86-IR recorder, mirror re-emitter and round-trip proof
++ * (QEMU_MACL_REC_TEST=1).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++#include "macl-rec.h"
++
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++__thread MaclRec *macl_rec_active;
++
++static int rec_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char *e = getenv("QEMU_MACL_REC_TEST");
++        enabled = e && !strcmp(e, "1");
++    }
++    return enabled;
++}
++
++static const char *const xk_names[XK_MAX] = {
++    [XK_E8] = "e8", [XK_E32] = "e32", [XK_E64] = "e64",
++    [XK_OPC] = "opc", [XK_MEM] = "mem", [XK_MEMX] = "memx",
++    [XK_RR] = "rr", [XK_RM] = "rm", [XK_RMX] = "rmx", [XK_VEX] = "vex",
++    [XK_MOV_RR] = "mov_rr", [XK_LD] = "ld", [XK_ST] = "st",
++    [XK_ST8] = "st8", [XK_ST16] = "st16",
++    [XK_LDZX8] = "ldzx8", [XK_LDZX16] = "ldzx16",
++    [XK_LDSX8] = "ldsx8", [XK_LDSX16] = "ldsx16", [XK_LDSX32] = "ldsx32",
++    [XK_MOVZX8] = "movzx8", [XK_MOVZX16] = "movzx16",
++    [XK_MOVSX8] = "movsx8", [XK_MOVSX16] = "movsx16", [XK_MOVSX32] = "movsx32",
++    [XK_MOV_RI] = "mov_ri", [XK_ST_I] = "st_i", [XK_LEA] = "lea", [XK_LEAX] = "leax",
++    [XK_ALU_RR] = "alu_rr", [XK_ALU_RM] = "alu_rm", [XK_ALU_MR] = "alu_mr",
++    [XK_ALU_RI] = "alu_ri", [XK_ALU_MI] = "alu_mi",
++    [XK_TEST_RR] = "test_rr", [XK_TEST_RI] = "test_ri", [XK_BT_RI] = "bt_ri",
++    [XK_SHIFT_RI] = "shift_ri", [XK_SHIFT_CL] = "shift_cl", [XK_GRP3] = "grp3",
++    [XK_IMUL_RR] = "imul_rr", [XK_SETCC] = "setcc", [XK_CMOV] = "cmov",
++    [XK_BSWAP] = "bswap", [XK_LZCNT] = "lzcnt", [XK_TZCNT] = "tzcnt",
++    [XK_POPCNT] = "popcnt",
++    [XK_JCC] = "jcc", [XK_JMP] = "jmp", [XK_PATCH_HERE] = "patch_here",
++    [XK_PATCH_TO] = "patch_to", [XK_JMP_ABS] = "jmp_abs", [XK_JMP_R] = "jmp_r",
++    [XK_CALL_ABS] = "call_abs", [XK_CALL_ABS_TMP] = "call_abs_tmp",
++    [XK_VEX_RR] = "vex_rr", [XK_VEX_RM] = "vex_rm",
++    [XK_NOP] = "nop", [XK_UD2] = "ud2", [XK_LAHF] = "lahf", [XK_SAHF] = "sahf",
++    [XK_ADD_AL_I8] = "add_al_i8", [XK_FLAG_CMC] = "cmc", [XK_FLAG_CLC] = "clc",
++    [XK_FLAG_STC] = "stc", [XK_CDQ] = "cdq", [XK_CQO] = "cqo",
++    [XK_PUSH_IMM8] = "push_imm8", [XK_PUSH_IMM32] = "push_imm32",
++    [XK_POPFQ] = "popfq", [XK_PUSH_REG] = "push_reg", [XK_POP_REG] = "pop_reg",
++    [XK_MB_LOCK_OR_RSP] = "mb_lock_or_rsp", [XK_MOV_R16_IMM16] = "mov_r16_imm16",
++    [XK_SHRD_IMM] = "shrd_imm", [XK_BT_REG_IMM] = "bt_reg_imm",
++    [XK_BTR_IMM] = "btr_imm", [XK_BT_MEM_IMM] = "bt_mem_imm",
++    [XK_ALU_MI8] = "alu_mi8", [XK_ST8_IMM] = "st8_imm", [XK_TEST_MEM] = "test_mem",
++    [XK_IMUL_RRI] = "imul_rri", [XK_ST_IMM_RMX] = "st_imm_rmx",
++    [XK_RORX_IMM] = "rorx_imm", [XK_VEX_RR_IMM8] = "vex_rr_imm8",
++    [XK_VPSH_IMM] = "vpsh_imm",
++    [XK_HERE] = "here", [XK_LEA_RIP32] = "lea_rip32", [XK_MEM_RIP32] = "mem_rip32",
++    [XK_JMP_RIP_IND] = "jmp_rip_ind", [XK_JMP_PLACEHOLDER] = "jmp_placeholder",
++    [XK_PATCH_SLOT_DISP] = "patch_slot_disp", [XK_PATCH_IMM32] = "patch_imm32",
++    [XK_PAD] = "pad",
++};
++
++/* --------------------------------------------------------------- stats */
++
++static uint64_t rec_tbs, rec_bytes, rec_nops;
++static uint64_t rec_kind_counts[XK_MAX];
++
++void macl_rec_summary(void)
++{
++    static int printed;
++    uint64_t tbs = __atomic_load_n(&rec_tbs, __ATOMIC_RELAXED);
++
++    if (!tbs || __atomic_exchange_n(&printed, 1, __ATOMIC_RELAXED)) {
++        return;
++    }
++    fprintf(stderr, "MACL-REC stats: tbs=%" PRIu64 " bytes=%" PRIu64 " ops=%" PRIu64 "\n",
++            tbs, __atomic_load_n(&rec_bytes, __ATOMIC_RELAXED),
++            __atomic_load_n(&rec_nops, __ATOMIC_RELAXED));
++    fprintf(stderr, "MACL-REC kinds:");
++    for (int k = 0; k < XK_MAX; k++) {
++        uint64_t c = __atomic_load_n(&rec_kind_counts[k], __ATOMIC_RELAXED);
++        if (c) {
++            fprintf(stderr, " %s=%" PRIu64, xk_names[k] ? xk_names[k] : "?", c);
++        }
++    }
++    fprintf(stderr, "\n");
++}
++
++static void rec_atexit_register(void)
++{
++    static gsize once;
++    if (g_once_init_enter(&once)) {
++        atexit(macl_rec_summary);
++        g_once_init_leave(&once, 1);
++    }
++}
++
++/* --------------------------------------------------------------- record API */
++
++void macl_rec_push(MaclRec *r, MaclCtx *c, int kind, int n, const MaclXOpnd *ops)
++{
++    if (r->nops == r->cap_ops) {
++        r->cap_ops = r->cap_ops ? r->cap_ops * 2 : 1024;
++        r->ops = g_renew(MaclXOp, r->ops, r->cap_ops);
++    }
++    MaclXOp *op = &r->ops[r->nops++];
++    op->kind = (uint8_t)kind;
++    op->n = (uint8_t)n;
++    op->pos = (int32_t)(c->p - c->buf);
++    for (int i = 0; i < n; i++) {
++        op->o[i] = ops[i];
++    }
++}
++
++int macl_rec_label_new(MaclRec *r, MaclCtx *c)
++{
++    if (r->nlbl == r->cap_labels) {
++        r->cap_labels = r->cap_labels ? r->cap_labels * 2 : 256;
++        r->labels = g_renew(MaclXLabel, r->labels, r->cap_labels);
++    }
++    int id = (int)r->nlbl++;
++    r->labels[id].rec_field = -1;
++    r->labels[id].rec_target = -1;
++    r->labels[id].create_pos = (int32_t)(c->p - c->buf);
++    r->labels[id].kind = XL_FIXUP;
++    r->labels[id].bound = 0;
++    return id;
++}
++
++/* --------------------------------------------------------------- re-emitter */
++
++static inline int32_t oi(const MaclXOp *op, int n) { return (int32_t)op->o[n].u.imm; }
++static inline uint32_t ou32(const MaclXOp *op, int n) { return (uint32_t)op->o[n].u.imm; }
++static inline uint64_t ou64(const MaclXOp *op, int n) { return (uint64_t)op->o[n].u.imm; }
++static inline int oreg(const MaclXOp *op, int n) { return op->o[n].u.reg; }
++static inline int olbl(const MaclXOp *op, int n) { return op->o[n].u.label; }
++static inline int obase(const MaclXOp *op, int n) { return op->o[n].u.mem.base; }
++static inline int oindex(const MaclXOp *op, int n) { return op->o[n].u.mem.index; }
++static inline int oshift(const MaclXOp *op, int n) { return op->o[n].u.mem.shift; }
++static inline int32_t odisp(const MaclXOp *op, int n) { return op->o[n].u.mem.disp; }
++static inline uintptr_t oloc(const MaclXOp *op, int n) { return (uintptr_t)op->o[n].u.loc; }
++
++static inline int res_field(const MaclXOp *op, int n, const int32_t *ef)
++{
++    const MaclXOpnd *x = &op->o[n];
++    if (x->tag == XO_LABEL) {
++        int f = ef[x->u.label];
++        g_assert(f >= 0);
++        return f;
++    }
++    return (int)x->u.imm;
++}
++
++static inline int res_target(const MaclXOp *op, int n, const int32_t *et)
++{
++    const MaclXOpnd *x = &op->o[n];
++    if (x->tag == XO_LABEL) {
++        int t = et[x->u.label];
++        g_assert(t >= 0);
++        return t;
++    }
++    return (int)x->u.imm;
++}
++
++static void reemit_op(MaclCtx *ec, const MaclXOp *op, int32_t *ef, int32_t *et)
++{
++    int f0;
++
++    switch (op->kind) {
++    case XK_E8: x_e8(ec, (uint8_t)oi(op, 0)); break;
++    case XK_E32: x_e32(ec, ou32(op, 0)); break;
++    case XK_E64: x_e64(ec, ou64(op, 0)); break;
++    case XK_OPC: x_opc(ec, oi(op, 0), oi(op, 1), oreg(op, 2), oreg(op, 3), oreg(op, 4)); break;
++    case XK_MEM: x_mem(ec, oreg(op, 0), obase(op, 1), odisp(op, 1)); break;
++    case XK_MEMX: x_memx(ec, oreg(op, 0), obase(op, 1), oindex(op, 1), oshift(op, 1), odisp(op, 1)); break;
++    case XK_RR: x_rr(ec, oi(op, 0), oi(op, 1), oreg(op, 2), oreg(op, 3)); break;
++    case XK_RM: x_rm(ec, oi(op, 0), oi(op, 1), oreg(op, 2), obase(op, 3), odisp(op, 3)); break;
++    case XK_RMX: x_rmx(ec, oi(op, 0), oi(op, 1), oreg(op, 2), obase(op, 3), oindex(op, 3), oshift(op, 3), odisp(op, 3)); break;
++    case XK_VEX: {
++        int fl = oi(op, 0);
++        x_vex(ec, fl & 0xff, (fl >> 8) & 0xff, (fl >> 16) & 0xff, (fl >> 24) & 0xff,
++              oreg(op, 1), oreg(op, 2), oreg(op, 3), oreg(op, 4));
++        break;
++    }
++    case XK_MOV_RR: x_mov_rr(ec, oi(op, 0), oreg(op, 1), oreg(op, 2)); break;
++    case XK_LD: x_ld(ec, oi(op, 0), oreg(op, 1), obase(op, 2), odisp(op, 2)); break;
++    case XK_ST: x_st(ec, oi(op, 0), oreg(op, 1), obase(op, 2), odisp(op, 2)); break;
++    case XK_ST8: x_st8(ec, oreg(op, 0), obase(op, 1), odisp(op, 1)); break;
++    case XK_ST16: x_st16(ec, oreg(op, 0), obase(op, 1), odisp(op, 1)); break;
++    case XK_LDZX8: x_ldzx8(ec, oreg(op, 0), obase(op, 1), odisp(op, 1)); break;
++    case XK_LDZX16: x_ldzx16(ec, oreg(op, 0), obase(op, 1), odisp(op, 1)); break;
++    case XK_LDSX8: x_ldsx8(ec, oi(op, 0), oreg(op, 1), obase(op, 2), odisp(op, 2)); break;
++    case XK_LDSX16: x_ldsx16(ec, oi(op, 0), oreg(op, 1), obase(op, 2), odisp(op, 2)); break;
++    case XK_LDSX32: x_ldsx32(ec, oreg(op, 0), obase(op, 1), odisp(op, 1)); break;
++    case XK_MOVZX8: x_movzx8(ec, oreg(op, 0), oreg(op, 1)); break;
++    case XK_MOVZX16: x_movzx16(ec, oreg(op, 0), oreg(op, 1)); break;
++    case XK_MOVSX8: x_movsx8(ec, oi(op, 0), oreg(op, 1), oreg(op, 2)); break;
++    case XK_MOVSX16: x_movsx16(ec, oi(op, 0), oreg(op, 1), oreg(op, 2)); break;
++    case XK_MOVSX32: x_movsx32(ec, oreg(op, 0), oreg(op, 1)); break;
++    case XK_MOV_RI: x_mov_ri(ec, oreg(op, 0), ou64(op, 1)); break;
++    case XK_ST_I: x_st_i(ec, oi(op, 0), obase(op, 1), odisp(op, 1), oi(op, 2)); break;
++    case XK_LEA: x_lea(ec, oi(op, 0), oreg(op, 1), obase(op, 2), odisp(op, 2)); break;
++    case XK_LEAX: x_leax(ec, oi(op, 0), oreg(op, 1), obase(op, 2), oindex(op, 2), oshift(op, 2), odisp(op, 2)); break;
++    case XK_ALU_RR: x_alu_rr(ec, oi(op, 0), oi(op, 1), oreg(op, 2), oreg(op, 3)); break;
++    case XK_ALU_RM: x_alu_rm(ec, oi(op, 0), oi(op, 1), oreg(op, 2), obase(op, 3), odisp(op, 3)); break;
++    case XK_ALU_MR: x_alu_mr(ec, oi(op, 0), oi(op, 1), obase(op, 3), odisp(op, 3), oreg(op, 2)); break;
++    case XK_ALU_RI: x_alu_ri(ec, oi(op, 0), oi(op, 1), oreg(op, 2), oi(op, 3)); break;
++    case XK_ALU_MI: x_alu_mi(ec, oi(op, 0), oi(op, 1), obase(op, 2), odisp(op, 2), oi(op, 3)); break;
++    case XK_TEST_RR: x_test_rr(ec, oi(op, 0), oreg(op, 1), oreg(op, 2)); break;
++    case XK_TEST_RI: x_test_ri(ec, oi(op, 0), oreg(op, 1), oi(op, 2)); break;
++    case XK_BT_RI: x_bt_ri(ec, oi(op, 0), oreg(op, 1), oi(op, 2)); break;
++    case XK_SHIFT_RI: x_shift_ri(ec, oi(op, 0), oi(op, 1), oreg(op, 2), oi(op, 3)); break;
++    case XK_SHIFT_CL: x_shift_cl(ec, oi(op, 0), oi(op, 1), oreg(op, 2)); break;
++    case XK_GRP3: x_grp3(ec, oi(op, 0), oi(op, 1), oreg(op, 2)); break;
++    case XK_IMUL_RR: x_imul_rr(ec, oi(op, 0), oreg(op, 1), oreg(op, 2)); break;
++    case XK_SETCC: x_setcc(ec, oi(op, 0), oreg(op, 1)); break;
++    case XK_CMOV: x_cmov(ec, oi(op, 0), oi(op, 1), oreg(op, 2), oreg(op, 3)); break;
++    case XK_BSWAP: x_bswap(ec, oi(op, 0), oreg(op, 1)); break;
++    case XK_LZCNT: x_lzcnt(ec, oi(op, 0), oreg(op, 1), oreg(op, 2)); break;
++    case XK_TZCNT: x_tzcnt(ec, oi(op, 0), oreg(op, 1), oreg(op, 2)); break;
++    case XK_POPCNT: x_popcnt(ec, oi(op, 0), oreg(op, 1), oreg(op, 2)); break;
++    case XK_JCC:
++        f0 = x_jcc(ec, oi(op, 0));
++        ef[olbl(op, 1)] = f0;
++        break;
++    case XK_JMP:
++        f0 = x_jmp(ec);
++        ef[olbl(op, 0)] = f0;
++        break;
++    case XK_PATCH_HERE: {
++        int tgt = (int)(ec->p - ec->buf);
++        if (op->o[0].tag == XO_LABEL) {
++            et[olbl(op, 0)] = tgt;
++        }
++        x_patch_here_raw(ec, res_field(op, 0, ef));
++        break;
++    }
++    case XK_PATCH_TO: {
++        int field = res_field(op, 0, ef);
++        int tgt = res_target(op, 1, et);
++        if (op->o[0].tag == XO_LABEL) {
++            et[olbl(op, 0)] = tgt;
++        }
++        x_patch_to_raw(ec, field, tgt);
++        break;
++    }
++    case XK_JMP_ABS: x_jmp_abs(ec, (const void *)oloc(op, 0)); break;
++    case XK_JMP_R: x_jmp_r(ec, oreg(op, 0)); break;
++    case XK_CALL_ABS: x_call_abs(ec, (const void *)oloc(op, 0)); break;
++    case XK_CALL_ABS_TMP: x_call_abs_tmp(ec, (const void *)oloc(op, 0), oreg(op, 1)); break;
++    case XK_VEX_RR: {
++        int fl = oi(op, 0);
++        x_vex_rr(ec, fl & 0xff, (fl >> 8) & 0xff, (fl >> 16) & 0xff, (fl >> 24) & 0xff,
++                 oi(op, 1), oreg(op, 2), oreg(op, 3), oreg(op, 4));
++        break;
++    }
++    case XK_VEX_RM: {
++        int fl = oi(op, 0);
++        x_vex_rm(ec, fl & 0xff, (fl >> 8) & 0xff, (fl >> 16) & 0xff, (fl >> 24) & 0xff,
++                 oi(op, 1), oreg(op, 2), oreg(op, 3), obase(op, 4), odisp(op, 4));
++        break;
++    }
++    case XK_NOP: x_nop(ec); break;
++    case XK_UD2: x_ud2(ec); break;
++    case XK_LAHF: x_lahf(ec); break;
++    case XK_SAHF: x_sahf(ec); break;
++    case XK_ADD_AL_I8: x_add_al_i8(ec, (int8_t)oi(op, 0)); break;
++    case XK_FLAG_CMC: x_flag_cmc(ec); break;
++    case XK_FLAG_CLC: x_flag_clc(ec); break;
++    case XK_FLAG_STC: x_flag_stc(ec); break;
++    case XK_CDQ: x_cdq(ec); break;
++    case XK_CQO: x_cqo(ec); break;
++    case XK_PUSH_IMM8: x_push_imm8(ec, (int8_t)oi(op, 0)); break;
++    case XK_PUSH_IMM32: x_push_imm32(ec, oi(op, 0)); break;
++    case XK_POPFQ: x_popfq(ec); break;
++    case XK_PUSH_REG: x_push_reg(ec, oreg(op, 0)); break;
++    case XK_POP_REG: x_pop_reg(ec, oreg(op, 0)); break;
++    case XK_MB_LOCK_OR_RSP: x_mb_lock_or_rsp(ec); break;
++    case XK_MOV_R16_IMM16: x_mov_r16_imm16(ec, oreg(op, 0), (uint16_t)oi(op, 1)); break;
++    case XK_SHRD_IMM: x_shrd_imm(ec, oi(op, 0), oreg(op, 1), oreg(op, 2), oi(op, 3)); break;
++    case XK_BT_REG_IMM: x_bt_reg_imm(ec, oi(op, 0), oreg(op, 1), oi(op, 2)); break;
++    case XK_BTR_IMM: x_btr_imm(ec, oi(op, 0), oreg(op, 1), oi(op, 2)); break;
++    case XK_BT_MEM_IMM: x_bt_mem_imm(ec, oi(op, 0), obase(op, 1), odisp(op, 1), oi(op, 2)); break;
++    case XK_ALU_MI8: x_alu_mi8(ec, oi(op, 0), obase(op, 1), odisp(op, 1), (int8_t)oi(op, 2)); break;
++    case XK_ST8_IMM: x_st8_imm(ec, obase(op, 0), odisp(op, 0), (uint8_t)oi(op, 1)); break;
++    case XK_TEST_MEM: x_test_mem(ec, oi(op, 0), obase(op, 1), odisp(op, 1), oi(op, 2)); break;
++    case XK_IMUL_RRI: x_imul_rri(ec, oi(op, 0), oreg(op, 1), oreg(op, 2), oi(op, 3)); break;
++    case XK_ST_IMM_RMX:
++        x_st_imm_rmx(ec, oi(op, 0), obase(op, 1), oindex(op, 1), oshift(op, 1), odisp(op, 1), ou32(op, 2));
++        break;
++    case XK_RORX_IMM: x_rorx_imm(ec, oi(op, 0), oreg(op, 1), oreg(op, 2), oi(op, 3)); break;
++    case XK_VEX_RR_IMM8: {
++        int fl = oi(op, 0);
++        x_vex_rr_imm8(ec, fl & 0xff, (fl >> 8) & 0xff, (fl >> 16) & 0xff, (fl >> 24) & 0xff,
++                      oi(op, 1), oreg(op, 2), oreg(op, 3), oreg(op, 4), oi(op, 5));
++        break;
++    }
++    case XK_VPSH_IMM: x_vpsh_imm(ec, oi(op, 0), oreg(op, 1), oreg(op, 2), oi(op, 3)); break;
++    case XK_HERE:
++        et[olbl(op, 0)] = (int32_t)(ec->p - ec->buf);
++        break;
++    case XK_LEA_RIP32:
++        f0 = x_lea_rip32(ec, oi(op, 0), oreg(op, 1));
++        ef[olbl(op, 2)] = f0;
++        break;
++    case XK_MEM_RIP32:
++        f0 = x_mem_rip32(ec, oi(op, 0), oi(op, 1), oreg(op, 2), oi(op, 3));
++        ef[olbl(op, 4)] = f0;
++        break;
++    case XK_JMP_RIP_IND:
++        f0 = x_jmp_rip_ind(ec);
++        ef[olbl(op, 0)] = f0;
++        break;
++    case XK_JMP_PLACEHOLDER:
++        (void)x_jmp_placeholder(ec);
++        break;
++    case XK_PATCH_SLOT_DISP: {
++        int field = res_field(op, 0, ef);
++        int at = res_target(op, 1, et);
++        int32_t off;
++        memcpy(&off, ec->buf + field, 4);
++        off += at - (field + 4);
++        memcpy(ec->buf + field, &off, 4);
++        break;
++    }
++    case XK_PATCH_IMM32: {
++        int32_t imm = oi(op, 1);
++        memcpy(ec->buf + oi(op, 0), &imm, 4);
++        break;
++    }
++    case XK_PAD: x_pad(ec, oi(op, 0), oi(op, 1), (uint8_t)oi(op, 2)); break;
++    default:
++        fprintf(stderr, "MACL-REC: unknown IR op kind %u\n", op->kind);
++        abort();
++    }
++}
++
++/* --------------------------------------------------------------- test driver */
++
++static __thread uint8_t *tls_saved;
++static __thread size_t tls_saved_cap;
++static __thread int32_t *tls_ef, *tls_et;
++static __thread size_t tls_et_cap;
++
++static void rec_dump_bytes(const uint8_t *buf, size_t len, size_t at, const char *name)
++{
++    size_t lo = at > 32 ? at - 32 : 0;
++    size_t hi = at + 32 < len ? at + 32 : len;
++
++    fprintf(stderr, "  %s bytes [%" PRIu64 "..%" PRIu64 "):", name,
++            (uint64_t)lo, (uint64_t)hi);
++    for (size_t i = lo; i < hi; i++) {
++        fprintf(stderr, "%s%02x", (i % 16 == 0) ? "\n    " : " ", buf[i]);
++    }
++    fprintf(stderr, "\n");
++}
++
++static void rec_dump_disasm(const uint8_t *buf, size_t len, const char *name)
++{
++    char tmpl[] = "/tmp/macl-rec-XXXXXX";
++    int fd = mkstemp(tmpl);
++    size_t off = 0;
++
++    fprintf(stderr, "  %s disassembly (%" PRIu64 " bytes):\n", name, (uint64_t)len);
++    if (fd < 0) {
++        fprintf(stderr, "    (mkstemp failed: %s)\n", strerror(errno));
++        rec_dump_bytes(buf, len, 0, name);
++        return;
++    }
++    while (off < len) {
++        ssize_t w = write(fd, buf + off, len - off);
++        if (w <= 0) {
++            break;
++        }
++        off += (size_t)w;
++    }
++    close(fd);
++    {
++        char cmd[512];
++        snprintf(cmd, sizeof(cmd),
++                 "objdump -D -b binary -m i386:x86-64 -M intel %s 2>/dev/null | cat", tmpl);
++        FILE *fp = popen(cmd, "r");
++        if (fp) {
++            char line[1024];
++            while (fgets(line, sizeof(line), fp)) {
++                fputs(line, stderr);
++            }
++            pclose(fp);
++        } else {
++            fprintf(stderr, "    (objdump unavailable)\n");
++            rec_dump_bytes(buf, len, 0, name);
++        }
++    }
++    unlink(tmpl);
++}
++
++void macl_rec_begin(MaclCtx *c)
++{
++    static __thread MaclRec *tls_rec;
++    MaclRec *r;
++
++    if (!rec_enabled()) {
++        return;
++    }
++    if (!tls_rec) {
++        tls_rec = g_new0(MaclRec, 1);
++        rec_atexit_register();
++    }
++    r = tls_rec;
++    r->mirror = true;
++    r->busy = false;
++    r->ctx = c;
++    r->nops = 0;
++    r->nlbl = 0;
++    r->mark_nops = 0;
++    r->mark_nlbl = 0;
++    macl_rec_active = r;
++}
++
++void macl_rec_abort(MaclCtx *c)
++{
++    MaclRec *r = macl_rec_active;
++
++    macl_rec_active = NULL;
++    if (r) {
++        r->busy = false;
++    }
++}
++
++void macl_rec_end(MaclCtx *c)
++{
++    MaclRec *r = macl_rec_active;
++    MaclCtx ec;
++    size_t len = (size_t)(c->p - c->buf);
++    uint8_t *saved;
++    int32_t *ef, *et;
++
++    if (!r) {
++        return;
++    }
++    macl_rec_active = NULL;
++    r->busy = false;
++
++    /*
++     * Re-emit into the same buffer address: address-dependent encodings (rel32 call/jmp,
++     * alignment padding, ...) then compute the identical bytes when the IR is faithful.
++     * Keep a copy of the tier-1 bytes for the comparison; the re-emitted bytes replace them
++     * (they are identical when the test passes).
++     */
++    if (tls_saved_cap < len + 16) {
++        tls_saved_cap = len + 64;
++        tls_saved = g_renew(uint8_t, tls_saved, tls_saved_cap);
++    }
++    saved = tls_saved;
++    memcpy(saved, c->buf, len);
++
++    if (tls_et_cap < r->nlbl) {
++        tls_et_cap = r->nlbl + 64;
++        tls_ef = g_renew(int32_t, tls_ef, tls_et_cap);
++        tls_et = g_renew(int32_t, tls_et, tls_et_cap);
++    }
++    ef = tls_ef;
++    et = tls_et;
++    for (size_t i = 0; i < r->nlbl; i++) {
++        ef[i] = -1;
++        et[i] = -1;
++    }
++
++    memset(&ec, 0, sizeof(ec));
++    ec.buf = ec.p = c->buf;
++    ec.pc_first = c->pc_first;
++
++    for (size_t i = 0; i < r->nops; i++) {
++        reemit_op(&ec, &r->ops[i], ef, et);
++    }
++
++    {
++        size_t len2 = (size_t)(ec.p - ec.buf);
++        int same = (len2 == len) && (len == 0 || memcmp(saved, ec.buf, len) == 0);
++        if (!same) {
++            size_t at = 0;
++            size_t n = len < len2 ? len : len2;
++            while (at < n && saved[at] == ec.buf[at]) {
++                at++;
++            }
++            fprintf(stderr,
++                    "MACL-REC MISMATCH tb_pc=%016" PRIx64 " diff_offset=%" PRIu64
++                    " tier_len=%" PRIu64 " reemit_len=%" PRIu64 " nops=%" PRIu64 "\n",
++                    (uint64_t)c->pc_first, (uint64_t)at, (uint64_t)len, (uint64_t)len2,
++                    (uint64_t)r->nops);
++            if (at < len) {
++                fprintf(stderr, "  tier-1 first diff byte=%02x", saved[at]);
++            }
++            if (at < len2) {
++                fprintf(stderr, "  reemit first diff byte=%02x", ec.buf[at]);
++            }
++            fprintf(stderr, "\n");
++            rec_dump_bytes(saved, len, at, "tier-1");
++            rec_dump_bytes(ec.buf, len2, at, "reemit");
++            rec_dump_disasm(saved, len, "tier-1");
++            rec_dump_disasm(ec.buf, len2, "reemit");
++            fflush(stderr);
++            abort();
++        }
++    }
++
++    __atomic_fetch_add(&rec_tbs, 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&rec_bytes, len, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&rec_nops, r->nops, __ATOMIC_RELAXED);
++    for (size_t i = 0; i < r->nops; i++) {
++        __atomic_fetch_add(&rec_kind_counts[r->ops[i].kind], 1, __ATOMIC_RELAXED);
++    }
++}
+diff --git a/target/arm/tcg/macl/macl-rec.h b/target/arm/tcg/macl/macl-rec.h
+new file mode 100644
+index 0000000..0549e56
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-rec.h
+@@ -0,0 +1,192 @@
++/*
++ * MACL tier 2: recorded-x86 IR for the macl-x86.h encoder.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * With macl_rec_active set, every x_* encoder helper records one IR op (kind + operands)
++ * instead of (or, in mirror/test mode, in addition to) emitting bytes.  Labels returned by
++ * x_jcc/x_jmp/x_here/x_*_rip32 and generic reloc handles are small positive ints tagged with
++ * MACL_LABEL_TAG; raw byte offsets are always below the tag.  macl-rec.c re-emits a recorded
++ * op list through the same x_* helpers with the recorder disabled, and with
++ * QEMU_MACL_REC_TEST=1 compares the re-emitted bytes against the tier-1 code for every TB.
++ */
++#ifndef MACL_REC_H
++#define MACL_REC_H
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++
++typedef struct MaclRec MaclRec;
++
++#define MACL_LABEL_TAG 0x40000000
++
++static inline bool macl_is_label(int v)
++{
++    return v >= MACL_LABEL_TAG && v < 0x7fffffff;
++}
++static inline int macl_label_make(int idx) { return MACL_LABEL_TAG | idx; }
++static inline int macl_label_idx(int v) { return v & ~MACL_LABEL_TAG; }
++
++/* operand tags */
++enum MaclXOpndTag {
++    XO_NONE = 0,
++    XO_IMM,      /* immediate / small control operand */
++    XO_REG,      /* physical host register (GPR 0..15 or XMM 0..15) */
++    XO_VREG,     /* virtual register id >= 16 (reserved for tier-2 allocation) */
++    XO_LABEL,    /* index into rec->labels */
++    XO_MEM,      /* base + index*(1<<shift) + disp; index -1 = none */
++    XO_RELOC,    /* absolute host code/helper address */
++};
++
++typedef struct MaclXOpnd {
++    uint8_t tag;
++    union {
++        int64_t imm;
++        int32_t reg;
++        int32_t label;
++        uint64_t loc;
++        struct {
++            int32_t base;
++            int32_t index;
++            int8_t shift;
++            int32_t disp;
++        } mem;
++    } u;
++} MaclXOpnd;
++
++typedef struct MaclXOp {
++    uint8_t kind;
++    uint8_t n;
++    int32_t pos;            /* tier-1 byte offset when recorded */
++    MaclXOpnd o[6];
++} MaclXOp;
++
++typedef struct MaclXLabel {
++    int32_t rec_field;      /* tier-1 byte offset of the rel32 field, -1 for position labels */
++    int32_t rec_target;     /* tier-1 byte offset of the bound target, -1 unbound */
++    int32_t create_pos;     /* tier-1 byte offset at creation (rollback) */
++    uint8_t kind;           /* XL_FIXUP (rel32 field) or XL_POS (position marker) */
++    uint8_t bound;
++} MaclXLabel;
++
++enum { XL_FIXUP, XL_POS };
++
++/* one kind per x86 encoder form (x_* helper) */
++enum MaclXKind {
++    XK_E8, XK_E32, XK_E64, XK_OPC, XK_MEM, XK_MEMX,
++    XK_RR, XK_RM, XK_RMX, XK_VEX,
++    XK_MOV_RR, XK_LD, XK_ST, XK_ST8, XK_ST16, XK_LDZX8, XK_LDZX16,
++    XK_LDSX8, XK_LDSX16, XK_LDSX32,
++    XK_MOVZX8, XK_MOVZX16, XK_MOVSX8, XK_MOVSX16, XK_MOVSX32,
++    XK_MOV_RI, XK_ST_I, XK_LEA, XK_LEAX,
++    XK_ALU_RR, XK_ALU_RM, XK_ALU_MR, XK_ALU_RI, XK_ALU_MI,
++    XK_TEST_RR, XK_TEST_RI, XK_BT_RI, XK_SHIFT_RI, XK_SHIFT_CL,
++    XK_GRP3, XK_IMUL_RR, XK_SETCC, XK_CMOV, XK_BSWAP,
++    XK_LZCNT, XK_TZCNT, XK_POPCNT,
++    XK_JCC, XK_JMP, XK_PATCH_HERE, XK_PATCH_TO, XK_JMP_ABS, XK_JMP_R,
++    XK_CALL_ABS, XK_CALL_ABS_TMP, XK_VEX_RR, XK_VEX_RM,
++    XK_NOP, XK_UD2, XK_LAHF, XK_SAHF, XK_ADD_AL_I8,
++    XK_FLAG_CMC, XK_FLAG_CLC, XK_FLAG_STC, XK_CDQ, XK_CQO,
++    XK_PUSH_IMM8, XK_PUSH_IMM32, XK_POPFQ, XK_PUSH_REG, XK_POP_REG,
++    XK_MB_LOCK_OR_RSP, XK_MOV_R16_IMM16, XK_SHRD_IMM, XK_BT_REG_IMM,
++    XK_BTR_IMM, XK_BT_MEM_IMM, XK_ALU_MI8, XK_ST8_IMM, XK_TEST_MEM,
++    XK_IMUL_RRI, XK_ST_IMM_RMX, XK_RORX_IMM, XK_VEX_RR_IMM8, XK_VPSH_IMM,
++    XK_HERE, XK_LEA_RIP32, XK_MEM_RIP32, XK_JMP_RIP_IND, XK_JMP_PLACEHOLDER,
++    XK_PATCH_SLOT_DISP, XK_PATCH_IMM32, XK_PAD,
++    XK_MAX
++};
++
++struct MaclRec {
++    bool mirror;            /* true: also emit tier-1 bytes (test mode) */
++    bool busy;              /* nested helper inside a mirror-mode emission */
++    MaclCtx *ctx;
++    MaclXOp *ops;
++    size_t nops, cap_ops;
++    MaclXLabel *labels;
++    size_t nlbl, cap_labels;
++    size_t mark_nops, mark_nlbl;    /* per-instruction rollback marks */
++};
++
++extern __thread MaclRec *macl_rec_active;
++
++/* core driver hooks */
++void macl_rec_begin(MaclCtx *c);
++void macl_rec_end(MaclCtx *c);
++void macl_rec_abort(MaclCtx *c);
++void macl_rec_summary(void);    /* atexit (system mode) / macl_stats_exit (user mode) */
++
++static inline void macl_rec_insn_begin(MaclCtx *c)
++{
++    MaclRec *r = macl_rec_active;
++    if (r) {
++        r->mark_nops = r->nops;
++        r->mark_nlbl = r->nlbl;
++    }
++}
++
++static inline void macl_rec_rollback(MaclCtx *c)
++{
++    MaclRec *r = macl_rec_active;
++    if (r) {
++        r->nops = r->mark_nops;
++        r->nlbl = r->mark_nlbl;
++    }
++}
++
++/* recording entry points (out of line: only called while recording) */
++void macl_rec_push(MaclRec *r, MaclCtx *c, int kind, int n, const MaclXOpnd *ops);
++int macl_rec_label_new(MaclRec *r, MaclCtx *c);
++
++/* operand constructors */
++#define XO_I(v) ((MaclXOpnd){ .tag = XO_IMM, .u.imm = (int64_t)(v) })
++#define XO_U(v) ((MaclXOpnd){ .tag = XO_IMM, .u.imm = (int64_t)(uint64_t)(v) })
++#define XO_R(v) ((MaclXOpnd){ .tag = ((v) >= 16 ? XO_VREG : XO_REG), .u.reg = (int32_t)(v) })
++#define XO_L(v) ((MaclXOpnd){ .tag = XO_LABEL, .u.label = (int32_t)(v) })
++#define XO_P(v) ((MaclXOpnd){ .tag = XO_RELOC, .u.loc = (uint64_t)(uintptr_t)(v) })
++#define XO_M(base, index, shift, disp) \
++    ((MaclXOpnd){ .tag = XO_MEM, .u.mem = { (base), (index), (shift), (disp) } })
++#define XO_Z(v) (macl_is_label(v) ? XO_L(macl_label_idx(v)) : XO_I(v))
++
++typedef struct MaclXRecGuard {
++    MaclRec *r;
++} MaclXRecGuard;
++
++static inline void macl_xrec_guard_end(MaclXRecGuard *g)
++{
++    if (g->r) {
++        g->r->busy = false;
++    }
++}
++
++/* Every x_* helper starts with XREC(...) (or XREC0 for no-operand forms). */
++#define XREC(c, kind, ...) \
++    MaclXRecGuard macl_xg_ __attribute__((cleanup(macl_xrec_guard_end))) = { NULL }; \
++    do { \
++        MaclRec *macl_r_ = macl_rec_active; \
++        if (macl_r_ && !macl_r_->busy) { \
++            MaclXOpnd macl_o_[] = { __VA_ARGS__ }; \
++            macl_rec_push(macl_r_, (c), (kind), \
++                          (int)(sizeof(macl_o_) / sizeof(macl_o_[0])), macl_o_); \
++            if (!macl_r_->mirror) { \
++                return; \
++            } \
++            macl_r_->busy = true; \
++            macl_xg_.r = macl_r_; \
++        } \
++    } while (0)
++
++#define XREC0(c, kind) \
++    MaclXRecGuard macl_xg_ __attribute__((cleanup(macl_xrec_guard_end))) = { NULL }; \
++    do { \
++        MaclRec *macl_r_ = macl_rec_active; \
++        if (macl_r_ && !macl_r_->busy) { \
++            macl_rec_push(macl_r_, (c), (kind), 0, NULL); \
++            if (!macl_r_->mirror) { \
++                return; \
++            } \
++            macl_r_->busy = true; \
++            macl_xg_.r = macl_r_; \
++        } \
++    } while (0)
++
++#endif
+diff --git a/target/arm/tcg/macl/macl-x86.h b/target/arm/tcg/macl/macl-x86.h
+index f82c23b..9ce4de2 100644
+--- a/target/arm/tcg/macl/macl-x86.h
++++ b/target/arm/tcg/macl/macl-x86.h
+@@ -4,10 +4,15 @@
+  *
+  * All emitters append at c->p.  Register numbers are the hardware numbers.
+  * Operand size: w=1 -> 64-bit, w=0 -> 32-bit (upper half zeroed, like A64 W regs).
++ *
++ * Tier 2: when macl_rec_active is set every helper records one IR op into the recorder
++ * (macl-rec.h); in mirror mode (QEMU_MACL_REC_TEST=1) it still emits the tier-1 bytes.
+  */
+ #ifndef MACL_X86_H
+ #define MACL_X86_H
+ 
++#include "macl-rec.h"
++
+ enum {
+     HR_RAX, HR_RCX, HR_RDX, HR_RBX, HR_RSP, HR_RBP, HR_RSI, HR_RDI,
+     HR_R8, HR_R9, HR_R10, HR_R11, HR_R12, HR_R13, HR_R14, HR_R15,
+@@ -35,12 +40,25 @@ enum { XS_ROL, XS_ROR, XS_RCL, XS_RCR, XS_SHL, XS_SHR, XS_SAL_, XS_SAR };
+ #define X_0F3A 0x4000
+ #define X_LOCK 0x8000
+ 
+-static inline void x_e8(MaclCtx *c, uint8_t v) { *c->p++ = v; }
+-static inline void x_e32(MaclCtx *c, uint32_t v) { memcpy(c->p, &v, 4); c->p += 4; }
+-static inline void x_e64(MaclCtx *c, uint64_t v) { memcpy(c->p, &v, 8); c->p += 8; }
++static inline void x_e8(MaclCtx *c, uint8_t v)
++{
++    XREC(c, XK_E8, XO_I(v));
++    *c->p++ = v;
++}
++static inline void x_e32(MaclCtx *c, uint32_t v)
++{
++    XREC(c, XK_E32, XO_U(v));
++    memcpy(c->p, &v, 4); c->p += 4;
++}
++static inline void x_e64(MaclCtx *c, uint64_t v)
++{
++    XREC(c, XK_E64, XO_U(v));
++    memcpy(c->p, &v, 8); c->p += 8;
++}
+ 
+ static inline void x_opc(MaclCtx *c, int opc, int w, int reg, int index, int base)
+ {
++    XREC(c, XK_OPC, XO_I(opc), XO_I(w), XO_R(reg), XO_R(index), XO_R(base));
+     int rex = 0x40 | (w << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3);
+     if (opc & X_LOCK) x_e8(c, 0xf0);
+     if (opc & X_66) x_e8(c, 0x66);
+@@ -58,6 +76,7 @@ static inline void x_opc(MaclCtx *c, int opc, int w, int reg, int index, int bas
+ /* ModRM for [base + disp] */
+ static inline void x_mem(MaclCtx *c, int reg, int base, int32_t disp)
+ {
++    XREC(c, XK_MEM, XO_R(reg), XO_M(base, -1, 0, disp));
+     int mod = (disp == 0 && (base & 7) != 5) ? 0 : (disp == (int8_t)disp ? 1 : 2);
+     x_e8(c, (mod << 6) | ((reg & 7) << 3) | (base & 7));
+     if ((base & 7) == 4) x_e8(c, 0x24);
+@@ -66,6 +85,7 @@ static inline void x_mem(MaclCtx *c, int reg, int base, int32_t disp)
+ /* ModRM+SIB for [base + index*(1<<shift) + disp]; index must not be RSP */
+ static inline void x_memx(MaclCtx *c, int reg, int base, int index, int shift, int32_t disp)
+ {
++    XREC(c, XK_MEMX, XO_R(reg), XO_M(base, index, shift, disp));
+     int mod = (disp == 0 && (base & 7) != 5) ? 0 : (disp == (int8_t)disp ? 1 : 2);
+     x_e8(c, (mod << 6) | ((reg & 7) << 3) | 4);
+     x_e8(c, (shift << 6) | ((index & 7) << 3) | (base & 7));
+@@ -74,31 +94,101 @@ static inline void x_memx(MaclCtx *c, int reg, int base, int index, int shift, i
+ 
+ /* generic forms */
+ static inline void x_rr(MaclCtx *c, int opc, int w, int reg, int rm)
+-{ x_opc(c, opc, w, reg, 0, rm); x_e8(c, 0xc0 | ((reg & 7) << 3) | (rm & 7)); }
++{
++    XREC(c, XK_RR, XO_I(opc), XO_I(w), XO_R(reg), XO_R(rm));
++    x_opc(c, opc, w, reg, 0, rm); x_e8(c, 0xc0 | ((reg & 7) << 3) | (rm & 7));
++}
+ static inline void x_rm(MaclCtx *c, int opc, int w, int reg, int base, int32_t disp)
+-{ x_opc(c, opc, w, reg, 0, base); x_mem(c, reg, base, disp); }
++{
++    XREC(c, XK_RM, XO_I(opc), XO_I(w), XO_R(reg), XO_M(base, -1, 0, disp));
++    x_opc(c, opc, w, reg, 0, base); x_mem(c, reg, base, disp);
++}
+ static inline void x_rmx(MaclCtx *c, int opc, int w, int reg, int base, int index, int shift, int32_t disp)
+-{ x_opc(c, opc, w, reg, index, base); x_memx(c, reg, base, index, shift, disp); }
++{
++    XREC(c, XK_RMX, XO_I(opc), XO_I(w), XO_R(reg), XO_M(base, index, shift, disp));
++    x_opc(c, opc, w, reg, index, base); x_memx(c, reg, base, index, shift, disp);
++}
+ 
+ /* moves */
+-static inline void x_mov_rr(MaclCtx *c, int w, int d, int s) { if (d != s || !w) x_rr(c, 0x8b, w, d, s); }
+-static inline void x_ld(MaclCtx *c, int w, int d, int base, int32_t disp) { x_rm(c, 0x8b, w, d, base, disp); }
+-static inline void x_st(MaclCtx *c, int w, int s, int base, int32_t disp) { x_rm(c, 0x89, w, s, base, disp); }
+-static inline void x_st8(MaclCtx *c, int s, int base, int32_t disp) { x_rm(c, 0x88 | X_B8, 0, s, base, disp); }
+-static inline void x_st16(MaclCtx *c, int s, int base, int32_t disp) { x_rm(c, 0x89 | X_66, 0, s, base, disp); }
+-static inline void x_ldzx8(MaclCtx *c, int d, int base, int32_t disp) { x_rm(c, 0xb6 | X_0F, 0, d, base, disp); }
+-static inline void x_ldzx16(MaclCtx *c, int d, int base, int32_t disp) { x_rm(c, 0xb7 | X_0F, 0, d, base, disp); }
+-static inline void x_ldsx8(MaclCtx *c, int w, int d, int base, int32_t disp) { x_rm(c, 0xbe | X_0F, w, d, base, disp); }
+-static inline void x_ldsx16(MaclCtx *c, int w, int d, int base, int32_t disp) { x_rm(c, 0xbf | X_0F, w, d, base, disp); }
+-static inline void x_ldsx32(MaclCtx *c, int d, int base, int32_t disp) { x_rm(c, 0x63, 1, d, base, disp); }
+-static inline void x_movzx8(MaclCtx *c, int d, int s) { x_rr(c, 0xb6 | X_0F | X_B8, 0, d, s); }
+-static inline void x_movzx16(MaclCtx *c, int d, int s) { x_rr(c, 0xb7 | X_0F, 0, d, s); }
+-static inline void x_movsx8(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xbe | X_0F | X_B8, w, d, s); }
+-static inline void x_movsx16(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xbf | X_0F, w, d, s); }
+-static inline void x_movsx32(MaclCtx *c, int d, int s) { x_rr(c, 0x63, 1, d, s); }
++static inline void x_mov_rr(MaclCtx *c, int w, int d, int s)
++{
++    XREC(c, XK_MOV_RR, XO_I(w), XO_R(d), XO_R(s));
++    if (d != s || !w) x_rr(c, 0x8b, w, d, s);
++}
++static inline void x_ld(MaclCtx *c, int w, int d, int base, int32_t disp)
++{
++    XREC(c, XK_LD, XO_I(w), XO_R(d), XO_M(base, -1, 0, disp));
++    x_rm(c, 0x8b, w, d, base, disp);
++}
++static inline void x_st(MaclCtx *c, int w, int s, int base, int32_t disp)
++{
++    XREC(c, XK_ST, XO_I(w), XO_R(s), XO_M(base, -1, 0, disp));
++    x_rm(c, 0x89, w, s, base, disp);
++}
++static inline void x_st8(MaclCtx *c, int s, int base, int32_t disp)
++{
++    XREC(c, XK_ST8, XO_R(s), XO_M(base, -1, 0, disp));
++    x_rm(c, 0x88 | X_B8, 0, s, base, disp);
++}
++static inline void x_st16(MaclCtx *c, int s, int base, int32_t disp)
++{
++    XREC(c, XK_ST16, XO_R(s), XO_M(base, -1, 0, disp));
++    x_rm(c, 0x89 | X_66, 0, s, base, disp);
++}
++static inline void x_ldzx8(MaclCtx *c, int d, int base, int32_t disp)
++{
++    XREC(c, XK_LDZX8, XO_R(d), XO_M(base, -1, 0, disp));
++    x_rm(c, 0xb6 | X_0F, 0, d, base, disp);
++}
++static inline void x_ldzx16(MaclCtx *c, int d, int base, int32_t disp)
++{
++    XREC(c, XK_LDZX16, XO_R(d), XO_M(base, -1, 0, disp));
++    x_rm(c, 0xb7 | X_0F, 0, d, base, disp);
++}
++static inline void x_ldsx8(MaclCtx *c, int w, int d, int base, int32_t disp)
++{
++    XREC(c, XK_LDSX8, XO_I(w), XO_R(d), XO_M(base, -1, 0, disp));
++    x_rm(c, 0xbe | X_0F, w, d, base, disp);
++}
++static inline void x_ldsx16(MaclCtx *c, int w, int d, int base, int32_t disp)
++{
++    XREC(c, XK_LDSX16, XO_I(w), XO_R(d), XO_M(base, -1, 0, disp));
++    x_rm(c, 0xbf | X_0F, w, d, base, disp);
++}
++static inline void x_ldsx32(MaclCtx *c, int d, int base, int32_t disp)
++{
++    XREC(c, XK_LDSX32, XO_R(d), XO_M(base, -1, 0, disp));
++    x_rm(c, 0x63, 1, d, base, disp);
++}
++static inline void x_movzx8(MaclCtx *c, int d, int s)
++{
++    XREC(c, XK_MOVZX8, XO_R(d), XO_R(s));
++    x_rr(c, 0xb6 | X_0F | X_B8, 0, d, s);
++}
++static inline void x_movzx16(MaclCtx *c, int d, int s)
++{
++    XREC(c, XK_MOVZX16, XO_R(d), XO_R(s));
++    x_rr(c, 0xb7 | X_0F, 0, d, s);
++}
++static inline void x_movsx8(MaclCtx *c, int w, int d, int s)
++{
++    XREC(c, XK_MOVSX8, XO_I(w), XO_R(d), XO_R(s));
++    x_rr(c, 0xbe | X_0F | X_B8, w, d, s);
++}
++static inline void x_movsx16(MaclCtx *c, int w, int d, int s)
++{
++    XREC(c, XK_MOVSX16, XO_I(w), XO_R(d), XO_R(s));
++    x_rr(c, 0xbf | X_0F, w, d, s);
++}
++static inline void x_movsx32(MaclCtx *c, int d, int s)
++{
++    XREC(c, XK_MOVSX32, XO_R(d), XO_R(s));
++    x_rr(c, 0x63, 1, d, s);
++}
+ /* mov reg, imm: never touches EFLAGS */
+ static inline void x_mov_ri(MaclCtx *c, int d, uint64_t imm)
+ {
++    XREC(c, XK_MOV_RI, XO_R(d), XO_U(imm));
+     if (imm == (uint32_t)imm) {
+         x_opc(c, 0xb8 + (d & 7), 0, 0, 0, d); x_e32(c, imm);
+     } else if ((int64_t)imm == (int32_t)imm) {
+@@ -109,70 +199,230 @@ static inline void x_mov_ri(MaclCtx *c, int d, uint64_t imm)
+ }
+ /* mov dword/qword [base+disp], simm32 */
+ static inline void x_st_i(MaclCtx *c, int w, int base, int32_t disp, int32_t imm)
+-{ x_opc(c, 0xc7, w, 0, 0, base); x_mem(c, 0, base, disp); x_e32(c, imm); }
+-static inline void x_lea(MaclCtx *c, int w, int d, int base, int32_t disp) { x_rm(c, 0x8d, w, d, base, disp); }
++{
++    XREC(c, XK_ST_I, XO_I(w), XO_M(base, -1, 0, disp), XO_I(imm));
++    x_opc(c, 0xc7, w, 0, 0, base); x_mem(c, 0, base, disp); x_e32(c, imm);
++}
++static inline void x_lea(MaclCtx *c, int w, int d, int base, int32_t disp)
++{
++    XREC(c, XK_LEA, XO_I(w), XO_R(d), XO_M(base, -1, 0, disp));
++    x_rm(c, 0x8d, w, d, base, disp);
++}
+ static inline void x_leax(MaclCtx *c, int w, int d, int base, int index, int shift, int32_t disp)
+-{ x_rmx(c, 0x8d, w, d, base, index, shift, disp); }
++{
++    XREC(c, XK_LEAX, XO_I(w), XO_R(d), XO_M(base, index, shift, disp));
++    x_rmx(c, 0x8d, w, d, base, index, shift, disp);
++}
+ 
+ /* ALU: d = d op s (sets EFLAGS) */
+-static inline void x_alu_rr(MaclCtx *c, int op, int w, int d, int s) { x_rr(c, 0x03 + (op << 3), w, d, s); }
+-static inline void x_alu_rm(MaclCtx *c, int op, int w, int d, int base, int32_t disp) { x_rm(c, 0x03 + (op << 3), w, d, base, disp); }
+-static inline void x_alu_mr(MaclCtx *c, int op, int w, int base, int32_t disp, int s) { x_rm(c, 0x01 + (op << 3), w, s, base, disp); }
++static inline void x_alu_rr(MaclCtx *c, int op, int w, int d, int s)
++{
++    XREC(c, XK_ALU_RR, XO_I(op), XO_I(w), XO_R(d), XO_R(s));
++    x_rr(c, 0x03 + (op << 3), w, d, s);
++}
++static inline void x_alu_rm(MaclCtx *c, int op, int w, int d, int base, int32_t disp)
++{
++    XREC(c, XK_ALU_RM, XO_I(op), XO_I(w), XO_R(d), XO_M(base, -1, 0, disp));
++    x_rm(c, 0x03 + (op << 3), w, d, base, disp);
++}
++static inline void x_alu_mr(MaclCtx *c, int op, int w, int base, int32_t disp, int s)
++{
++    XREC(c, XK_ALU_MR, XO_I(op), XO_I(w), XO_R(s), XO_M(base, -1, 0, disp));
++    x_rm(c, 0x01 + (op << 3), w, s, base, disp);
++}
+ static inline void x_alu_ri(MaclCtx *c, int op, int w, int d, int32_t imm)
+ {
++    XREC(c, XK_ALU_RI, XO_I(op), XO_I(w), XO_R(d), XO_I(imm));
+     if (imm == (int8_t)imm) { x_opc(c, 0x83, w, 0, 0, d); x_e8(c, 0xc0 | (op << 3) | (d & 7)); x_e8(c, imm); }
+     else { x_opc(c, 0x81, w, 0, 0, d); x_e8(c, 0xc0 | (op << 3) | (d & 7)); x_e32(c, imm); }
+ }
+ static inline void x_alu_mi(MaclCtx *c, int op, int w, int base, int32_t disp, int32_t imm)
+ {
++    XREC(c, XK_ALU_MI, XO_I(op), XO_I(w), XO_M(base, -1, 0, disp), XO_I(imm));
+     if (imm == (int8_t)imm) { x_opc(c, 0x83, w, 0, 0, base); x_mem(c, op, base, disp); x_e8(c, imm); }
+     else { x_opc(c, 0x81, w, 0, 0, base); x_mem(c, op, base, disp); x_e32(c, imm); }
+ }
+-static inline void x_test_rr(MaclCtx *c, int w, int a, int b) { x_rr(c, 0x85, w, b, a); }
++static inline void x_test_rr(MaclCtx *c, int w, int a, int b)
++{
++    XREC(c, XK_TEST_RR, XO_I(w), XO_R(a), XO_R(b));
++    x_rr(c, 0x85, w, b, a);
++}
+ static inline void x_test_ri(MaclCtx *c, int w, int a, int32_t imm)
+-{ x_opc(c, 0xf7, w, 0, 0, a); x_e8(c, 0xc0 | (a & 7)); x_e32(c, imm); }
++{
++    XREC(c, XK_TEST_RI, XO_I(w), XO_R(a), XO_I(imm));
++    x_opc(c, 0xf7, w, 0, 0, a); x_e8(c, 0xc0 | (a & 7)); x_e32(c, imm);
++}
+ static inline void x_bt_ri(MaclCtx *c, int w, int a, int bit)
+-{ x_opc(c, 0xba | X_0F, w, 0, 0, a); x_e8(c, 0xe0 | (a & 7)); x_e8(c, bit); }
++{
++    XREC(c, XK_BT_RI, XO_I(w), XO_R(a), XO_I(bit));
++    x_opc(c, 0xba | X_0F, w, 0, 0, a); x_e8(c, 0xe0 | (a & 7)); x_e8(c, bit);
++}
+ /* shifts (set EFLAGS) */
+ static inline void x_shift_ri(MaclCtx *c, int op, int w, int d, int n)
+-{ x_opc(c, 0xc1, w, 0, 0, d); x_e8(c, 0xc0 | (op << 3) | (d & 7)); x_e8(c, n); }
++{
++    XREC(c, XK_SHIFT_RI, XO_I(op), XO_I(w), XO_R(d), XO_I(n));
++    x_opc(c, 0xc1, w, 0, 0, d); x_e8(c, 0xc0 | (op << 3) | (d & 7)); x_e8(c, n);
++}
+ static inline void x_shift_cl(MaclCtx *c, int op, int w, int d)
+-{ x_opc(c, 0xd3, w, 0, 0, d); x_e8(c, 0xc0 | (op << 3) | (d & 7)); }
++{
++    XREC(c, XK_SHIFT_CL, XO_I(op), XO_I(w), XO_R(d));
++    x_opc(c, 0xd3, w, 0, 0, d); x_e8(c, 0xc0 | (op << 3) | (d & 7));
++}
+ /* group 3: 2=not 3=neg 4=mul 5=imul 6=div 7=idiv (rdx:rax) */
+ static inline void x_grp3(MaclCtx *c, int op, int w, int r)
+-{ x_opc(c, 0xf7, w, 0, 0, r); x_e8(c, 0xc0 | (op << 3) | (r & 7)); }
+-static inline void x_imul_rr(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xaf | X_0F, w, d, s); }
+-static inline void x_setcc(MaclCtx *c, int cc, int r) { x_rr(c, (0x90 + cc) | X_0F | X_B8, 0, 0, r); }
+-static inline void x_cmov(MaclCtx *c, int cc, int w, int d, int s) { x_rr(c, (0x40 + cc) | X_0F, w, d, s); }
+-static inline void x_bswap(MaclCtx *c, int w, int r) { x_opc(c, (0xc8 + (r & 7)) | X_0F, w, 0, 0, r); }
+-static inline void x_lzcnt(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xbd | X_0F | X_F3, w, d, s); }
+-static inline void x_tzcnt(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xbc | X_0F | X_F3, w, d, s); }
+-static inline void x_popcnt(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xb8 | X_0F | X_F3, w, d, s); }
++{
++    XREC(c, XK_GRP3, XO_I(op), XO_I(w), XO_R(r));
++    x_opc(c, 0xf7, w, 0, 0, r); x_e8(c, 0xc0 | (op << 3) | (r & 7));
++}
++static inline void x_imul_rr(MaclCtx *c, int w, int d, int s)
++{
++    XREC(c, XK_IMUL_RR, XO_I(w), XO_R(d), XO_R(s));
++    x_rr(c, 0xaf | X_0F, w, d, s);
++}
++static inline void x_setcc(MaclCtx *c, int cc, int r)
++{
++    XREC(c, XK_SETCC, XO_I(cc), XO_R(r));
++    x_rr(c, (0x90 + cc) | X_0F | X_B8, 0, 0, r);
++}
++static inline void x_cmov(MaclCtx *c, int cc, int w, int d, int s)
++{
++    XREC(c, XK_CMOV, XO_I(cc), XO_I(w), XO_R(d), XO_R(s));
++    x_rr(c, (0x40 + cc) | X_0F, w, d, s);
++}
++static inline void x_bswap(MaclCtx *c, int w, int r)
++{
++    XREC(c, XK_BSWAP, XO_I(w), XO_R(r));
++    x_opc(c, (0xc8 + (r & 7)) | X_0F, w, 0, 0, r);
++}
++static inline void x_lzcnt(MaclCtx *c, int w, int d, int s)
++{
++    XREC(c, XK_LZCNT, XO_I(w), XO_R(d), XO_R(s));
++    x_rr(c, 0xbd | X_0F | X_F3, w, d, s);
++}
++static inline void x_tzcnt(MaclCtx *c, int w, int d, int s)
++{
++    XREC(c, XK_TZCNT, XO_I(w), XO_R(d), XO_R(s));
++    x_rr(c, 0xbc | X_0F | X_F3, w, d, s);
++}
++static inline void x_popcnt(MaclCtx *c, int w, int d, int s)
++{
++    XREC(c, XK_POPCNT, XO_I(w), XO_R(d), XO_R(s));
++    x_rr(c, 0xb8 | X_0F | X_F3, w, d, s);
++}
+ 
+-/* control flow.  Returns the offset (from c->buf) of the rel32 to patch. */
++/* control flow.  Returns the offset (from c->buf) of the rel32 to patch; label handle while recording. */
+ static inline int x_jcc(MaclCtx *c, int cc)
+-{ x_e8(c, 0x0f); x_e8(c, 0x80 + cc); x_e32(c, 0); return c->p - c->buf - 4; }
+-static inline int x_jmp(MaclCtx *c) { x_e8(c, 0xe9); x_e32(c, 0); return c->p - c->buf - 4; }
++{
++    MaclRec *r = macl_rec_active;
++    if (r && !r->busy) {
++        int lbl = macl_rec_label_new(r, c);
++        MaclXOpnd o[] = { XO_I(cc), XO_L(lbl) };
++        macl_rec_push(r, c, XK_JCC, 2, o);
++        if (!r->mirror) return macl_label_make(lbl);
++        r->busy = true;
++        x_e8(c, 0x0f); x_e8(c, 0x80 + cc); x_e32(c, 0);
++        int off = (int)(c->p - c->buf - 4);
++        r->busy = false;
++        r->labels[lbl].rec_field = off;
++        return macl_label_make(lbl);
++    }
++    x_e8(c, 0x0f); x_e8(c, 0x80 + cc); x_e32(c, 0);
++    return (int)(c->p - c->buf - 4);
++}
++static inline int x_jmp(MaclCtx *c)
++{
++    MaclRec *r = macl_rec_active;
++    if (r && !r->busy) {
++        int lbl = macl_rec_label_new(r, c);
++        MaclXOpnd o[] = { XO_L(lbl) };
++        macl_rec_push(r, c, XK_JMP, 1, o);
++        if (!r->mirror) return macl_label_make(lbl);
++        r->busy = true;
++        x_e8(c, 0xe9); x_e32(c, 0);
++        int off = (int)(c->p - c->buf - 4);
++        r->busy = false;
++        r->labels[lbl].rec_field = off;
++        return macl_label_make(lbl);
++    }
++    x_e8(c, 0xe9); x_e32(c, 0);
++    return (int)(c->p - c->buf - 4);
++}
++static inline void x_patch_here_raw(MaclCtx *c, int off)
++{
++    int32_t rel = (int32_t)((c->p - c->buf) - (off + 4));
++    memcpy(c->buf + off, &rel, 4);
++}
++static inline void x_patch_to_raw(MaclCtx *c, int off, int target_off)
++{
++    int32_t rel = (int32_t)(target_off - (off + 4));
++    memcpy(c->buf + off, &rel, 4);
++}
+ /* make the rel32 at 'off' point to the current position */
+ static inline void x_patch_here(MaclCtx *c, int off)
+-{ int32_t rel = (c->p - c->buf) - (off + 4); memcpy(c->buf + off, &rel, 4); }
++{
++    MaclRec *r = macl_rec_active;
++    if (r && !r->busy) {
++        MaclXOpnd o[] = { XO_Z(off) };
++        macl_rec_push(r, c, XK_PATCH_HERE, 1, o);
++        if (!r->mirror) return;
++        r->busy = true;
++        int field = off;
++        if (macl_is_label(off)) {
++            int li = macl_label_idx(off);
++            field = r->labels[li].rec_field;
++            r->labels[li].rec_target = (int32_t)(c->p - c->buf);
++            r->labels[li].bound = 1;
++        }
++        x_patch_here_raw(c, field);
++        r->busy = false;
++        return;
++    }
++    x_patch_here_raw(c, off);
++}
+ static inline void x_patch_to(MaclCtx *c, int off, int target_off)
+-{ int32_t rel = target_off - (off + 4); memcpy(c->buf + off, &rel, 4); }
++{
++    MaclRec *r = macl_rec_active;
++    if (r && !r->busy) {
++        MaclXOpnd o[] = { XO_Z(off), XO_Z(target_off) };
++        macl_rec_push(r, c, XK_PATCH_TO, 2, o);
++        if (!r->mirror) return;
++        r->busy = true;
++        int field = macl_is_label(off) ? r->labels[macl_label_idx(off)].rec_field : off;
++        int tgt = macl_is_label(target_off)
++                  ? r->labels[macl_label_idx(target_off)].rec_target : target_off;
++        if (macl_is_label(off)) {
++            int li = macl_label_idx(off);
++            r->labels[li].rec_target = tgt;
++            r->labels[li].bound = 1;
++        }
++        x_patch_to_raw(c, field, tgt);
++        r->busy = false;
++        return;
++    }
++    x_patch_to_raw(c, off, target_off);
++}
+ static inline void x_jmp_abs(MaclCtx *c, const void *target)
+ {
++    XREC(c, XK_JMP_ABS, XO_P(target));
+     int64_t rel = (const uint8_t *)target - (c->p + 5);
+     if (rel == (int32_t)rel) { x_e8(c, 0xe9); x_e32(c, rel); }
+     else { x_mov_ri(c, HR_RAX, (uintptr_t)target); x_e8(c, 0xff); x_e8(c, 0xe0); }
+ }
+-static inline void x_jmp_r(MaclCtx *c, int r) { x_opc(c, 0xff, 0, 0, 0, r); x_e8(c, 0xe0 | (r & 7)); }
++static inline void x_jmp_r(MaclCtx *c, int r)
++{
++    XREC(c, XK_JMP_R, XO_R(r));
++    x_opc(c, 0xff, 0, 0, 0, r); x_e8(c, 0xe0 | (r & 7));
++}
+ static inline void x_call_abs_tmp(MaclCtx *c, const void *target, int tmp)
+ {
++    XREC(c, XK_CALL_ABS_TMP, XO_P(target), XO_R(tmp));
+     int64_t rel = (const uint8_t *)target - (c->p + 5);
+     if (rel == (int32_t)rel) { x_e8(c, 0xe8); x_e32(c, rel); }
+     else { x_mov_ri(c, tmp, (uintptr_t)target); x_opc(c, 0xff, 0, 0, 0, tmp); x_e8(c, 0xd0 | (tmp & 7)); }
+ }
+ static inline void x_call_abs(MaclCtx *c, const void *target)
+ {
++    XREC(c, XK_CALL_ABS, XO_P(target));
+     x_call_abs_tmp(c, target, HR_RAX);
+ }
+ 
+@@ -183,6 +433,8 @@ static inline void x_call_abs(MaclCtx *c, const void *target)
+  */
+ static inline void x_vex(MaclCtx *c, int pp, int map, int w, int l, int reg, int vvvv, int index, int base)
+ {
++    XREC(c, XK_VEX, XO_I(pp | (map << 8) | (w << 16) | (l << 24)),
++         XO_R(reg), XO_R(vvvv), XO_R(index), XO_R(base));
+     int r = !(reg >> 3 & 1), x = !(index >> 3 & 1), b = !(base >> 3 & 1);
+     if (map == 1 && !w && x && b) {
+         x_e8(c, 0xc5); x_e8(c, (r << 7) | ((~vvvv & 15) << 3) | (l << 2) | pp);
+@@ -192,56 +444,115 @@ static inline void x_vex(MaclCtx *c, int pp, int map, int w, int l, int reg, int
+     }
+ }
+ static inline void x_vex_rr(MaclCtx *c, int pp, int map, int w, int l, int opc, int reg, int vvvv, int rm)
+-{ x_vex(c, pp, map, w, l, reg, vvvv, 0, rm); x_e8(c, opc); x_e8(c, 0xc0 | ((reg & 7) << 3) | (rm & 7)); }
++{
++    XREC(c, XK_VEX_RR, XO_I(pp | (map << 8) | (w << 16) | (l << 24)),
++         XO_I(opc), XO_R(reg), XO_R(vvvv), XO_R(rm));
++    x_vex(c, pp, map, w, l, reg, vvvv, 0, rm); x_e8(c, opc); x_e8(c, 0xc0 | ((reg & 7) << 3) | (rm & 7));
++}
+ static inline void x_vex_rm(MaclCtx *c, int pp, int map, int w, int l, int opc, int reg, int vvvv, int base, int32_t disp)
+-{ x_vex(c, pp, map, w, l, reg, vvvv, 0, base); x_e8(c, opc); x_mem(c, reg, base, disp); }
++{
++    XREC(c, XK_VEX_RM, XO_I(pp | (map << 8) | (w << 16) | (l << 24)),
++         XO_I(opc), XO_R(reg), XO_R(vvvv), XO_M(base, -1, 0, disp));
++    x_vex(c, pp, map, w, l, reg, vvvv, 0, base); x_e8(c, opc); x_mem(c, reg, base, disp);
++}
+ 
+ /*
+  * Named helpers for every hand-built x86 form the seam files used to emit through raw
+  * x_e8/x_e32/x_e64/x_opc/x_mem bytes or direct c->buf writes (tier2 recorder step 1).
+  * Each is byte-identical to the sequence it replaces.
+  */
+-static inline void x_nop(MaclCtx *c) { x_e8(c, 0x90); }
+-static inline void x_ud2(MaclCtx *c) { x_e8(c, 0x0f); x_e8(c, 0x0b); }
+-static inline void x_lahf(MaclCtx *c) { x_e8(c, 0x9f); }
+-static inline void x_sahf(MaclCtx *c) { x_e8(c, 0x9e); }
+-static inline void x_add_al_i8(MaclCtx *c, int8_t imm) { x_e8(c, 0x04); x_e8(c, imm); }
+-static inline void x_flag_cmc(MaclCtx *c) { x_e8(c, 0xf5); }
+-static inline void x_flag_clc(MaclCtx *c) { x_e8(c, 0xf8); }
+-static inline void x_flag_stc(MaclCtx *c) { x_e8(c, 0xf9); }
+-static inline void x_cdq(MaclCtx *c) { x_e8(c, 0x99); }
+-static inline void x_cqo(MaclCtx *c) { x_e8(c, 0x48); x_e8(c, 0x99); }
+-static inline void x_push_imm8(MaclCtx *c, int8_t imm) { x_e8(c, 0x6a); x_e8(c, imm); }
+-static inline void x_push_imm32(MaclCtx *c, int32_t imm) { x_e8(c, 0x68); x_e32(c, imm); }
+-static inline void x_popfq(MaclCtx *c) { x_e8(c, 0x9d); }
+-static inline void x_push_reg(MaclCtx *c, int r) { x_opc(c, 0x50 + (r & 7), 0, 0, 0, r); }
+-static inline void x_pop_reg(MaclCtx *c, int r) { x_opc(c, 0x58 + (r & 7), 0, 0, 0, r); }
++static inline void x_nop(MaclCtx *c) { XREC0(c, XK_NOP); x_e8(c, 0x90); }
++static inline void x_ud2(MaclCtx *c) { XREC0(c, XK_UD2); x_e8(c, 0x0f); x_e8(c, 0x0b); }
++static inline void x_lahf(MaclCtx *c) { XREC0(c, XK_LAHF); x_e8(c, 0x9f); }
++static inline void x_sahf(MaclCtx *c) { XREC0(c, XK_SAHF); x_e8(c, 0x9e); }
++static inline void x_add_al_i8(MaclCtx *c, int8_t imm)
++{
++    XREC(c, XK_ADD_AL_I8, XO_I(imm));
++    x_e8(c, 0x04); x_e8(c, imm);
++}
++static inline void x_flag_cmc(MaclCtx *c) { XREC0(c, XK_FLAG_CMC); x_e8(c, 0xf5); }
++static inline void x_flag_clc(MaclCtx *c) { XREC0(c, XK_FLAG_CLC); x_e8(c, 0xf8); }
++static inline void x_flag_stc(MaclCtx *c) { XREC0(c, XK_FLAG_STC); x_e8(c, 0xf9); }
++static inline void x_cdq(MaclCtx *c) { XREC0(c, XK_CDQ); x_e8(c, 0x99); }
++static inline void x_cqo(MaclCtx *c) { XREC0(c, XK_CQO); x_e8(c, 0x48); x_e8(c, 0x99); }
++static inline void x_push_imm8(MaclCtx *c, int8_t imm)
++{
++    XREC(c, XK_PUSH_IMM8, XO_I(imm));
++    x_e8(c, 0x6a); x_e8(c, imm);
++}
++static inline void x_push_imm32(MaclCtx *c, int32_t imm)
++{
++    XREC(c, XK_PUSH_IMM32, XO_I(imm));
++    x_e8(c, 0x68); x_e32(c, imm);
++}
++static inline void x_popfq(MaclCtx *c) { XREC0(c, XK_POPFQ); x_e8(c, 0x9d); }
++static inline void x_push_reg(MaclCtx *c, int r)
++{
++    XREC(c, XK_PUSH_REG, XO_R(r));
++    x_opc(c, 0x50 + (r & 7), 0, 0, 0, r);
++}
++static inline void x_pop_reg(MaclCtx *c, int r)
++{
++    XREC(c, XK_POP_REG, XO_R(r));
++    x_opc(c, 0x58 + (r & 7), 0, 0, 0, r);
++}
+ /* lock or dword [rsp], 0: store-load barrier as TCG's x86 backend emits for TCG_MO_ST_LD */
+ static inline void x_mb_lock_or_rsp(MaclCtx *c)
+-{ x_e8(c, 0xf0); x_e8(c, 0x83); x_e8(c, 0x0c); x_e8(c, 0x24); x_e8(c, 0x00); }
++{
++    XREC0(c, XK_MB_LOCK_OR_RSP);
++    x_e8(c, 0xf0); x_e8(c, 0x83); x_e8(c, 0x0c); x_e8(c, 0x24); x_e8(c, 0x00);
++}
+ static inline void x_mov_r16_imm16(MaclCtx *c, int r, uint16_t imm)
+-{ x_opc(c, 0xc7 | X_66, 0, 0, 0, r); x_e8(c, 0xc0 | (r & 7)); x_e8(c, imm); x_e8(c, imm >> 8); }
++{
++    XREC(c, XK_MOV_R16_IMM16, XO_R(r), XO_I(imm));
++    x_opc(c, 0xc7 | X_66, 0, 0, 0, r); x_e8(c, 0xc0 | (r & 7)); x_e8(c, imm); x_e8(c, imm >> 8);
++}
+ static inline void x_shrd_imm(MaclCtx *c, int w, int d, int s, int imm)
+-{ x_rr(c, 0xac | X_0F, w, s, d); x_e8(c, imm); }
++{
++    XREC(c, XK_SHRD_IMM, XO_I(w), XO_R(d), XO_R(s), XO_I(imm));
++    x_rr(c, 0xac | X_0F, w, s, d); x_e8(c, imm);
++}
+ static inline void x_bt_reg_imm(MaclCtx *c, int w, int r, int bit)
+-{ x_rr(c, 0xba | X_0F, w, 4, r); x_e8(c, bit); }
++{
++    XREC(c, XK_BT_REG_IMM, XO_I(w), XO_R(r), XO_I(bit));
++    x_rr(c, 0xba | X_0F, w, 4, r); x_e8(c, bit);
++}
+ static inline void x_btr_imm(MaclCtx *c, int w, int r, int bit)
+-{ x_rr(c, 0xba | X_0F, w, 6, r); x_e8(c, bit); }
++{
++    XREC(c, XK_BTR_IMM, XO_I(w), XO_R(r), XO_I(bit));
++    x_rr(c, 0xba | X_0F, w, 6, r); x_e8(c, bit);
++}
+ static inline void x_bt_mem_imm(MaclCtx *c, int w, int base, int32_t disp, int bit)
+-{ x_rm(c, 0xba | X_0F, w, 4, base, disp); x_e8(c, bit); }
++{
++    XREC(c, XK_BT_MEM_IMM, XO_I(w), XO_M(base, -1, 0, disp), XO_I(bit));
++    x_rm(c, 0xba | X_0F, w, 4, base, disp); x_e8(c, bit);
++}
+ static inline void x_alu_mi8(MaclCtx *c, int op, int base, int32_t disp, int8_t imm)
+-{ x_opc(c, 0x80, 0, 0, 0, base); x_mem(c, op, base, disp); x_e8(c, imm); }
++{
++    XREC(c, XK_ALU_MI8, XO_I(op), XO_M(base, -1, 0, disp), XO_I(imm));
++    x_opc(c, 0x80, 0, 0, 0, base); x_mem(c, op, base, disp); x_e8(c, imm);
++}
+ static inline void x_st8_imm(MaclCtx *c, int base, int32_t disp, uint8_t imm)
+-{ x_opc(c, 0xc6, 0, 0, 0, base); x_mem(c, 0, base, disp); x_e8(c, imm); }
++{
++    XREC(c, XK_ST8_IMM, XO_M(base, -1, 0, disp), XO_I(imm));
++    x_opc(c, 0xc6, 0, 0, 0, base); x_mem(c, 0, base, disp); x_e8(c, imm);
++}
+ static inline void x_test_mem(MaclCtx *c, int w, int base, int32_t disp, int32_t imm)
+-{ x_opc(c, 0xf7, w, 0, 0, base); x_mem(c, 0, base, disp); x_e32(c, imm); }
++{
++    XREC(c, XK_TEST_MEM, XO_I(w), XO_M(base, -1, 0, disp), XO_I(imm));
++    x_opc(c, 0xf7, w, 0, 0, base); x_mem(c, 0, base, disp); x_e32(c, imm);
++}
+ static inline void x_imul_rri(MaclCtx *c, int w, int d, int s, int32_t imm)
+-{ x_rr(c, 0x69, w, d, s); x_e32(c, imm); }
++{
++    XREC(c, XK_IMUL_RRI, XO_I(w), XO_R(d), XO_R(s), XO_I(imm));
++    x_rr(c, 0x69, w, d, s); x_e32(c, imm);
++}
+ /* mov dword/qword/word/byte [base + index*(1<<shift) + disp], imm (size 0..3) */
+ static inline void x_st_imm_rmx(MaclCtx *c, int size, int base, int index, int shift,
+                                 int32_t disp, uint32_t imm)
+ {
+     static const int sti[] = { 0xc6, 0xc7 | X_66, 0xc7, 0xc7 };
++    XREC(c, XK_ST_IMM_RMX, XO_I(size), XO_M(base, index, shift, disp), XO_U(imm));
+     x_rmx(c, sti[size], size == 3, 0, base, index, shift, disp);
+     if (size == 0) {
+         x_e8(c, imm);
+@@ -252,12 +563,20 @@ static inline void x_st_imm_rmx(MaclCtx *c, int size, int base, int index, int s
+     }
+ }
+ static inline void x_rorx_imm(MaclCtx *c, int w, int d, int s, int n)
+-{ x_vex_rr(c, 3, 3, w, 0, 0xf0, d, 0, s); x_e8(c, n); }
++{
++    XREC(c, XK_RORX_IMM, XO_I(w), XO_R(d), XO_R(s), XO_I(n));
++    x_vex_rr(c, 3, 3, w, 0, 0xf0, d, 0, s); x_e8(c, n);
++}
+ static inline void x_vex_rr_imm8(MaclCtx *c, int pp, int map, int w, int l, int opc,
+                                  int reg, int vvvv, int rm, int imm8)
+-{ x_vex_rr(c, pp, map, w, l, opc, reg, vvvv, rm); x_e8(c, imm8); }
++{
++    XREC(c, XK_VEX_RR_IMM8, XO_I(pp | (map << 8) | (w << 16) | (l << 24)),
++         XO_I(opc), XO_R(reg), XO_R(vvvv), XO_R(rm), XO_I(imm8));
++    x_vex_rr(c, pp, map, w, l, opc, reg, vvvv, rm); x_e8(c, imm8);
++}
+ static inline void x_vpsh_imm(MaclCtx *c, int ext, int d, int s, int imm)
+ {
++    XREC(c, XK_VPSH_IMM, XO_I(ext), XO_R(d), XO_R(s), XO_I(imm));
+     x_vex(c, 1, 1, 0, 0, ext, d, 0, s);
+     x_e8(c, 0x71);
+     x_e8(c, 0xc0 | ((ext & 7) << 3) | (s & 7));
+@@ -265,10 +584,38 @@ static inline void x_vpsh_imm(MaclCtx *c, int ext, int d, int s, int imm)
+ }
+ 
+ /* position/relocation handles: raw byte offsets without a recorder, label ids with one */
+-static inline int x_here(MaclCtx *c) { return (int)(c->p - c->buf); }
++static inline int x_here(MaclCtx *c)
++{
++    MaclRec *r = macl_rec_active;
++    if (r && !r->busy) {
++        int lbl = macl_rec_label_new(r, c);
++        MaclXOpnd o[] = { XO_L(lbl) };
++        macl_rec_push(r, c, XK_HERE, 1, o);
++        r->labels[lbl].kind = XL_POS;
++        r->labels[lbl].rec_target = (int32_t)(c->p - c->buf);
++        r->labels[lbl].bound = 1;
++        return macl_label_make(lbl);
++    }
++    return (int)(c->p - c->buf);
++}
+ /* lea r, [rip + disp32] with a zero placeholder; returns the disp32 field handle */
+ static inline int x_lea_rip32(MaclCtx *c, int w, int reg)
+ {
++    MaclRec *r = macl_rec_active;
++    if (r && !r->busy) {
++        int lbl = macl_rec_label_new(r, c);
++        MaclXOpnd o[] = { XO_I(w), XO_R(reg), XO_L(lbl) };
++        macl_rec_push(r, c, XK_LEA_RIP32, 3, o);
++        if (!r->mirror) return macl_label_make(lbl);
++        r->busy = true;
++        x_opc(c, 0x8d, w, reg, 0, 0);
++        x_e8(c, ((reg & 7) << 3) | 5);
++        int pos = (int)(c->p - c->buf);
++        x_e32(c, 0);
++        r->busy = false;
++        r->labels[lbl].rec_field = pos;
++        return macl_label_make(lbl);
++    }
+     x_opc(c, 0x8d, w, reg, 0, 0);
+     x_e8(c, ((reg & 7) << 3) | 5);
+     int pos = (int)(c->p - c->buf);
+@@ -278,6 +625,21 @@ static inline int x_lea_rip32(MaclCtx *c, int w, int reg)
+ /* load/store/op r/m with [rip + disp32]; returns the disp32 field handle */
+ static inline int x_mem_rip32(MaclCtx *c, int opc, int w, int reg, int32_t disp)
+ {
++    MaclRec *r = macl_rec_active;
++    if (r && !r->busy) {
++        int lbl = macl_rec_label_new(r, c);
++        MaclXOpnd o[] = { XO_I(opc), XO_I(w), XO_R(reg), XO_I(disp), XO_L(lbl) };
++        macl_rec_push(r, c, XK_MEM_RIP32, 5, o);
++        if (!r->mirror) return macl_label_make(lbl);
++        r->busy = true;
++        x_opc(c, opc, w, reg, 0, 0);
++        x_e8(c, ((reg & 7) << 3) | 5);
++        int pos = (int)(c->p - c->buf);
++        x_e32(c, disp);
++        r->busy = false;
++        r->labels[lbl].rec_field = pos;
++        return macl_label_make(lbl);
++    }
+     x_opc(c, opc, w, reg, 0, 0);
+     x_e8(c, ((reg & 7) << 3) | 5);
+     int pos = (int)(c->p - c->buf);
+@@ -287,14 +649,41 @@ static inline int x_mem_rip32(MaclCtx *c, int opc, int w, int reg, int32_t disp)
+ /* jmp qword [rip + disp32] with a zero placeholder; returns the disp32 field handle */
+ static inline int x_jmp_rip_ind(MaclCtx *c)
+ {
++    MaclRec *r = macl_rec_active;
++    if (r && !r->busy) {
++        int lbl = macl_rec_label_new(r, c);
++        MaclXOpnd o[] = { XO_L(lbl) };
++        macl_rec_push(r, c, XK_JMP_RIP_IND, 1, o);
++        if (!r->mirror) return macl_label_make(lbl);
++        r->busy = true;
++        x_e8(c, 0xff); x_e8(c, 0x25);
++        int pos = (int)(c->p - c->buf);
++        x_e32(c, 0);
++        r->busy = false;
++        r->labels[lbl].rec_field = pos;
++        return macl_label_make(lbl);
++    }
+     x_e8(c, 0xff); x_e8(c, 0x25);
+     int pos = (int)(c->p - c->buf);
+     x_e32(c, 0);
+     return pos;
+ }
+-/* jmp rel32 with a zero placeholder, patchable by QEMU's TB linking; returns the field handle */
++/* jmp rel32 with a zero placeholder, patchable by QEMU's TB linking; returns the raw field offset */
+ static inline int x_jmp_placeholder(MaclCtx *c)
+ {
++    MaclRec *r = macl_rec_active;
++    if (r && !r->busy) {
++        macl_rec_push(r, c, XK_JMP_PLACEHOLDER, 0, NULL);
++        if (!r->mirror) {
++            return (int)(c->p - c->buf) + 1;
++        }
++        r->busy = true;
++        x_e8(c, 0xe9);
++        int pos = (int)(c->p - c->buf);
++        x_e32(c, 0);
++        r->busy = false;
++        return pos;
++    }
+     x_e8(c, 0xe9);
+     int pos = (int)(c->p - c->buf);
+     x_e32(c, 0);
+@@ -303,6 +692,21 @@ static inline int x_jmp_placeholder(MaclCtx *c)
+ /* add at - (field + 4) to the rel32 stored at field (slot-relative displacement fixup) */
+ static inline void x_patch_slot_disp(MaclCtx *c, int field, int at)
+ {
++    MaclRec *r = macl_rec_active;
++    if (r && !r->busy) {
++        MaclXOpnd o[] = { XO_Z(field), XO_Z(at) };
++        macl_rec_push(r, c, XK_PATCH_SLOT_DISP, 2, o);
++        if (!r->mirror) return;
++        r->busy = true;
++        int f = macl_is_label(field) ? r->labels[macl_label_idx(field)].rec_field : field;
++        int a = macl_is_label(at) ? r->labels[macl_label_idx(at)].rec_target : at;
++        int32_t off;
++        memcpy(&off, c->buf + f, 4);
++        off += a - (f + 4);
++        memcpy(c->buf + f, &off, 4);
++        r->busy = false;
++        return;
++    }
+     int32_t off;
+     memcpy(&off, c->buf + field, 4);
+     off += at - (field + 4);
+@@ -310,11 +714,13 @@ static inline void x_patch_slot_disp(MaclCtx *c, int field, int at)
+ }
+ static inline void x_patch_imm32(MaclCtx *c, int off, int32_t imm)
+ {
++    XREC(c, XK_PATCH_IMM32, XO_I(off), XO_I(imm));
+     memcpy(c->buf + off, &imm, 4);
+ }
+ /* pad with fill bytes until (c->p + off) is align-aligned (align is a power of two) */
+ static inline void x_pad(MaclCtx *c, int align, int off, uint8_t fill)
+ {
++    XREC(c, XK_PAD, XO_I(align), XO_I(off), XO_I(fill));
+     while (((uintptr_t)c->p + off) & (align - 1)) {
+         x_e8(c, fill);
+     }
+-- 
+2.56.1
+

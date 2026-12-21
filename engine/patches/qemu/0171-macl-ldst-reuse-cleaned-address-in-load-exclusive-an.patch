@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:50:33 +0000
+Subject: [PATCH 171/225] macl/ldst: reuse cleaned address in load-exclusive
+ and in-place TBI clean
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-ldst.c | 43 +++++++++++++++++++++++++++-------
+ 1 file changed, 34 insertions(+), 9 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-ldst.c b/target/arm/tcg/macl/a64-ldst.c
+index 5a2e5c4..d640a31 100644
+--- a/target/arm/tcg/macl/a64-ldst.c
++++ b/target/arm/tcg/macl/a64-ldst.c
+@@ -181,19 +181,20 @@ static void clean_tbi_rax(MaclCtx *c)
+     if (tbi == 0) {
+         return;
+     }
+-    x_mov_rr(c, 1, HR_RCX, HR_RAX);
+-    x_shift_ri(c, XS_SHL, 1, HR_RCX, 8);
+     if (!regime_has_2_ranges(c->dc.mmu_idx)) {
+-        x_shift_ri(c, XS_SHR, 1, HR_RCX, 8);
+-        x_mov_rr(c, 1, HR_RAX, HR_RCX);
++        x_shift_ri(c, XS_SHL, 1, HR_RAX, 8);
++        x_shift_ri(c, XS_SHR, 1, HR_RAX, 8);
+         return;
+     }
+-    x_shift_ri(c, XS_SAR, 1, HR_RCX, 8);
+     if (tbi == 3) {
+-        x_mov_rr(c, 1, HR_RAX, HR_RCX);
+-    } else {
+-        x_alu_rr(c, tbi == 1 ? XA_AND : XA_OR, 1, HR_RAX, HR_RCX);
++        x_shift_ri(c, XS_SHL, 1, HR_RAX, 8);
++        x_shift_ri(c, XS_SAR, 1, HR_RAX, 8);
++        return;
+     }
++    x_mov_rr(c, 1, HR_RCX, HR_RAX);
++    x_shift_ri(c, XS_SHL, 1, HR_RCX, 8);
++    x_shift_ri(c, XS_SAR, 1, HR_RCX, 8);
++    x_alu_rr(c, tbi == 1 ? XA_AND : XA_OR, 1, HR_RAX, HR_RCX);
+ #endif
+ }
+ 
+@@ -581,11 +582,34 @@ static bool tr_load_exclusive(MaclCtx *c, int rt, int rt2, int rn, int sz, bool
+     MemOp mop;
+     int hn, h;
+ 
+-    /* value -> XMM0 (zero-extended), monitor address parked in XMM1 until the load has succeeded */
++    /* value -> XMM0 (zero-extended); in user mode macl_mem_ldv leaves the cleaned guest address
++     * in RAX, so store the monitor address before moving the value out of XMM0. */
+     hn = macl_rx(c, rn);
+     mop = atomic_align(c, hn, sz + pair);
+     macl_flags_clobber(c);
+     x_mov_rr(c, 1, HR_RAX, hn);
++#ifdef CONFIG_USER_ONLY
++    macl_mem_ldv(c, 0, mop, -1);
++    x_st(c, 1, HR_RAX, HR_ENV, MOFF_EXCL_ADDR);
++    x_movq_rx(c, HR_RAX, 0);
++    x_st(c, 1, HR_RAX, HR_ENV, MOFF_EXCL_VAL);
++    if (pair && sz == 3) {
++        x_vex_rr_imm8(c, 1, 3, 1, 0, 0x16, 0, 0, HR_RDX, 1);
++        x_st(c, 1, HR_RDX, HR_ENV, MOFF_EXCL_HIGH);
++    } else if (pair) {
++        x_mov_rr(c, 1, HR_RDX, HR_RAX);
++        x_shift_ri(c, XS_SHR, 1, HR_RDX, 32);
++        x_mov_rr(c, 0, HR_RAX, HR_RAX);
++    }
++    if (rt != 31) {
++        h = macl_wx(c, rt);
++        x_mov_rr(c, 1, h, HR_RAX);
++    }
++    if (pair && rt2 != 31) {
++        h = macl_wx(c, rt2);
++        x_mov_rr(c, 1, h, HR_RDX);
++    }
++#else
+     clean_tbi_rax(c);
+     x_movq_xr(c, 1, HR_RAX);
+     x_mov_rr(c, 1, HR_RAX, hn);
+@@ -610,6 +634,7 @@ static bool tr_load_exclusive(MaclCtx *c, int rt, int rt2, int rn, int sz, bool
+     }
+     x_movq_rx(c, HR_RAX, 1);
+     x_st(c, 1, HR_RAX, HR_ENV, MOFF_EXCL_ADDR);
++#endif
+     return true;
+ }
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:41:06 +0000
+Subject: [PATCH 215/225] macl sys: MSR CONTEXTIDR_EL1 keeps the block going
+ (as TTBR0/TTBR1)
+
+XNU writes CONTEXTIDR_EL1 on every context switch (d518d021: 420K null exits
+in the bench track's macOS DSTATS run).  With AArch64 translation regimes its writefn
+is a plain store, so it takes the inline TTBR write path: no exit, no BQL.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 327ec61..fd46341 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -881,7 +881,12 @@ static bool tr_sysreg(MaclCtx *c)
+      * Linux exec loop, ~1.8M in a macOS workload).  Inline the writefn and keep the block
+      * going, as for the plain-field writes above.
+      */
+-    if (!isread && op0 == 3 && op1 == 0 && crn == 2 && crm == 0 && (op2 == 0 || op2 == 1) &&
++    /*
++     * CONTEXTIDR_EL1 too (XNU writes it on every context switch: 420K exits in the bench track's macOS
++     * DSTATS run): with AArch64 translation regimes its writefn is a plain store.
++     */
++    if (!isread && op0 == 3 && op1 == 0 &&
++        ((crn == 2 && crm == 0 && (op2 == 0 || op2 == 1)) || (crn == 13 && crm == 0 && op2 == 1)) &&
+         ri->writefn && !(ri->type & (ARM_CP_IO | ARM_CP_CONST | ARM_CP_FPU | ARM_CP_SVE |
+                                       ARM_CP_FPMR | ARM_CP_SME | ARM_CP_SPECIAL_MASK))) {
+         macl_slow_begin(c);
+-- 
+2.56.1
+

@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:32:19 +0000
+Subject: [PATCH 224/225] tcg: QEMU_MACL_VJC_CK=2 fill-on-repeat kernel-half
+ vjc fills
+
+Mode 2 keeps the mode-1 kernel-half probe of the shared vjc in tb_lookup but
+fills a kernel pc only after it missed twice in a row (per-vCPU direct-mapped
+seen table cleared on fill, so an evicted pc has to repeat before refilling).
+DSTATS: 'vjc ck2 kernel fills N skipped M'.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c     | 42 +++++++++++++++++++++++++++++++++++++---
+ accel/tcg/tb-jmp-cache.h |  2 +-
+ 2 files changed, 40 insertions(+), 4 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 4f669aa..b5ca8ac 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -306,6 +306,7 @@ static MaclDStats macl_dstats[64];
+ static int macl_dstats_on = -1;
+ uint64_t macl_ds_kind[4];           /* dispatch_miss calls by kind (macl-dispatch.c) */
+ bool macl_ds_kind_on;
++uint64_t macl_vjc_ck2[2];           /* QEMU_MACL_VJC_CK=2 filter: fills, skips (cpu-exec.c) */
+ bool macl_jcstat_on;
+ uint64_t macl_jcstat[12];
+ uint64_t macl_ujcstat[2];           /* hits, misses */
+@@ -359,6 +360,10 @@ static void macl_dstats_print(void)
+         fprintf(stderr, "MACL dstats: ujc hits %" PRIu64 " misses %" PRIu64 " (bits %d/%d)\n",
+                 macl_ujcstat[0], macl_ujcstat[1], macl_ujc_bits, macl_ujc_page_bits);
+     }
++    if (macl_vjc_ck == 2) {
++        fprintf(stderr, "MACL dstats: vjc ck2 kernel fills %" PRIu64 " skipped %" PRIu64 "\n",
++                macl_vjc_ck2[0], macl_vjc_ck2[1]);
++    }
+     {
+         fprintf(stderr, "MACL dstats: irq kicks: calls %" PRIu64 " skipped-already-pending %" PRIu64
+                 " (cross-thread %" PRIu64 ") kicked-halted %" PRIu64 "\n",
+@@ -484,6 +489,33 @@ void (*macl_vjc_fill_hook)(CPUState *cpu, vaddr pc, TranslationBlock *tb);
+ bool (*tcg_excp_nobql)(CPUState *cpu);
+ bool (*tcg_intr_nobql)(CPUState *cpu);
+ 
++/*
++ * QEMU_MACL_VJC_CK=2 (fill-on-repeat): the kernel-half probe of the shared vjc is the same as
++ * mode 1, but a kernel pc is filled into the vjc only after it missed the jump caches twice in
++ * a row.  A per-vCPU direct-mapped seen table remembers the last miss of each slot and is
++ * cleared on a fill, so a pc that keeps getting evicted has to repeat before refilling.  This
++ * keeps the hot kernel targets in the 2-way table without letting every first-touch kernel
++ * TB (dense kernel text) displace what the inline exits are hitting.  User-half fills are
++ * unchanged.
++ */
++#define MACL_VJC_CK2_N 1024
++static vaddr macl_vjc_ck2_seen[64][MACL_VJC_CK2_N];
++
++static bool macl_vjc_ck2_fill(CPUState *cpu, vaddr pc)
++{
++    uint32_t h = (uint64_t)(pc * MACL_VJC_HASH) >> (64 - 10);
++    vaddr *e = &macl_vjc_ck2_seen[cpu->cpu_index & 63][h & (MACL_VJC_CK2_N - 1)];
++
++    if (*e == pc) {
++        *e = 0;
++        qatomic_inc(&macl_vjc_ck2[0]);
++        return true;
++    }
++    *e = pc;
++    qatomic_inc(&macl_vjc_ck2[1]);
++    return false;
++}
++
+ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+ {
+     TranslationBlock *tb;
+@@ -529,7 +561,9 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+         return NULL;
+     }
+ #ifndef CONFIG_USER_ONLY
+-    if (macl_vjc_fill_hook && cpu->macl_vjc && (macl_vjc_ck || !extract64(s->pc, 55, 1))) {
++    if (macl_vjc_fill_hook && cpu->macl_vjc &&
++        (!extract64(s->pc, 55, 1) || macl_vjc_ck == 1 ||
++         (macl_vjc_ck == 2 && macl_vjc_ck2_fill(cpu, s->pc)))) {
+         macl_vjc_fill_hook(cpu, s->pc, tb);
+     }
+ #endif
+@@ -1529,7 +1563,7 @@ int macl_kjc_page_bits = 10;
+ int macl_ujc_bits = 17;             /* 0 disables the cross-address-space user cache */
+ int macl_ujc_page_bits = -1;        /* < 0: bits - 10 when bits >= 17, else bits / 2 */
+ int macl_vjc_bits = 15;             /* validated jump cache: 2^15 sets x 2 ways (1 MiB per vCPU) */
+-int macl_vjc_ck = 0;                /* tb_lookup vjc probe for TTBR1-half (kernel) pcs too */
++int macl_vjc_ck = 0;                /* 1: kernel-half tb_lookup probe+fill; 2: probe, fill on repeat */
+ 
+ #ifndef CONFIG_USER_ONLY
+ static void macl_jc_config(void)
+@@ -1567,7 +1601,9 @@ static void macl_jc_config(void)
+     }
+     e = getenv("QEMU_MACL_VJC_CK");
+     if (e) {
+-        macl_vjc_ck = atoi(e) == 1;
++        int v = atoi(e);
++
++        macl_vjc_ck = v == 1 ? 1 : v == 2 ? 2 : 0;
+     }
+     e = getenv("QEMU_MACL_VJC_BITS");
+     if (e) {
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index 8de3056..29673dc 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -82,7 +82,7 @@ typedef struct MaclVjcEnt {
+ 
+ #define MACL_VJC_HASH 0x9e3779b97f4a7c15ull
+ extern int macl_vjc_bits;            /* 0: off */
+-extern int macl_vjc_ck;              /* 1: tb_lookup vjc probe also for kernel-half pcs */
++extern int macl_vjc_ck;              /* 1: kernel-half probe+fill; 2: probe, fill on repeat */
+ 
+ static inline uint32_t macl_vjc_set(vaddr pc, int bits)
+ {
+-- 
+2.56.1
+

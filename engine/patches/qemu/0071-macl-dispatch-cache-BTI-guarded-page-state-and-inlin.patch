@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:01:36 +0000
+Subject: [PATCH 071/225] macl dispatch: cache BTI guarded-page state and
+ inline the probes
+
+User-mode guarded_page_check / guarded_page_br walked the page-flags
+interval tree (page_get_flags) on every BTYPE != 0 block entry and every
+plain BR: 24.5% of call-heavy samples.  Add a direct-mapped page->PAGE_BTI
+cache (12-bit epoch packed with page number and guarded bit in one atomic
+word); inline probes test it with two loads and only fall to the C helper
+on a miss (once per page) or a guarded page.  Invalidation is exact via
+the new page_set_flags hook, which bumps the epoch after the flags change.
+System mode keeps using the softmmu code-TLB entry, which QEMU invalidates
+on TLBI/permission changes.
+
+BTI entry and BR btype fast paths skip macl_slow_begin/slow_end completely
+on an unguarded hit; compile-time register state is saved across the
+skipped slow-path emission so dirty pinned registers stay dirty.
+
+icall kernel call: 0.260 s -> 0.153 s (TCG 0.71 s); mprotect PROT_BTI
+round-trip test matches TCG output (guarded non-BTI function traps, BTI
+landing pad runs, unguarded page runs after mprotect back).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-branch.c    |  37 ++---
+ target/arm/tcg/macl/macl-dispatch.c | 247 +++++++++++++++++++++++-----
+ 2 files changed, 225 insertions(+), 59 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-branch.c b/target/arm/tcg/macl/a64-branch.c
+index c1ea23d..8da7285 100644
+--- a/target/arm/tcg/macl/a64-branch.c
++++ b/target/arm/tcg/macl/a64-branch.c
+@@ -16,6 +16,7 @@
+ 
+ /* macl-dispatch.c */
+ void macl_exit_indirect_bt(MaclCtx *c, int hr_pc, int btype, int kind);
++void macl_dispatch_br_btype(MaclCtx *c);
+ 
+ static bool pauth_fast(void)
+ {
+@@ -156,6 +157,22 @@ static void tr_indirect(MaclCtx *c, int rn, bool link, bool ret, int pac, int mo
+     int next_btype = 0;
+ 
+     macl_flags_clobber(c);
++    /* BTI btype selection first: its fast path uses RAX/RCX/RDX as scratch, before the target
++     * value is staged in RAX. */
++    if (bti && !ret) {
++        if (link) {
++            x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 2);
++            next_btype = 2;
++        } else if (rn == 16 || rn == 17) {
++            x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 1);
++            next_btype = 1;
++        } else {
++            next_btype = -1;
++            /* set_btype_for_br: 3 if this pc is on a guarded page, else 1 */
++            macl_dispatch_br_btype(c);
++        }
++        c->dc.btype = -1;
++    }
+     if (rn == 31) {
+         x_mov_ri(c, HR_RAX, 0);
+     } else {
+@@ -192,26 +209,6 @@ static void tr_indirect(MaclCtx *c, int rn, bool link, bool ret, int pac, int mo
+     if (link) {
+         x_mov_ri(c, macl_wx(c, 30), c->pc + 4);
+     }
+-    if (bti && !ret) {
+-        if (link) {
+-            x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 2);
+-            next_btype = 2;
+-        } else if (rn == 16 || rn == 17) {
+-            x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 1);
+-            next_btype = 1;
+-        } else {
+-            next_btype = -1;
+-            /* set_btype_for_br: 3 if this pc is on a guarded page, else 1 */
+-            x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
+-            macl_slow_begin(c);
+-            x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-            x_mov_ri(c, HR_RSI, c->pc);
+-            x_call_abs(c, HELPER(guarded_page_br));
+-            macl_slow_end(c, -1);
+-            x_ld(c, 1, HR_RAX, HR_ENV, MOFF_PC);
+-        }
+-        c->dc.btype = -1;
+-    }
+     macl_exit_indirect_bt(c, HR_RAX, next_btype, ret ? 2 : 1);
+ }
+ 
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 25bd84e..7c71b25 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -57,9 +57,18 @@
+ #include "../../../accel/tcg/tb-hash.h"
+ #include "qemu/atomic.h"
+ #include "exec/tlb-flags.h"
++#ifdef CONFIG_USER_ONLY
++#include "user/page-protection.h"
++#else
++#include "accel/tcg/probe.h"
++#endif
+ 
+ #define CPU_OFF(field) ((int32_t)offsetof(CPUState, field) - (int32_t)offsetof(ARMCPU, env))
+ 
++void macl_helper_guarded_page_check(CPUARMState *env);
++void macl_helper_guarded_page_br(CPUARMState *env, uint64_t pc);
++void macl_dispatch_br_btype(MaclCtx *c);
++
+ static void set_pc(MaclCtx *c, uint64_t pc)
+ {
+     if ((int64_t)pc == (int32_t)pc) {
+@@ -70,17 +79,171 @@ static void set_pc(MaclCtx *c, uint64_t pc)
+     }
+ }
+ 
++/* ------------------------------------------------------------ BTI (as TCG) */
++
++#ifdef CONFIG_USER_ONLY
++/*
++ * User-mode BTI page-guard cache.  page_get_flags() is an interval-tree walk under RCU and costs
++ * ~100s of ns, while the hot question "is the page at pc guarded?" is asked on every indirect
++ * branch target and every BTYPE != 0 block entry.  Cache the PAGE_BTI answer in a direct-mapped
++ * table indexed by guest page number.  Each entry packs, in one 64-bit atomic word:
++ *   bits [63:52] epoch (12 bits; the table is flushed on wrap)
++ *   bits [51:1]  guest page number (address >> TARGET_PAGE_BITS)
++ *   bit  [0]     guarded (PAGE_BTI)
++ * Inline code compares the entry against epoch|page<<1: equal -> hit (bit 0 is the answer);
++ * anything else -> miss -> the C helper asks page_get_flags, fills the entry and answers.
++ * Exactness: page_set_flags() notifies qemu_page_flags_changed after changing the flags and
++ * before TB invalidation; the hook bumps the epoch, so every existing entry misses from then on.
++ * A racing fill that read the old flags writes it with the old epoch and therefore misses too.
++ * (System mode needs no table: its page-guard bit lives in the softmmu code TLB entry, which
++ * QEMU already invalidates on every page-table/TLBI change; see emit_guarded_probe below.)
++ */
++#define BT_CACHE_BITS 12
++#define BT_CACHE_SIZE (1 << BT_CACHE_BITS)
++#define BT_EPOCH_SHIFT 52
++#define BT_EPOCH_ONE   (1ULL << BT_EPOCH_SHIFT)
++static uint64_t macl_bti_epoch_word = BT_EPOCH_ONE;
++static uint64_t macl_bti_cache[BT_CACHE_SIZE] __attribute__((aligned(64)));
++extern void (*qemu_page_flags_changed)(vaddr start, vaddr last);
++
++static inline int bti_cache_index(uint64_t pn)
++{
++    return (pn ^ (pn >> 9)) & (BT_CACHE_SIZE - 1);
++}
++
++static void bti_cache_fill(vaddr addr, bool guarded)
++{
++    uint64_t pn = ((uint64_t)addr & TARGET_PAGE_MASK) >> TARGET_PAGE_BITS;
++    uint64_t e = qatomic_read(&macl_bti_epoch_word) | (pn << 1) | (guarded ? 1 : 0);
++    qatomic_set(&macl_bti_cache[bti_cache_index(pn)], e);
++}
++
++static void bti_page_flags_changed(vaddr start, vaddr last)
++{
++    uint64_t w = qatomic_read(&macl_bti_epoch_word) + BT_EPOCH_ONE;
++    if ((w >> BT_EPOCH_SHIFT) == 0) {
++        memset(macl_bti_cache, 0, sizeof(macl_bti_cache));
++        w = BT_EPOCH_ONE;
++    }
++    qatomic_set(&macl_bti_epoch_word, w);
++}
++
++static void bti_hook_install(void)
++{
++    if (!qemu_page_flags_changed) {
++        qemu_page_flags_changed = bti_page_flags_changed;
++    }
++}
++#endif
++
+ void macl_dispatch_init(void)
+ {
++#ifdef CONFIG_USER_ONLY
++    bti_hook_install();
++#endif
+ }
+ 
+-/* ------------------------------------------------------------ BTI (as TCG) */
++/*
++ * Emit a guarded-page probe for the translation-time constant guest address addr.
++ * On a hit RAX receives the guarded bit (0 or 1) and execution falls through.
++ * On a miss (or an unusable TLB entry in system mode) it takes the returned branch
++ * to the caller's slow path.  Clobbers RAX, RCX, RDX and EFLAGS.
++ */
++static int emit_guarded_probe(MaclCtx *c, uint64_t addr)
++{
++#ifdef CONFIG_USER_ONLY
++    uint64_t pn = (addr & TARGET_PAGE_MASK) >> TARGET_PAGE_BITS;
++    int miss;
++
++    bti_hook_install();
++    x_mov_ri(c, HR_RCX, (uintptr_t)&macl_bti_epoch_word);
++    x_ld(c, 1, HR_RCX, HR_RCX, 0);
++    x_mov_ri(c, HR_RDX, pn << 1);
++    x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RCX);          /* rdx = expected unguarded tag */
++    x_mov_ri(c, HR_RAX, (uintptr_t)&macl_bti_cache[bti_cache_index(pn)]);
++    x_ld(c, 1, HR_RAX, HR_RAX, 0);
++    x_alu_rr(c, XA_XOR, 1, HR_RAX, HR_RDX);
++    x_test_ri(c, 1, HR_RAX, -2);                    /* tag bits all match? */
++    miss = x_jcc(c, XC_NE);
++    x_alu_ri(c, XA_AND, 0, HR_RAX, 1);              /* rax = guarded */
++    return miss;
++#else
++    /*
++     * System mode: is_guarded_page() inline.  When this page's instruction TLB entry is in the
++     * fast table its CPUTLBEntryFull says whether the page is guarded; only a guarded page or a
++     * TLB miss needs the helper.  The TLB is invalidated by QEMU's own TLBI/permission path, so
++     * the bit is always current.
++     */
++    int mi = c->dc.base.code_mmuidx;
++    uint64_t page = addr & TARGET_PAGE_MASK;
++    int miss;
++
++    x_ld(c, 1, HR_RCX, HR_ENV, CPU_OFF(neg.tlb.f[mmuidx_to_fast_index(mi)].mask));
++    x_mov_ri(c, HR_RAX, (addr >> TARGET_PAGE_BITS) << CPU_TLB_ENTRY_BITS);
++    x_alu_rr(c, XA_AND, 1, HR_RAX, HR_RCX);
++    x_mov_rr(c, 1, HR_RCX, HR_RAX);
++    x_alu_rm(c, XA_ADD, 1, HR_RAX, HR_ENV, CPU_OFF(neg.tlb.f[mmuidx_to_fast_index(mi)].table));
++    x_ld(c, 1, HR_RDX, HR_RAX, offsetof(CPUTLBEntry, addr_code));
++    x_mov_ri(c, HR_RAX, (uint64_t)(TARGET_PAGE_MASK | TLB_INVALID_MASK));
++    x_alu_rr(c, XA_AND, 1, HR_RDX, HR_RAX);
++    x_mov_ri(c, HR_RAX, page);
++    x_alu_rr(c, XA_CMP, 1, HR_RDX, HR_RAX);
++    miss = x_jcc(c, XC_NE);
++    x_shift_ri(c, XS_SHR, 1, HR_RCX, CPU_TLB_ENTRY_BITS);
++    x_rr(c, 0x69, 1, HR_RCX, HR_RCX);                       /* imul rcx, rcx, imm32 */
++    x_e32(c, sizeof(CPUTLBEntryFull));
++    x_alu_rm(c, XA_ADD, 1, HR_RCX, HR_ENV, CPU_OFF(neg.tlb.d[mi].fulltlb));
++    x_ldzx8(c, HR_RAX, HR_RCX, offsetof(CPUTLBEntryFull, extra.arm.guarded));
++    return miss;
++#endif
++}
++
++#ifndef CONFIG_USER_ONLY
++static bool macl_is_guarded_page(CPUARMState *env, vaddr addr, uintptr_t ra)
++{
++    CPUTLBEntryFull *full;
++    void *host;
++    int mmu_idx = cpu_mmu_index(env_cpu(env), true);
++    int flags = probe_access_full(env, addr, 0, MMU_INST_FETCH, mmu_idx,
++                                  false, &host, &full, ra);
++
++    assert(!(flags & TLB_INVALID_MASK));
++    return full->extra.arm.guarded;
++}
++#endif
++
++/* Slow paths of the BTI probes: fill the user cache and answer. */
++void macl_helper_guarded_page_check(CPUARMState *env)
++{
++#ifdef CONFIG_USER_ONLY
++    bool g = page_get_flags(env->pc) & PAGE_BTI;
++
++    bti_cache_fill(env->pc, g);
++#else
++    bool g = macl_is_guarded_page(env, env->pc, 0);
++#endif
++    if (g) {
++        raise_exception(env, EXCP_UDEF, syn_btitrap(env->btype), exception_target_el(env));
++    }
++}
++
++void macl_helper_guarded_page_br(CPUARMState *env, uint64_t pc)
++{
++#ifdef CONFIG_USER_ONLY
++    bool g = page_get_flags(pc) & PAGE_BTI;
++
++    bti_cache_fill(pc, g);
++#else
++    bool g = macl_is_guarded_page(env, pc, GETPC());
++#endif
++    env->btype = g ? 3 : 1;
++}
+ 
+ /*
+  * TB entered with PSTATE.BTYPE != 0 (TCG: aarch64_tr_translate_insn, first insn).  An insn that
+- * is not a valid landing pad raises a Branch Target exception if the page is guarded; whether it is
+- * can only be known at run time, so call the same helper TCG calls (declining would send
+- * every BLR target in non-BTI code to TCG).  BTYPE is cleared after insn 0 unless insn 0 sets
++ * is not a valid landing pad raises a Branch Target exception if the page is guarded; whether it
++ * is can only be known at run time.  Fast path: one probe of the page-guard bit; only a guarded
++ * page (or a cache/TLB miss) calls the helper.  BTYPE is cleared after insn 0 unless insn 0 sets
+  * it or does not return (SVC/BRK keep it for SPSR.BTYPE), as aarch64_tr_translate_insn does.
+  */
+ void macl_dispatch_btype_entry(MaclCtx *c)
+@@ -88,48 +251,54 @@ void macl_dispatch_btype_entry(MaclCtx *c)
+     uint32_t insn0 = ldl_le_p(c->code);
+ 
+     if (!macl_a64_btype_ok(insn0, c->dc.bt, c->dc.btype)) {
+-        int ok = -1, slow[2];
+-#ifndef CONFIG_USER_ONLY
+-        /*
+-         * is_guarded_page() inline: when this page's instruction TLB entry is in the fast table,
+-         * its CPUTLBEntryFull says whether the page is guarded; only a guarded page (or a TLB
+-         * miss) needs the helper.  Nothing is cached in the TB: the answer is read each time.
+-         */
+-        int mi = c->dc.base.code_mmuidx;
+-        uint64_t page = c->pc_first & TARGET_PAGE_MASK;
+-
+-        x_ld(c, 1, HR_RCX, HR_ENV, CPU_OFF(neg.tlb.f[mmuidx_to_fast_index(mi)].mask));
+-        x_mov_ri(c, HR_RAX, (c->pc_first >> TARGET_PAGE_BITS) << CPU_TLB_ENTRY_BITS);
+-        x_alu_rr(c, XA_AND, 1, HR_RAX, HR_RCX);
+-        x_mov_rr(c, 1, HR_RCX, HR_RAX);
+-        x_alu_rm(c, XA_ADD, 1, HR_RAX, HR_ENV, CPU_OFF(neg.tlb.f[mmuidx_to_fast_index(mi)].table));
+-        x_ld(c, 1, HR_RDX, HR_RAX, offsetof(CPUTLBEntry, addr_code));
+-        x_mov_ri(c, HR_RAX, (uint64_t)(TARGET_PAGE_MASK | TLB_INVALID_MASK));
+-        x_alu_rr(c, XA_AND, 1, HR_RDX, HR_RAX);
+-        x_mov_ri(c, HR_RAX, page);
+-        x_alu_rr(c, XA_CMP, 1, HR_RDX, HR_RAX);
+-        slow[0] = x_jcc(c, XC_NE);
+-        x_shift_ri(c, XS_SHR, 1, HR_RCX, CPU_TLB_ENTRY_BITS);
+-        x_rr(c, 0x69, 1, HR_RCX, HR_RCX);                       /* imul rcx, rcx, imm32 */
+-        x_e32(c, sizeof(CPUTLBEntryFull));
+-        x_alu_rm(c, XA_ADD, 1, HR_RCX, HR_ENV, CPU_OFF(neg.tlb.d[mi].fulltlb));
+-        x_rm(c, 0x80, 0, XA_CMP, HR_RCX, offsetof(CPUTLBEntryFull, extra.arm.guarded));
+-        x_e8(c, 0);                                             /* cmp byte [rcx+guarded], 0 */
+-        ok = x_jcc(c, XC_E);
+-        x_patch_here(c, slow[0]);
+-#endif
+-        (void)slow;
++        MaclRegState save = c->st;
++        int miss = emit_guarded_probe(c, c->pc_first);
++        int guarded, skip, slow_at;
++
++        x_test_rr(c, 0, HR_RAX, HR_RAX);
++        guarded = x_jcc(c, XC_NE);
++        skip = x_jmp(c);
++        slow_at = c->p - c->buf;
++        x_patch_to(c, miss, slow_at);
++        x_patch_to(c, guarded, slow_at);
+         set_pc(c, c->pc_first);
+         macl_slow_begin(c);
+         x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-        x_call_abs(c, HELPER(guarded_page_check));
++        x_call_abs(c, macl_helper_guarded_page_check);
+         macl_slow_end(c, -1);
+-        if (ok >= 0) {
+-            x_patch_here(c, ok);
+-        }
++        x_patch_here(c, skip);
++        c->st = save;           /* the skipped slow path must not affect compile-time state */
+     }
+ }
+ 
++/*
++ * BR (not BLR/RET, not x16/x17) with BTI: set_btype_for_br() at run time.  Fast path stores
++ * env->btype = 1 + 2 * guarded without touching the register cache or helper ABI; only a
++ * guarded page or a probe miss falls into the C helper.  Caller still sets dc.btype = -1
++ * because the runtime BTYPE value feeds the target TB's cs_base.
++ */
++void macl_dispatch_br_btype(MaclCtx *c)
++{
++    MaclRegState save = c->st;
++    int miss = emit_guarded_probe(c, c->pc);
++    int done, slow_at;
++
++    x_leax(c, 0, HR_RCX, HR_RAX, HR_RAX, 0, 1);     /* ecx = 2 * guarded + 1 */
++    x_st8(c, HR_RCX, HR_ENV, offsetof(CPUARMState, btype));
++    done = x_jmp(c);
++    slow_at = c->p - c->buf;
++    x_patch_to(c, miss, slow_at);
++    set_pc(c, c->pc);
++    macl_slow_begin(c);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_mov_ri(c, HR_RSI, c->pc);
++    x_call_abs(c, macl_helper_guarded_page_br);
++    macl_slow_end(c, -1);
++    x_patch_here(c, done);
++    c->st = save;           /* the skipped slow path must not affect compile-time state */
++    c->dc.btype = -1;
++}
++
+ /* After the first insn of a BTYPE != 0 TB, unless that insn set BTYPE itself (dc.btype = -1). */
+ void macl_dispatch_btype_reset(MaclCtx *c)
+ {
+-- 
+2.56.1
+

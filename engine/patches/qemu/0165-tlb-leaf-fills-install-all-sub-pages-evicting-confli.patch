@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:40:04 +0000
+Subject: [PATCH 165/225] tlb: leaf fills install all sub-pages (evicting
+ conflicting ones); single index lookup in probe_access_internal and
+ mmu_lookup1
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 22 +++++++++++++---------
+ 1 file changed, 13 insertions(+), 9 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 6a09013..4585de6 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -2442,7 +2442,7 @@ static bool tlb_set_leaf_ram(CPUState *cpu, int mmu_idx, vaddr addr,
+     int asidx, prot = full->prot;
+     unsigned int read_flags = full->tlb_fill_flags;
+     TlbLeafRam r;
+-    vaddr leaf, vbase, me = addr & TARGET_PAGE_MASK;
++    vaddr leaf, vbase;
+     hwaddr pbase;
+ 
+     if (lg <= TARGET_PAGE_BITS || lg > TLBFIX_SMALL_MAX || !(tlb_fix() & 2)) {
+@@ -2468,6 +2468,7 @@ static bool tlb_set_leaf_ram(CPUState *cpu, int mmu_idx, vaddr addr,
+         CPUTLBEntry *te = tlb_entry(cpu, mmu_idx, v);
+         CPUTLBEntryFull f = *full, *dst;
+         CPUTLBEntry tn;
++        bool same;
+         unsigned int rf = read_flags, wf, wp_flags;
+         hwaddr paddr = pbase + (v - vbase);
+         hwaddr xlat = paddr + r.delta;
+@@ -2475,9 +2476,6 @@ static bool tlb_set_leaf_ram(CPUState *cpu, int mmu_idx, vaddr addr,
+         uintptr_t addend = r.host + xlat;
+         unsigned int index;
+ 
+-        if (v != me && !tlb_entry_is_empty(te)) {
+-            continue;
+-        }
+         TLBSTAT(tlbstat_fill[mmu_idx & 15]);
+         assert(!(iotlb & ~TARGET_PAGE_MASK));
+         wf = rf;
+@@ -2490,7 +2488,8 @@ static bool tlb_set_leaf_ram(CPUState *cpu, int mmu_idx, vaddr addr,
+         }
+         wp_flags = cpu_watchpoint_address_matches(cpu, v, TARGET_PAGE_SIZE);
+         index = tlb_index(cpu, mmu_idx, v);
+-        if (!tlb_hit_page_anyprot(te, v) && !tlb_entry_is_empty(te)) {
++        same = tlb_hit_page_anyprot(te, v);
++        if (!same && !tlb_entry_is_empty(te)) {
+             unsigned vidx = desc->vindex++ % CPU_VTLB_SIZE;
+             CPUTLBEntry *tv = &desc->vtable[vidx];
+ 
+@@ -2526,7 +2525,9 @@ static bool tlb_set_leaf_ram(CPUState *cpu, int mmu_idx, vaddr addr,
+         tlb_wr_note(cpu_tlb_fast(cpu, mmu_idx), index, &tn, dst);
+         tlb_ng_note(cpu_tlb_fast(cpu, mmu_idx), index, dst->global);
+         copy_tlb_helper_locked(te, &tn);
+-        tlb_n_used_entries_inc(cpu, mmu_idx);
++        if (!same) {
++            tlb_n_used_entries_inc(cpu, mmu_idx);
++        }
+         if (unlikely(tlbprof_on)) {
+             TLBPROF(cpu)->pages++;
+         }
+@@ -3046,8 +3047,9 @@ static int probe_access_internal(CPUState *cpu, vaddr addr,
+                                  void **phost, CPUTLBEntryFull **pfull,
+                                  uintptr_t retaddr, bool check_mem_cbs)
+ {
++    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+     uintptr_t index = tlb_index(cpu, mmu_idx, addr);
+-    CPUTLBEntry *entry = tlb_entry(cpu, mmu_idx, addr);
++    CPUTLBEntry *entry = &fast->table[index];
+     uint64_t tlb_addr = tlb_read_idx(entry, access_type);
+     vaddr page_addr = addr & TARGET_PAGE_MASK;
+     int flags = TLB_FLAGS_MASK & ~TLB_FORCE_SLOW;
+@@ -3064,8 +3066,9 @@ static int probe_access_internal(CPUState *cpu, vaddr addr,
+             }
+ 
+             /* TLB resize via tlb_fill_align may have moved the entry.  */
++            fast = cpu_tlb_fast(cpu, mmu_idx);
+             index = tlb_index(cpu, mmu_idx, addr);
+-            entry = tlb_entry(cpu, mmu_idx, addr);
++            entry = &fast->table[index];
+ 
+             /*
+              * With PAGE_WRITE_INV, we set TLB_INVALID_MASK immediately,
+@@ -3327,8 +3330,9 @@ static bool mmu_lookup1(CPUState *cpu, MMULookupPageData *data, MemOp memop,
+                         int mmu_idx, MMUAccessType access_type, uintptr_t ra)
+ {
+     vaddr addr = data->addr;
++    CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+     uintptr_t index = tlb_index(cpu, mmu_idx, addr);
+-    CPUTLBEntry *entry = tlb_entry(cpu, mmu_idx, addr);
++    CPUTLBEntry *entry = &fast->table[index];
+     uint64_t tlb_addr = tlb_read_idx(entry, access_type);
+     bool maybe_resized = false;
+     CPUTLBEntryFull *full;
+-- 
+2.56.1
+

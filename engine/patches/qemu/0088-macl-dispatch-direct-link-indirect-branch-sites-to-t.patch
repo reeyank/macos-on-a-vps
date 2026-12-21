@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:40:15 +0000
+Subject: [PATCH 088/225] macl dispatch: direct-link indirect branch sites to
+ their hot target
+
+User mode, constant-BTYPE br/blr/ret sites: both QEMU TB jump slots
+become patchable direct jumps into the first target's hot entry
+(guarded by target pc == slot.pc), with an 8-entry per-site target
+cache for polymorphic sites.  tb_jmp_unlink resets the jumps to the
+validated slot probe on any target invalidation (code write, remap), and
+the cache checks pc and cflags (CF_INVALID), so stale code never runs.
+Fast paths use only RAX/RCX/RDX; pinned registers are repaired into
+their homes after the full spill.  System mode keeps the validated
+probe.  accel/tcg/cpu-exec.c exports macl_tb_add_jump for the linker.
+
+icall rec 0.144 -> 0.132 s, call6 0.165 -> ~0.135 s (TCG ~0.8 s).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c                |   8 ++
+ target/arm/tcg/macl/macl-dispatch.c | 176 +++++++++++++++++++++++++---
+ 2 files changed, 169 insertions(+), 15 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index e21afa9..3589944 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -620,6 +620,8 @@ void tb_set_jmp_target(TranslationBlock *tb, int n, uintptr_t addr)
+     tb_target_set_jmp_target(c_tb, n, jmp_rx, jmp_rw);
+ }
+ 
++void macl_tb_add_jump(TranslationBlock *tb, int n, TranslationBlock *tb_next);
++
+ static inline void tb_add_jump(TranslationBlock *tb, int n,
+                                TranslationBlock *tb_next)
+ {
+@@ -673,6 +675,12 @@ static inline void tb_add_jump(TranslationBlock *tb, int n,
+     qemu_spin_unlock(&tb_next->jmp_lock);
+ }
+ 
++/* MACL dispatch: link a patchable indirect-site jump through QEMU's jmp_list machinery. */
++void macl_tb_add_jump(TranslationBlock *tb, int n, TranslationBlock *tb_next)
++{
++    tb_add_jump(tb, n, tb_next);
++}
++
+ #ifndef CONFIG_USER_ONLY
+ static bool cpu_poll_while_halted(CPUState *cpu)
+ {
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 5a07eab..230df22 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -68,6 +68,7 @@
+ void macl_helper_guarded_page_check(CPUARMState *env);
+ void macl_helper_guarded_page_br(CPUARMState *env, uint64_t pc);
+ void macl_dispatch_br_btype(MaclCtx *c);
++void macl_tb_add_jump(TranslationBlock *tb, int n, TranslationBlock *tb_next);
+ 
+ static void set_pc(MaclCtx *c, uint64_t pc)
+ {
+@@ -310,6 +311,7 @@ void macl_dispatch_btype_reset(MaclCtx *c)
+ /* ------------------------------------------------- jump cache probe (cache 1) */
+ 
+ #define TB_OFF(field)  ((int32_t)offsetof(TranslationBlock, field))
++#define HASH_MUL       0x9e3779b1     /* 8-entry per-site cache index: (pc * mul) >> 29 */
+ #define JC_ENT_SIZE    ((int)sizeof(((CPUJumpCache *)0)->array[0]))
+ 
+ uint64_t macl_dispatch_stat_miss[4];
+@@ -356,7 +358,7 @@ static TranslationBlock slot_empty = { .pc = 1 };
+ enum { SLOT_NONE, SLOT_IC, SLOT_DIRECT };
+ 
+ typedef struct SlotRefs {
+-    int disp[6];           /* rip-relative disp32 fields to point at the slot */
++    int disp[16];          /* rip-relative disp32 fields to point at the slot */
+     int ndisp;
+ } SlotRefs;
+ 
+@@ -369,7 +371,15 @@ static void x_rip(MaclCtx *c, SlotRefs *r, int opc, int w, int reg, int off)
+     r->disp[r->ndisp++] = field;
+ }
+ 
+-static void emit_slot(MaclCtx *c, SlotRefs *r, uint32_t idx)
++static void x_lea_slot(MaclCtx *c, SlotRefs *r, int reg)
++{
++    int field = x_lea_rip32(c, 1, reg);
++
++    g_assert(r->ndisp < ARRAY_SIZE(r->disp));
++    r->disp[r->ndisp++] = field;
++}
++
++static void emit_slot(MaclCtx *c, SlotRefs *r, uint32_t idx, uint64_t pc, bool hash)
+ {
+     int at;
+ 
+@@ -377,11 +387,47 @@ static void emit_slot(MaclCtx *c, SlotRefs *r, uint32_t idx)
+     at = x_here(c);
+     x_e64(c, (uintptr_t)&slot_empty);
+     x_e64(c, idx);
++    x_e64(c, pc);
++    x_e64(c, 0);
++    if (hash) {
++        for (int i = 0; i < 8; i++) {
++            x_e64(c, 0);
++        }
++    }
+     for (int i = 0; i < r->ndisp; i++) {
+         x_patch_slot_disp(c, r->disp[i], at);
+     }
+ }
+ 
++/*
++ * Register an indirect site's patchable direct jump (slot n of the source TB, see
++ * macl_exit_goto_tb) to a MACL target TB's hot entry.  QEMU's jmp_list invalidation patches the
++ * jump back to the validated site probe when the target TB is invalidated (a code write or page
++ * mapping change in user mode), so a wrong link can never execute stale code.  A TCG target has
++ * macl_hot == 0 and is left to the validated probe.  The two TB jump slots are tried in turn:
++ * QEMU tags a slot permanently when its link is removed, so the second covers the first
++ * invalidation of a hot target.
++ */
++static void macl_dispatch_ic_link(TranslationBlock *src, TranslationBlock *dst)
++{
++    if (dst->macl_hot == 0) {
++        return;
++    }
++    for (int n = 0; n < 2; n++) {
++        uintptr_t cur = qatomic_read(&src->jmp_dest[n]);
++
++        if (cur == (uintptr_t)dst) {
++            return;
++        }
++        if (cur == 0) {
++            macl_tb_add_jump(src, n, dst);
++            if ((uintptr_t)qatomic_read(&src->jmp_dest[n]) == (uintptr_t)dst) {
++                return;
++            }
++        }
++    }
++}
++
+ static bool slots_ok(void)
+ {
+     static int ok = -1;
+@@ -405,9 +451,11 @@ static bool slots_ok(void)
+  */
+ static void emit_dispatch_slot(MaclCtx *c, int btype, int kind, int slot, uint64_t dest)
+ {
+-    int miss[10], nmiss = 0, probe = -1, hit[2] = { -1, -1 };
++    int miss[12], nmiss = 0, probe[10], nprobe = 0, hit[2] = { -1, -1 };
+     SlotRefs refs = { .ndisp = 0 };
+     uint32_t const_idx = 0;
++    bool link_ic = false;
++    int fallback_jmp = -1;
+ 
+     if (tb_cflags(c->tb) & CF_NO_GOTO_PTR) {
+         x_mov_ri(c, HR_RAX, 0);
+@@ -420,13 +468,69 @@ static void emit_dispatch_slot(MaclCtx *c, int btype, int kind, int slot, uint64
+     if (btype < 0 || !slots_ok()) {
+         slot = SLOT_NONE;
+     }
++#ifdef CONFIG_USER_ONLY
++    /*
++     * Indirect site with a constant BTYPE: assign the TB's two QEMU jump slots to patchable
++     * direct links into the first target's hot entry (guard: target == slot.pc), plus an 8-entry
++     * per-site target cache for polymorphic sites (e.g. function-pointer tables).  User mode has
++     * no ASIDs: any VA remap or code write invalidates the target TB (CF_INVALID fails the cflags
++     * test) and tb_jmp_unlink resets the direct jumps to the validated slot test, so neither cache
++     * can execute stale code.  Fast paths use only RAX/RCX/RDX so pinned homes stay intact.
++     */
++    if (slot == SLOT_IC && btype >= 0 && c->goto_used == 0 &&
++        !(tb_cflags(c->tb) & CF_NO_GOTO_TB)) {
++        link_ic = true;
++    }
++#endif
+     x_alu_mi(c, XA_CMP, 1, HR_ENV, CPU_OFF(breakpoints.tqh_first), 0);
+     miss[nmiss++] = x_jcc(c, XC_NE);
+-    x_ld(c, 1, HR_R8, HR_ENV, CPU_OFF(tb_jmp_cache));
++    if (link_ic) {
++        int pcneq, hm[3], hash_miss, fb;
++
++        x_rip(c, &refs, 0x3b, 1, HR_RAX, 16);                   /* cmp rax, slot.pc */
++        pcneq = x_jcc(c, XC_NE);
++        x_pad(c, 4, 1, 0x90);
++        c->tb->jmp_insn_offset[0] = x_jmp_placeholder(c);
++        c->tb->jmp_reset_offset[0] = c->p - c->buf;
++        x_pad(c, 4, 1, 0x90);
++        c->tb->jmp_insn_offset[1] = x_jmp_placeholder(c);
++        c->tb->jmp_reset_offset[1] = c->p - c->buf;
++        c->goto_used = 2;
++        fallback_jmp = x_jmp(c);
++
++        x_patch_here(c, pcneq);
++        x_imul_rri(c, 0, HR_RCX, HR_RAX, HASH_MUL);
++        x_shift_ri(c, XS_SHR, 0, HR_RCX, 29);
++        x_lea_slot(c, &refs, HR_RDX);
++        x_rmx(c, 0x8b, 1, HR_RDX, HR_RDX, HR_RCX, 3, 32);
++        x_test_rr(c, 1, HR_RDX, HR_RDX);
++        hm[0] = x_jcc(c, XC_E);
++        x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_RDX, TB_OFF(pc));
++        hm[1] = x_jcc(c, XC_NE);
++        x_alu_mi(c, XA_CMP, 0, HR_RDX, TB_OFF(cflags), tb_cflags(c->tb));
++        hm[2] = x_jcc(c, XC_NE);
++        x_ld(c, 1, HR_RCX, HR_RDX, TB_OFF(tc.ptr));
++        x_ldzx16(c, HR_RAX, HR_RDX, TB_OFF(macl_hot));
++        x_alu_rr(c, XA_ADD, 1, HR_RCX, HR_RAX);
++        x_jmp_r(c, HR_RCX);
++
++        hash_miss = x_here(c);
++        x_patch_to(c, hm[0], hash_miss);
++        x_patch_to(c, hm[1], hash_miss);
++        x_patch_to(c, hm[2], hash_miss);
++        x_ld(c, 1, HR_R8, HR_ENV, CPU_OFF(tb_jmp_cache));
++        probe[nprobe++] = x_jmp(c);
++
++        fb = x_here(c);
++        x_patch_to(c, fallback_jmp, fb);
++        x_ld(c, 1, HR_R8, HR_ENV, CPU_OFF(tb_jmp_cache));
++    } else {
++        x_ld(c, 1, HR_R8, HR_ENV, CPU_OFF(tb_jmp_cache));
++    }
+     if (slot != SLOT_NONE) {
+         x_rip(c, &refs, 0x8b, 1, HR_RDX, 0);                    /* rdx = slot.tb */
+         x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_RDX, TB_OFF(pc));
+-        probe = x_jcc(c, XC_NE);
++        probe[nprobe++] = x_jcc(c, XC_NE);
+         if (slot == SLOT_DIRECT) {
+             const_idx = tb_jmp_cache_hash_func(dest) * JC_ENT_SIZE + offsetof(CPUJumpCache, array);
+             x_alu_rm(c, XA_CMP, 1, HR_RDX, HR_R8, const_idx);
+@@ -434,11 +538,22 @@ static void emit_dispatch_slot(MaclCtx *c, int btype, int kind, int slot, uint64
+             x_rip(c, &refs, 0x8b, 0, HR_RCX, 8);                 /* ecx = slot.idx */
+             x_rmx(c, 0x3b, 1, HR_RDX, HR_R8, HR_RCX, 0, 0);      /* cmp rdx, [r8 + rcx] */
+         }
+-        miss[nmiss++] = x_jcc(c, XC_NE);
++        if (link_ic) {
++            probe[nprobe++] = x_jcc(c, XC_NE);
++        } else {
++            miss[nmiss++] = x_jcc(c, XC_NE);
++        }
+         /* CF_INVALID: an inactive ASID bank's jump cache may still hold an invalidated TB */
+         x_alu_mi(c, XA_CMP, 0, HR_RDX, TB_OFF(cflags), tb_cflags(c->tb));
++        if (link_ic) {
++            probe[nprobe++] = x_jcc(c, XC_NE);
++        } else {
++            miss[nmiss++] = x_jcc(c, XC_NE);
++        }
+         hit[0] = x_jcc(c, XC_E);
+-        x_patch_here(c, probe);
++    }
++    for (int i = 0; i < nprobe; i++) {
++        x_patch_here(c, probe[i]);
+     }
+     {
+         uint64_t csb = next_cs_base(c, btype < 0 ? 0 : btype);
+@@ -488,13 +603,40 @@ static void emit_dispatch_slot(MaclCtx *c, int btype, int kind, int slot, uint64
+         x_alu_mi(c, XA_CMP, 0, HR_RDX, TB_OFF(cflags), tb_cflags(c->tb));
+         miss[nmiss++] = x_jcc(c, XC_NE);
+         if (slot == SLOT_IC) {
+-            /* keep the first target: refilling a polymorphic site would store on every miss */
+-            x_rip(c, &refs, 0x8b, 1, HR_RSI, 0);
+-            x_mov_ri(c, HR_RDI, (uintptr_t)&slot_empty);
+-            x_alu_rr(c, XA_CMP, 1, HR_RSI, HR_RDI);
+-            hit[1] = x_jcc(c, XC_NE);
+-            x_rip(c, &refs, 0x89, 0, HR_RCX, 8);                 /* slot.idx = ecx */
+-            x_rip(c, &refs, 0x89, 1, HR_RDX, 0);                 /* slot.tb = rdx */
++            if (link_ic) {
++                int do_fill, skip_fill;
++
++                /* every target the probe finds goes into the multi-target cache */
++                x_imul_rri(c, 0, HR_RSI, HR_RAX, HASH_MUL);
++                x_shift_ri(c, XS_SHR, 0, HR_RSI, 29);
++                x_lea_slot(c, &refs, HR_RDI);
++                x_rmx(c, 0x89, 1, HR_RDX, HR_RDI, HR_RSI, 3, 32);  /* hash[idx] = tb */
++
++                x_rip(c, &refs, 0x8b, 1, HR_RSI, 0);             /* rsi = slot.tb */
++                x_mov_ri(c, HR_RDI, (uintptr_t)&slot_empty);
++                x_alu_rr(c, XA_CMP, 1, HR_RSI, HR_RDI);
++                do_fill = x_jcc(c, XC_E);
++                /* keep the first target of a polymorphic site in the direct-link slot */
++                x_rip(c, &refs, 0x8b, 1, HR_RSI, 16);           /* rsi = slot.pc */
++                x_alu_rr(c, XA_CMP, 1, HR_RSI, HR_RAX);
++                skip_fill = x_jcc(c, XC_NE);
++                x_patch_here(c, do_fill);
++                x_rip(c, &refs, 0x89, 0, HR_RCX, 8);            /* slot.idx = ecx */
++                x_rip(c, &refs, 0x89, 1, HR_RDX, 0);            /* slot.tb = rdx */
++                x_rip(c, &refs, 0x89, 1, HR_RAX, 16);           /* slot.pc = rax */
++                x_mov_ri(c, HR_RDI, (uintptr_t)c->tb);
++                x_mov_rr(c, 1, HR_RSI, HR_RDX);
++                x_call_abs(c, macl_dispatch_ic_link);
++                x_rip(c, &refs, 0x8b, 1, HR_RDX, 0);            /* reload dst tb */
++                x_patch_here(c, skip_fill);
++            } else {
++                x_rip(c, &refs, 0x8b, 1, HR_RSI, 0);
++                x_mov_ri(c, HR_RDI, (uintptr_t)&slot_empty);
++                x_alu_rr(c, XA_CMP, 1, HR_RSI, HR_RDI);
++                hit[1] = x_jcc(c, XC_NE);
++                x_rip(c, &refs, 0x89, 0, HR_RCX, 8);            /* slot.idx = ecx */
++                x_rip(c, &refs, 0x89, 1, HR_RDX, 0);            /* slot.tb = rdx */
++            }
+         } else if (slot == SLOT_DIRECT) {
+             x_rip(c, &refs, 0x89, 1, HR_RDX, 0);
+         }
+@@ -505,7 +647,9 @@ static void emit_dispatch_slot(MaclCtx *c, int btype, int kind, int slot, uint64
+     if (hit[1] >= 0) {
+         x_patch_here(c, hit[1]);
+     }
++#ifndef CONFIG_USER_ONLY
+     x_st8_imm(c, HR_ENV, CPU_OFF(neg.can_do_io), 1);
++#endif
+     x_jmp_m(c, HR_RDX, TB_OFF(tc.ptr));
+     for (int i = 0; i < nmiss; i++) {
+         x_patch_here(c, miss[i]);
+@@ -516,7 +660,7 @@ helper:
+     x_call_abs(c, dispatch_miss);
+     x_jmp_r(c, HR_RAX);
+     if (refs.ndisp) {
+-        emit_slot(c, &refs, slot == SLOT_DIRECT ? const_idx : 0);
++        emit_slot(c, &refs, slot == SLOT_DIRECT ? const_idx : 0, 1, link_ic);
+     }
+ }
+ 
+@@ -584,6 +728,8 @@ void macl_exit_indirect_bt(MaclCtx *c, int hr_pc, int btype, int kind)
+     x_mov_rr(c, 1, HR_RAX, hr_pc);
+     x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
+     macl_sync(c);
++    /* after the full spill, put pinned registers back in their homes for a linked hot entry */
++    macl_pin_repair(c);
+     emit_dispatch_slot(c, btype, kind, SLOT_IC, 0);
+     c->ended = true;
+ }
+-- 
+2.56.1
+

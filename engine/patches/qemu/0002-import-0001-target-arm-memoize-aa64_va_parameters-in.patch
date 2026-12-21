@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:36:35 +0000
+Subject: [PATCH 002/225] import:
+ 0001-target-arm-memoize-aa64_va_parameters-in-PAC-helpers.patch
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/pauth_helper.c | 41 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/target/arm/tcg/pauth_helper.c b/target/arm/tcg/pauth_helper.c
+index 3d83ca4..b2b1c8f 100644
+--- a/target/arm/tcg/pauth_helper.c
++++ b/target/arm/tcg/pauth_helper.c
+@@ -324,12 +324,47 @@ static uint64_t pauth_computepac(CPUARMState *env, uint64_t data,
+     }
+ }
+ 
++/* tcg-speed prototype: memoize aa64_va_parameters for PAC ops. */
++static int pauth_cache_on = -1;
++static ARMVAParameters pauth_va_params(CPUARMState *env, uint64_t ptr,
++                                       ARMMMUIdx mmu_idx, bool data)
++{
++    static __thread struct {
++        uint64_t tcr, hcr, scr, tcr2;
++        ARMMMUIdx idx;
++        bool valid;
++        ARMVAParameters p;
++    } c[8];
++    uint64_t tcr, hcr, scr, tcr2;
++    int slot;
++
++    if (pauth_cache_on < 0) {
++        pauth_cache_on = getenv("QEMU_PAUTH_NOCACHE") == NULL;
++    }
++    if (!pauth_cache_on) {
++        return aa64_va_parameters(env, ptr, mmu_idx, data, false);
++    }
++    tcr = regime_tcr(env, mmu_idx);
++    hcr = env->cp15.hcr_el2;
++    scr = env->cp15.scr_el3;
++    tcr2 = env->cp15.tcr2_el[1] ^ (env->cp15.tcr2_el[2] << 1);
++    slot = ((mmu_idx & 1) << 2) | (data << 1) | ((ptr >> 55) & 1);
++    if (c[slot].valid && c[slot].idx == mmu_idx && c[slot].tcr == tcr &&
++        c[slot].hcr == hcr && c[slot].scr == scr && c[slot].tcr2 == tcr2) {
++        return c[slot].p;
++    }
++    c[slot].p = aa64_va_parameters(env, ptr, mmu_idx, data, false);
++    c[slot].tcr = tcr; c[slot].hcr = hcr; c[slot].scr = scr;
++    c[slot].tcr2 = tcr2; c[slot].idx = mmu_idx; c[slot].valid = true;
++    return c[slot].p;
++}
++
+ static uint64_t pauth_addpac(CPUARMState *env, uint64_t ptr, uint64_t modifier,
+                              ARMPACKey *key, bool data)
+ {
+     ARMCPU *cpu = env_archcpu(env);
+     ARMMMUIdx mmu_idx = arm_stage1_mmu_idx(env);
+-    ARMVAParameters param = aa64_va_parameters(env, ptr, mmu_idx, data, false);
++    ARMVAParameters param = pauth_va_params(env, ptr, mmu_idx, data);
+     ARMPauthFeature pauth_feature = cpu_isar_feature(pauth_feature, cpu);
+     uint64_t pac, ext_ptr, ext, test;
+     int bot_bit, top_bit;
+@@ -423,7 +458,7 @@ static uint64_t pauth_auth(CPUARMState *env, uint64_t ptr, uint64_t modifier,
+ {
+     ARMCPU *cpu = env_archcpu(env);
+     ARMMMUIdx mmu_idx = arm_stage1_mmu_idx(env);
+-    ARMVAParameters param = aa64_va_parameters(env, ptr, mmu_idx, data, false);
++    ARMVAParameters param = pauth_va_params(env, ptr, mmu_idx, data);
+     ARMPauthFeature pauth_feature = cpu_isar_feature(pauth_feature, cpu);
+     int bot_bit, top_bit;
+     uint64_t pac, orig_ptr, cmp_mask;
+@@ -466,7 +501,7 @@ static uint64_t pauth_auth(CPUARMState *env, uint64_t ptr, uint64_t modifier,
+ static uint64_t pauth_strip(CPUARMState *env, uint64_t ptr, bool data)
+ {
+     ARMMMUIdx mmu_idx = arm_stage1_mmu_idx(env);
+-    ARMVAParameters param = aa64_va_parameters(env, ptr, mmu_idx, data, false);
++    ARMVAParameters param = pauth_va_params(env, ptr, mmu_idx, data);
+ 
+     return pauth_original_ptr(ptr, param);
+ }
+-- 
+2.56.1
+

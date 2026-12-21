@@ -1,0 +1,390 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:31:22 +0000
+Subject: [PATCH 028/225] tlb: TLBI IS without stopping the world (per-vCPU
+ invalidation queues)
+
+Broadcast flushes no longer run as safe work behind start_exclusive.
+The source queues the operation on each vCPU (FIFO, doorbell through
+async_run_on_cpu, which kicks the target out of its block), applies its
+own part at once and waits until every target has applied it or is outside
+guest execution. It drains its own queue while waiting, so concurrent
+broadcasts cannot deadlock. QEMU_TLB_SYNC=1 restores stop-the-world.
+QEMU_TLBSTAT shows 'nosync' broadcasts and how many had to wait.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 264 +++++++++++++++++++++++++++++++++------------
+ 1 file changed, 195 insertions(+), 69 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index dd1df44..c48e4ba 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -282,11 +282,11 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+ uint64_t tlbstat_fill[16], tlbstat_fullflush[16], tlbstat_lpflush, tlbstat_rangeflush,
+          tlbstat_pageflush, tlbstat_victim, tlbstat_synced, tlbstat_asid, tlbstat_resetdirty;
+ extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip;
+-uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare;
++extern uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_nosync, tlbstat_syncwait;
+ static void *tlbstat_thread(void *arg)
+ {
+     int secs = (intptr_t)arg;
+-    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0;
++    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0, pns = 0, psw = 0;
+     for (;;) {
+         char buf[1024]; int n = 0;
+         sleep(secs);
+@@ -305,11 +305,12 @@ static void *tlbstat_thread(void *arg)
+ #define D(x, p) ({ uint64_t _v = qatomic_read(&x); uint64_t _d = _v - p; p = _v; (unsigned long)_d; })
+         n += snprintf(buf + n, sizeof(buf) - n,
+                       " | lp %lu range %lu page %lu victim %lu synced %lu asid %lu rdirty %lu bank sw %lu hit %lu stale %lu"
+-                      " skip %lu | asidflush %lu ngdrop %lu gshare %lu\n",
++                      " skip %lu | asidflush %lu ngdrop %lu gshare %lu | nosync %lu wait %lu\n",
+                       D(tlbstat_lpflush, plp), D(tlbstat_rangeflush, prf), D(tlbstat_pageflush, ppg),
+                       D(tlbstat_victim, pv), D(tlbstat_synced, ps), D(tlbstat_asid, pa), D(tlbstat_resetdirty, prd),
+                       D(tlbstat_bswitch, pbs), D(tlbstat_bhit, pbh), D(tlbstat_bstale, pbst),
+-                      D(tlbstat_bskip, pbsk), D(tlbstat_asidflush, paf), D(tlbstat_ngdrop, png), D(tlbstat_gshare, pgs));
++                      D(tlbstat_bskip, pbsk), D(tlbstat_asidflush, paf), D(tlbstat_ngdrop, png), D(tlbstat_gshare, pgs),
++                      D(tlbstat_nosync, pns), D(tlbstat_syncwait, psw));
+         fputs(buf, stderr);
+     }
+     return NULL;
+@@ -651,6 +652,8 @@ static inline void tlb_n_used_entries_dec(CPUState *cpu, uintptr_t mmu_idx)
+     cpu->neg.tlb.d[mmu_idx].n_used_entries--;
+ }
+ 
++static void tlb_sync_init(CPUState *cpu);
++
+ void tlb_init(CPUState *cpu)
+ {
+     int64_t now = get_clock_realtime();
+@@ -658,6 +661,7 @@ void tlb_init(CPUState *cpu)
+ 
+     qemu_spin_init(&cpu->neg.tlb.c.lock);
+     tlbstat_start();
++    tlb_sync_init(cpu);
+ 
+     /* All tlbs are initialized flushed. */
+     cpu->neg.tlb.c.dirty = 0;
+@@ -681,25 +685,188 @@ void tlb_destroy(CPUState *cpu)
+     }
+ }
+ 
+-/* flush_all_helper: run fn across all cpus
++/*
++ * MACL: broadcast TLB maintenance without stopping the world.
+  *
+- * If the wait flag is set then the src cpu's helper will be queued as
+- * "safe" work and the loop exited creating a synchronisation point
+- * where all queued work will be finished before execution starts
+- * again.
++ * QEMU implements the "synced" flushes (ARM TLBI ...IS) by queuing the work
++ * on every other vCPU and running the source's part as safe work, which
++ * makes every vCPU leave the execution loop and wait for all of them
++ * (start_exclusive) on each TLBI.  Instead, each vCPU has a FIFO of
++ * pending TLB operations; the source enqueues one per vCPU, rings a
++ * doorbell (async_run_on_cpu, which kicks the target out of its current
++ * block), performs its own part at once, and then waits until every target
++ * either ran the operation or is outside guest execution (cpu->running
++ * false: a kicked vCPU drains its queue before it executes another block,
++ * because the doorbell is queued before the kick and the kick leaves
++ * exit_request set).  While waiting the source drains its own queue, so
++ * two vCPUs flushing each other cannot deadlock, and start_exclusive is
++ * only ever called by a vCPU that is not running, so it cannot be blocked
++ * by the wait either.  Guest-visible effect is the same as TCG's: no vCPU
++ * executes another instruction with a stale entry once the TLBI completes.
++ * QEMU_TLB_SYNC=1 restores the stop-the-world implementation.
+  */
+-static void flush_all_helper(CPUState *src, run_on_cpu_func fn,
+-                             run_on_cpu_data d)
++typedef struct TLBSyncTicket {
++    int refs;
++    bool done[256];
++} TLBSyncTicket;
++
++typedef struct TLBSyncReq {
++    QSIMPLEQ_ENTRY(TLBSyncReq) next;
++    run_on_cpu_func fn;
++    run_on_cpu_data data;
++    TLBSyncTicket *t;
++} TLBSyncReq;
++
++typedef struct TLBSyncQueue {
++    QemuSpin lock;
++    bool bell;
++    QSIMPLEQ_HEAD(, TLBSyncReq) q;
++} TLBSyncQueue;
++
++static TLBSyncQueue tlb_syncq[256];
++uint64_t tlbstat_nosync, tlbstat_syncwait;
++
++static void tlb_sync_init(CPUState *cpu)
++{
++    if (cpu->cpu_index < 256) {
++        qemu_spin_init(&tlb_syncq[cpu->cpu_index].lock);
++        QSIMPLEQ_INIT(&tlb_syncq[cpu->cpu_index].q);
++    }
++}
++
++static bool tlb_nosync(void)
+ {
+-    CPUState *cpu;
++    static int on = -1;
++    if (unlikely(on < 0)) {
++        const char *e = getenv("QEMU_TLB_SYNC");
++        on = e ? atoi(e) == 0 : tlb_macl();
++    }
++    return on;
++}
+ 
+-    CPU_FOREACH(cpu) {
+-        if (cpu != src) {
+-            async_run_on_cpu(cpu, fn, d);
++static void tlb_sync_ticket_unref(TLBSyncTicket *t)
++{
++    if (qatomic_fetch_dec(&t->refs) == 1) {
++        g_free(t);
++    }
++}
++
++static void tlb_sync_drain(CPUState *cpu)
++{
++    TLBSyncQueue *sq = &tlb_syncq[cpu->cpu_index];
++
++    for (;;) {
++        TLBSyncReq *r;
++
++        qemu_spin_lock(&sq->lock);
++        r = QSIMPLEQ_FIRST(&sq->q);
++        if (r) {
++            QSIMPLEQ_REMOVE_HEAD(&sq->q, next);
++        }
++        qemu_spin_unlock(&sq->lock);
++        if (!r) {
++            return;
+         }
++        r->fn(cpu, r->data);
++        qatomic_store_release(&r->t->done[cpu->cpu_index], true);
++        tlb_sync_ticket_unref(r->t);
++        g_free(r);
+     }
+ }
+ 
++static void tlb_sync_doorbell(CPUState *cpu, run_on_cpu_data unused)
++{
++    qatomic_set(&tlb_syncq[cpu->cpu_index].bell, false);
++    smp_mb();
++    tlb_sync_drain(cpu);
++}
++
++static run_on_cpu_data tlb_sync_dup(run_on_cpu_data d, size_t dup)
++{
++    return dup ? RUN_ON_CPU_HOST_PTR(g_memdup(d.host_ptr, dup)) : d;
++}
++
++/*
++ * Run @fn on every vCPU, @src included, before @src goes on.  @dup != 0:
++ * d.host_ptr points to @dup bytes that each vCPU gets a copy of (which
++ * @fn frees); the caller keeps the original.
++ */
++static void tlb_run_all_cpus_synced(CPUState *src, run_on_cpu_func fn,
++                                    run_on_cpu_data d, size_t dup)
++{
++    TLBSyncTicket *t;
++    CPUState *dst;
++    unsigned spins = 0;
++
++    if (!tlb_nosync() || src->cpu_index >= 256) {
++        CPU_FOREACH(dst) {
++            if (dst != src) {
++                async_run_on_cpu(dst, fn, tlb_sync_dup(d, dup));
++            }
++        }
++        TLBSTAT(tlbstat_synced);
++        async_safe_run_on_cpu(src, fn, tlb_sync_dup(d, dup));
++        return;
++    }
++
++    TLBSTAT(tlbstat_nosync);
++    t = g_new0(TLBSyncTicket, 1);
++    t->refs = 1;
++    CPU_FOREACH(dst) {
++        TLBSyncQueue *sq;
++        TLBSyncReq *r;
++        bool ring;
++
++        if (dst == src) {
++            continue;
++        }
++        sq = &tlb_syncq[dst->cpu_index];
++        r = g_new(TLBSyncReq, 1);
++        r->fn = fn;
++        r->data = tlb_sync_dup(d, dup);
++        r->t = t;
++        qatomic_inc(&t->refs);
++        qemu_spin_lock(&sq->lock);
++        QSIMPLEQ_INSERT_TAIL(&sq->q, r, next);
++        ring = !sq->bell;
++        sq->bell = true;
++        qemu_spin_unlock(&sq->lock);
++        if (ring) {
++            async_run_on_cpu(dst, tlb_sync_doorbell, RUN_ON_CPU_NULL);
++        } else {
++            qemu_cpu_kick(dst);
++        }
++    }
++
++    fn(src, tlb_sync_dup(d, dup));
++
++    for (;;) {
++        bool waiting = false;
++
++        tlb_sync_drain(src);
++        smp_mb();
++        CPU_FOREACH(dst) {
++            if (dst != src && !qatomic_load_acquire(&t->done[dst->cpu_index]) &&
++                qatomic_read(&dst->running)) {
++                waiting = true;
++                break;
++            }
++        }
++        if (!waiting) {
++            break;
++        }
++        if (spins++ == 0) {
++            TLBSTAT(tlbstat_syncwait);
++        }
++        if (spins < 4096) {
++            cpu_relax();
++        } else {
++            sched_yield();
++        }
++    }
++    tlb_sync_ticket_unref(t);
++}
++
+ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ {
+     MMUIdxMap asked = data.host_int;
+@@ -763,8 +930,7 @@ void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)
+ 
+     tlb_debug("mmu_idx: 0x%"PRIx16"\n", idxmap);
+ 
+-    flush_all_helper(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+-    TLBSTAT(tlbstat_synced); async_safe_run_on_cpu(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
++    tlb_run_all_cpus_synced(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap), 0);
+ }
+ 
+ void tlb_flush_all_cpus_synced(CPUState *src_cpu)
+@@ -982,30 +1148,13 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+      * See tlb_flush_page_by_mmuidx for details.
+      */
+     if (idxmap < TARGET_PAGE_SIZE) {
+-        flush_all_helper(src_cpu, tlb_flush_page_by_mmuidx_async_1,
+-                         RUN_ON_CPU_TARGET_PTR(addr | idxmap));
+-        TLBSTAT(tlbstat_synced); async_safe_run_on_cpu(src_cpu, tlb_flush_page_by_mmuidx_async_1,
+-                              RUN_ON_CPU_TARGET_PTR(addr | idxmap));
++        tlb_run_all_cpus_synced(src_cpu, tlb_flush_page_by_mmuidx_async_1,
++                                RUN_ON_CPU_TARGET_PTR(addr | idxmap), 0);
+     } else {
+-        CPUState *dst_cpu;
+-        TLBFlushPageByMMUIdxData *d;
+-
+-        /* Allocate a separate data block for each destination cpu.  */
+-        CPU_FOREACH(dst_cpu) {
+-            if (dst_cpu != src_cpu) {
+-                d = g_new(TLBFlushPageByMMUIdxData, 1);
+-                d->addr = addr;
+-                d->idxmap = idxmap;
+-                async_run_on_cpu(dst_cpu, tlb_flush_page_by_mmuidx_async_2,
+-                                 RUN_ON_CPU_HOST_PTR(d));
+-            }
+-        }
++        TLBFlushPageByMMUIdxData d = { .addr = addr, .idxmap = idxmap };
+ 
+-        d = g_new(TLBFlushPageByMMUIdxData, 1);
+-        d->addr = addr;
+-        d->idxmap = idxmap;
+-        TLBSTAT(tlbstat_synced); async_safe_run_on_cpu(src_cpu, tlb_flush_page_by_mmuidx_async_2,
+-                              RUN_ON_CPU_HOST_PTR(d));
++        tlb_run_all_cpus_synced(src_cpu, tlb_flush_page_by_mmuidx_async_2,
++                                RUN_ON_CPU_HOST_PTR(&d), sizeof(d));
+     }
+ }
+ 
+@@ -1185,8 +1334,7 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                                MMUIdxMap idxmap,
+                                                unsigned bits)
+ {
+-    TLBFlushRangeData d, *p;
+-    CPUState *dst_cpu;
++    TLBFlushRangeData d;
+ 
+     /* If no page bits are significant, this devolves to tlb_flush. */
+     if (bits < TARGET_PAGE_BITS) {
+@@ -1209,18 +1357,8 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+     d.bits = bits;
+     d.asid = -1;
+ 
+-    /* Allocate a separate data block for each destination cpu.  */
+-    CPU_FOREACH(dst_cpu) {
+-        if (dst_cpu != src_cpu) {
+-            p = g_memdup(&d, sizeof(d));
+-            async_run_on_cpu(dst_cpu, tlb_flush_range_by_mmuidx_async_1,
+-                             RUN_ON_CPU_HOST_PTR(p));
+-        }
+-    }
+-
+-    p = g_memdup(&d, sizeof(d));
+-    TLBSTAT(tlbstat_synced); async_safe_run_on_cpu(src_cpu, tlb_flush_range_by_mmuidx_async_1,
+-                          RUN_ON_CPU_HOST_PTR(p));
++    tlb_run_all_cpus_synced(src_cpu, tlb_flush_range_by_mmuidx_async_1,
++                            RUN_ON_CPU_HOST_PTR(&d), sizeof(d));
+ }
+ 
+ void tlb_flush_page_bits_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+@@ -1354,9 +1492,7 @@ void tlb_flush_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+         tlb_flush_by_mmuidx_all_cpus_synced(src_cpu, idxmap);
+         return;
+     }
+-    flush_all_helper(src_cpu, tlb_flush_asid_async_1, d);
+-    TLBSTAT(tlbstat_synced);
+-    async_safe_run_on_cpu(src_cpu, tlb_flush_asid_async_1, d);
++    tlb_run_all_cpus_synced(src_cpu, tlb_flush_asid_async_1, d, 0);
+ }
+ 
+ void tlb_flush_range_asid_by_mmuidx(CPUState *cpu, vaddr addr, vaddr len,
+@@ -1382,8 +1518,7 @@ void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+                                                     MMUIdxMap idxmap,
+                                                     unsigned bits, int asid)
+ {
+-    TLBFlushRangeData d, *p;
+-    CPUState *dst_cpu;
++    TLBFlushRangeData d;
+ 
+     if (bits < TARGET_PAGE_BITS) {
+         tlb_flush_by_mmuidx_all_cpus_synced(src_cpu, idxmap);
+@@ -1395,17 +1530,8 @@ void tlb_flush_range_asid_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+     d.bits = bits;
+     d.asid = tlb_fix() ? asid : -1;
+ 
+-    CPU_FOREACH(dst_cpu) {
+-        if (dst_cpu != src_cpu) {
+-            p = g_memdup(&d, sizeof(d));
+-            async_run_on_cpu(dst_cpu, tlb_flush_range_by_mmuidx_async_1,
+-                             RUN_ON_CPU_HOST_PTR(p));
+-        }
+-    }
+-    p = g_memdup(&d, sizeof(d));
+-    TLBSTAT(tlbstat_synced);
+-    async_safe_run_on_cpu(src_cpu, tlb_flush_range_by_mmuidx_async_1,
+-                          RUN_ON_CPU_HOST_PTR(p));
++    tlb_run_all_cpus_synced(src_cpu, tlb_flush_range_by_mmuidx_async_1,
++                            RUN_ON_CPU_HOST_PTR(&d), sizeof(d));
+ }
+ 
+ /* update the TLBs so that writes to code in the virtual page 'addr'
+-- 
+2.56.1
+

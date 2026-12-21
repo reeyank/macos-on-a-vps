@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:26:30 +0000
+Subject: [PATCH 198/225] macl/pac: export the inline AUT as macl_pac_aut
+ (value in RAX or a cache reg)
+
+Generalise the data-form AUT* check so the hint and branch forms can share
+it: the value lives in RAX or in guest gd's cache register, the modifier is
+a guest register (31 = SP) or zero.  The check uses RCX so RAX may carry a
+branch target.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-pac.c | 47 +++++++++++++++++++++--------------
+ 1 file changed, 29 insertions(+), 18 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-pac.c b/target/arm/tcg/macl/a64-pac.c
+index 5e82684..c40b749 100644
+--- a/target/arm/tcg/macl/a64-pac.c
++++ b/target/arm/tcg/macl/a64-pac.c
+@@ -48,20 +48,24 @@ static void load_src_env(MaclCtx *c, int hr, int rn, bool z, bool sp)
+ }
+ 
+ /*
+- * gen_pauth_auth under pauth_fast: Xd is unchanged when its bits [55:47] are all equal, otherwise
+- * Xd = fn(env, Xd, modifier).  The check needs no env sync; only the (rare) helper path stores the
+- * dirty guest registers, sets pc and reloads the caller-saved cache registers, leaving the register
+- * cache exactly as on the fast path (Xd dirty).  The helper may raise FPAC: env is then exact.
++ * gen_pauth_auth under pauth_fast, in place on host register hv: the value is unchanged when its bits
++ * [55:47] are all equal, otherwise hv = fn(env, value, modifier).  The check needs no env sync; only
++ * the (rare) helper path stores the dirty guest registers, sets pc and reloads the caller-saved cache
++ * registers, so both paths leave the register cache in the same state.  The helper may raise FPAC: env
++ * is then exact (NZCV too when live: this clobbers EFLAGS through macl_flags_clobber).
++ *   hv:  RAX, or the cache register of guest gd (acquired with macl_rwx by the caller)
++ *   gd:  guest register whose value hv holds (env is current for it on the slow path), or -1 for RAX
++ *   mod: modifier guest register (31 = SP), or -1 for zero
++ * Clobbers RAX (unless hv), RCX, RDX.  Only valid under QEMU_PAUTH_FAST=1.
+  */
+-static void aut_inline(MaclCtx *c, int rd, int rn, bool z, const void *fn)
++void macl_pac_aut(MaclCtx *c, int hv, int gd, int mod, const void *fn)
+ {
+-    int h, fast;
++    int fast;
+ 
+     macl_flags_clobber(c);
+-    h = macl_rwx(c, rd);
+-    x_rorx_imm(c, 1, HR_RAX, h, 47);                /* bits [55:47] -> [8:0] */
+-    x_alu_ri(c, XA_ADD, 0, HR_RAX, 1);
+-    x_test_ri(c, 0, HR_RAX, 0x1fe);                 /* 0 or 0x1ff, plus 1: bits [8:1] clear */
++    x_rorx_imm(c, 1, HR_RCX, hv, 47);               /* bits [55:47] -> [8:0] */
++    x_alu_ri(c, XA_ADD, 0, HR_RCX, 1);
++    x_test_ri(c, 0, HR_RCX, 0x1fe);                 /* 0 or 0x1ff, plus 1: bits [8:1] clear */
+     fast = x_jcc(c, XC_E);
+     for (int g = 0; g < 32; g++) {
+         if (c->st.dirty & (1u << g)) {
+@@ -69,17 +73,23 @@ static void aut_inline(MaclCtx *c, int rd, int rn, bool z, const void *fn)
+         }
+     }
+     set_pc(c, c->pc);
++    if (gd < 0) {
++        x_mov_rr(c, 1, HR_RSI, hv);
++    } else {
++        x_ld(c, 1, HR_RSI, HR_ENV, MOFF_X(gd));
++    }
+     x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-    x_ld(c, 1, HR_RSI, HR_ENV, MOFF_X(rd));        /* x = old Xd */
+-    load_src_env(c, HR_RDX, rn, z, true);          /* y = Xn (31 = SP) or 0 */
++    load_src_env(c, HR_RDX, mod, mod < 0, true);
+     x_call_abs(c, fn);
+     for (int r = 0; r < 16; r++) {
+         if (((1 << r) & ((1 << HR_RSI) | (1 << HR_RDI) | (1 << HR_R8) | (1 << HR_R9) | (1 << HR_R10) |
+-                         (1 << HR_R11))) && c->st.h2g[r] >= 0 && r != h) {
++                         (1 << HR_R11))) && c->st.h2g[r] >= 0 && r != hv) {
+             x_ld(c, 1, r, HR_ENV, MOFF_X(c->st.h2g[r]));
+         }
+     }
+-    x_mov_rr(c, 1, h, HR_RAX);
++    if (hv != HR_RAX) {
++        x_mov_rr(c, 1, hv, HR_RAX);
++    }
+     x_patch_here(c, fast);
+ }
+ 
+@@ -152,10 +162,11 @@ bool macl_tr_pac(MaclCtx *c)
+             return true;
+         }
+         /* AUTIA..AUTDB: identity if old Xd bits [55:47] are all equal, else the real helper */
+-        aut_inline(c, rd, rn, z, op == 4 ? (const void *)HELPER(autia)
+-                                 : op == 5 ? (const void *)HELPER(autib)
+-                                 : op == 6 ? (const void *)HELPER(autda)
+-                                 : (const void *)HELPER(autdb));
++        macl_pac_aut(c, macl_rwx(c, rd), rd, z ? -1 : rn,
++                     op == 4 ? (const void *)HELPER(autia)
++                     : op == 5 ? (const void *)HELPER(autib)
++                     : op == 6 ? (const void *)HELPER(autda)
++                     : (const void *)HELPER(autdb));
+         return true;
+     }
+     return false;
+-- 
+2.56.1
+

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:57:32 +0000
+Subject: [PATCH 156/225] macl tier2: charge loop iterations to the macl stats
+ counter at trace back-edges
+
+The internal loop head skips the per-TB-entry QEMU_MACL_STATS add, which made the
+reported system-runner tier coverage drop (42% instead of 98%) under T2=1.  Add
+the loop body length (c->idx + 1) at each back-edge when macl_stats_on, restoring
+the reported coverage metric without touching normal execution.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-trace.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-trace.c b/target/arm/tcg/macl/macl-trace.c
+index 6563dc6..dfb4d35 100644
+--- a/target/arm/tcg/macl/macl-trace.c
++++ b/target/arm/tcg/macl/macl-trace.c
+@@ -579,6 +579,15 @@ static void emit_back_edge(MaclCtx *c)
+     }
+     macl_pin_repair(c);
+ 
++    /*
++     * Statistics (QEMU_MACL_STATS only): the tier-1 entry counter counted the whole trace
++     * once at TB entry; charge each loop iteration its body instructions so the reported
++     * tier coverage stays meaningful for looped traces.
++     */
++    if (macl_stats_on) {
++        x_alu_mi(c, XA_ADD, 1, HR_ENV, (int32_t)offsetof(CPUARMState, macl_insns),
++                 (int32_t)(c->idx + 1));
++    }
+     /* Only the trace entry and back-edges carry the interrupt/exit-request check. */
+     x_alu_mi(c, XA_CMP, 0, HR_ENV,
+              (int32_t)offsetof(CPUState, neg.icount_decr.u32) - (int32_t)sizeof(CPUState), 0);
+-- 
+2.56.1
+

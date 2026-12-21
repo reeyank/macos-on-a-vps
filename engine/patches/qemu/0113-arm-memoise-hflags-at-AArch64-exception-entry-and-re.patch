@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:44:40 +0000
+Subject: [PATCH 113/225] arm: memoise hflags at AArch64 exception entry and
+ return (QEMU_MACL=1)
+
+arm_rebuild_hflags (fp/sve/sme trap ELs, HCR/HCRX, security space, ...)
+ran twice per exception and was ~17% of a syscall-bound Linux guest.
+Exception entry (arm_cpu_do_interrupt_aarch64) and return to AArch64
+(helper_exception_return) now call arm_rebuild_hflags_el_change, which
+reuses a result computed for the same PSTATE in the same per-vCPU
+generation.  Every full rebuild (arm_rebuild_hflags and every
+HELPER(rebuild_hflags_*), i.e. every sysreg/state write path that can
+change an hflags input, per the invariant assert_hflags_rebuild_correctly
+checks) bumps the generation, so a memo entry is only ever reused while
+no input other than PSTATE could have changed.  4 entries per vCPU.
+Only under QEMU_MACL=1; QEMU_HFLAGS_CHECK=1 recomputes every hit and
+aborts on a mismatch (clean over the dispatch3 bench at smp 1 and 4).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/cpu.h            |  2 +
+ target/arm/helper.c         |  2 +-
+ target/arm/tcg/helper-a64.c |  2 +-
+ target/arm/tcg/hflags.c     | 76 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 80 insertions(+), 2 deletions(-)
+
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index 1aa7c9c..863c133 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -2736,6 +2736,8 @@ void arm_register_el_change_hook(ARMCPU *cpu, ARMELChangeHookFn *hook, void
+  * Rebuild the cached TBFLAGS for arbitrary changed processor state.
+  */
+ void arm_rebuild_hflags(CPUARMState *env);
++/* MACL: arm_rebuild_hflags for AArch64 exception entry/return (memoised, see hflags.c) */
++void arm_rebuild_hflags_el_change(CPUARMState *env);
+ 
+ /**
+  * aa32_vfp_dreg:
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index 86ce21c..edb6a6e 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -9851,7 +9851,7 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
+     aarch64_restore_sp(env, new_el);
+ 
+     if (tcg_enabled()) {
+-        arm_rebuild_hflags(env);
++        arm_rebuild_hflags_el_change(env);
+     }
+ 
+     env->pc = addr;
+diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
+index fdfa220..7e42287 100644
+--- a/target/arm/tcg/helper-a64.c
++++ b/target/arm/tcg/helper-a64.c
+@@ -721,7 +721,7 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
+             env->pstate &= ~PSTATE_SS;
+         }
+         aarch64_restore_sp(env, new_el);
+-        HELPER(rebuild_hflags_a64)(env, new_el);
++        arm_rebuild_hflags_el_change(env);
+ 
+         /*
+          * Apply TBI to the exception return address.  We had to delay this
+diff --git a/target/arm/tcg/hflags.c b/target/arm/tcg/hflags.c
+index c0b47f4..c4340fe 100644
+--- a/target/arm/tcg/hflags.c
++++ b/target/arm/tcg/hflags.c
+@@ -691,17 +691,89 @@ static CPUARMTBFlags rebuild_hflags_internal(CPUARMState *env)
+     }
+ }
+ 
++/*
++ * MACL: memo of the hflags computed at AArch64 exception entry and return.
++ *
++ * A full rebuild costs ~1 us (fp/sve/sme trap ELs, HCR/HCRX, security space, ...) and an
++ * exception entry plus return pays two, which was ~17% of a syscall-bound guest.  Between two
++ * exceptions only PSTATE changes in the ways these two paths care about; every other hflags
++ * input changes only through a sysreg/state write that is followed by a full rebuild (the
++ * invariant QEMU's assert_hflags_rebuild_correctly checks).  So: every full rebuild bumps a
++ * per-vCPU generation, and the exception paths reuse a result computed in the same generation
++ * for the same PSTATE (and AArch64 state).  QEMU_MACL=1 only; QEMU_HFLAGS_CHECK=1 recomputes
++ * every memo hit and aborts on a mismatch.
++ */
++#define HF_MEMO_N 4
++typedef struct {
++    uint64_t gen;
++    struct { uint64_t gen; uint32_t pstate; CPUARMTBFlags f; } e[HF_MEMO_N];
++    unsigned next;
++    char pad[64];
++} HFlagsMemo;
++static HFlagsMemo hf_memo[256];
++static int hf_memo_mode = -1;   /* 0 off, 1 on, 2 on + check */
++
++static inline HFlagsMemo *hf_memo_of(CPUARMState *env)
++{
++    return &hf_memo[env_cpu(env)->cpu_index & 255];
++}
++
++static inline void hf_memo_bump(CPUARMState *env)
++{
++    hf_memo_of(env)->gen++;
++}
++
+ void arm_rebuild_hflags(CPUARMState *env)
+ {
++    hf_memo_bump(env);
+     env->hflags = rebuild_hflags_internal(env);
+ }
+ 
++void arm_rebuild_hflags_el_change(CPUARMState *env)
++{
++    HFlagsMemo *m;
++    uint32_t ps = env->pstate;
++
++    if (unlikely(hf_memo_mode < 0)) {
++        const char *e = getenv("QEMU_MACL"), *k = getenv("QEMU_HFLAGS_CHECK");
++        hf_memo_mode = (e && *e == '1') ? ((k && *k == '1') ? 2 : 1) : 0;
++    }
++    if (!hf_memo_mode || !is_a64(env)) {
++        arm_rebuild_hflags(env);
++        return;
++    }
++    m = hf_memo_of(env);
++    for (int i = 0; i < HF_MEMO_N; i++) {
++        if (m->e[i].gen == m->gen && m->e[i].pstate == ps) {
++            env->hflags = m->e[i].f;
++            if (hf_memo_mode == 2) {
++                CPUARMTBFlags r = rebuild_hflags_internal(env);
++                if (r.flags != env->hflags.flags || r.flags2 != env->hflags.flags2) {
++                    fprintf(stderr, "hflags memo mismatch: pstate %08x memo (%08x,%016" PRIx64
++                            ") rebuilt (%08x,%016" PRIx64 ")\n", ps, env->hflags.flags,
++                            env->hflags.flags2, r.flags, r.flags2);
++                    abort();
++                }
++            }
++            return;
++        }
++    }
++    env->hflags = rebuild_hflags_internal(env);
++    {
++        unsigned i = m->next++ % HF_MEMO_N;
++        m->e[i].pstate = ps;
++        m->e[i].f = env->hflags;
++        m->e[i].gen = m->gen;
++    }
++}
++
+ /*
+  * If we have triggered a EL state change we can't rely on the
+  * translator having passed it to us, we need to recompute.
+  */
+ void HELPER(rebuild_hflags_m32_newel)(CPUARMState *env)
+ {
++    hf_memo_bump(env);
+     int el = arm_current_el(env);
+     int fp_el = fp_exception_el(env, el);
+     ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
+@@ -711,6 +783,7 @@ void HELPER(rebuild_hflags_m32_newel)(CPUARMState *env)
+ 
+ void HELPER(rebuild_hflags_m32)(CPUARMState *env, int el)
+ {
++    hf_memo_bump(env);
+     int fp_el = fp_exception_el(env, el);
+     ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
+ 
+@@ -723,6 +796,7 @@ void HELPER(rebuild_hflags_m32)(CPUARMState *env, int el)
+  */
+ void HELPER(rebuild_hflags_a32_newel)(CPUARMState *env)
+ {
++    hf_memo_bump(env);
+     int el = arm_current_el(env);
+     int fp_el = fp_exception_el(env, el);
+     ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
+@@ -731,6 +805,7 @@ void HELPER(rebuild_hflags_a32_newel)(CPUARMState *env)
+ 
+ void HELPER(rebuild_hflags_a32)(CPUARMState *env, int el)
+ {
++    hf_memo_bump(env);
+     int fp_el = fp_exception_el(env, el);
+     ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
+ 
+@@ -739,6 +814,7 @@ void HELPER(rebuild_hflags_a32)(CPUARMState *env, int el)
+ 
+ void HELPER(rebuild_hflags_a64)(CPUARMState *env, int el)
+ {
++    hf_memo_bump(env);
+     int fp_el = fp_exception_el(env, el);
+     ARMMMUIdx mmu_idx = arm_mmu_idx_el(env, el);
+ 
+-- 
+2.56.1
+

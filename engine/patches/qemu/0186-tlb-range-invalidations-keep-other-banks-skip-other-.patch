@@ -1,0 +1,517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:02:54 +0000
+Subject: [PATCH 186/225] tlb: range invalidations keep other banks, skip
+ other-ASID live tables, clear big ranges by summary bitmap
+
+XNU tears down address spaces with range TLBIs of tens of MB, broadcast to
+every vCPU.  Under QEMU_MACL each one larger than the live table became a
+full flush of that table, and the full flush marked every inactive ASID
+bank stale, so every vCPU dropped every address space's TLB (kernel
+entries included) and refilled them by walks: on macOS 6-8k such flushes
+and ~4.4M kernel-index page installs per 5 s.
+
+- A page/range flush that is cheaper as a full flush of the live table no
+  longer marks the other banks stale: they get the same page/range
+  invalidation from tlb_banks_flush_range_locked.
+- TLBBanks tracks the ASID the live banked tables were filled under
+  (set by tlb_bank_switch, forgotten by any full flush of a banked
+  mmu_idx).  An ASID-scoped invalidation of another ASID in the TTBR0 half
+  skips live tables that hold no TTBR0-half global entry, and the live
+  jump cache.
+- A TTBR0-half range covering more than 1/16 of a table with no
+  TTBR0-half globals is cleared through the non-global summary bitmap
+  (O(user entries)), in the live table and in inactive banks, instead of a
+  per-page loop, a full flush or a stale bank.  QEMU_TLB_NG_CHECK also
+  checks the user_global invariant there.
+- Live jump-cache clears of ranges with more pages than the cache has page
+  groups make one pass over the filled regions instead of one group scan
+  per page (and no longer turn ranges >= 64 MB into a flush of every
+  bank's cache).
+
+tlbstat gains 'ngrange' (bitmap range clears) and 'rskip' (live tables
+skipped).  16K Linux guest with TLBI range (new tlbbench exec/unmap):
+unmap 2400-2517 -> 1694-1864 ms, exec 588-597 -> 488-520 ms.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 280 ++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 251 insertions(+), 29 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index d1b48fb..a5dd3cf 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -409,6 +409,7 @@ uint64_t tlbstat_fill[16], tlbstat_fullflush[16], tlbstat_lpflush, tlbstat_range
+ extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+ extern uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_nosync, tlbstat_syncwait;
++extern uint64_t tlbstat_ngrange, tlbstat_rskip;
+ /*
+  * Filled in by the arm page-table walker (strong definitions in target/arm/ptw.c); zero for
+  * other targets, so generic cputlb.c links into every softmmu target.
+@@ -472,7 +473,7 @@ static void tlbprof_print(int secs)
+ static void *tlbstat_thread(void *arg)
+ {
+     int secs = (intptr_t)arg;
+-    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0, pns = 0, psw = 0, pbnd = 0;
++    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0, pns = 0, psw = 0, pbnd = 0, pngr = 0, prsk = 0;
+     for (;;) {
+         char buf[1024]; int n = 0;
+         sleep(secs);
+@@ -491,12 +492,13 @@ static void *tlbstat_thread(void *arg)
+ #define D(x, p) ({ uint64_t _v = qatomic_read(&x); uint64_t _d = _v - p; p = _v; (unsigned long)_d; })
+         n += snprintf(buf + n, sizeof(buf) - n,
+                       " | lp %lu range %lu page %lu victim %lu synced %lu asid %lu rdirty %lu bank sw %lu hit %lu stale %lu"
+-                      " skip %lu notdirty %lu | asidflush %lu ngdrop %lu gshare %lu | nosync %lu wait %lu\n",
++                       " skip %lu notdirty %lu | asidflush %lu ngdrop %lu gshare %lu | nosync %lu wait %lu | ngrange %lu rskip %lu\n",
+                       D(tlbstat_lpflush, plp), D(tlbstat_rangeflush, prf), D(tlbstat_pageflush, ppg),
+                       D(tlbstat_victim, pv), D(tlbstat_synced, ps), D(tlbstat_asid, pa), D(tlbstat_resetdirty, prd),
+                       D(tlbstat_bswitch, pbs), D(tlbstat_bhit, pbh), D(tlbstat_bstale, pbst),
+                       D(tlbstat_bskip, pbsk), D(tlbstat_bnotdirty, pbnd), D(tlbstat_asidflush, paf), D(tlbstat_ngdrop, png), D(tlbstat_gshare, pgs),
+-                      D(tlbstat_nosync, pns), D(tlbstat_syncwait, psw));
++                      D(tlbstat_nosync, pns), D(tlbstat_syncwait, psw),
++                      D(tlbstat_ngrange, pngr), D(tlbstat_rskip, prsk));
+         fputs(buf, stderr);
+         tlbprof_print(secs);
+     }
+@@ -588,6 +590,10 @@ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+ 
+ 
+ static bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry, vaddr page, vaddr mask);
++static bool tlb_range_is_user(vaddr addr, vaddr len);
++static vaddr tlb_entry_page(const CPUTLBEntry *te);
++static int tlb_table_range_clear_ng_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
++                                           vaddr addr, vaddr len, vaddr mask);
+ static int tlb_vtlb_range_clear_mask_locked(CPUTLBDesc *d, vaddr addr, vaddr len, vaddr mask);
+ /*
+  * host-mmu QEMU_ASID_BANKS=<n>: ASID-tagged softmmu TLB.  Instead of flushing
+@@ -615,6 +621,14 @@ typedef struct TLBBank {
+ } TLBBank;
+ typedef struct TLBBanks {
+     int n, cur;
++    /*
++     * The ASID every non-global entry of the live banked tables was filled
++     * under, or -1 when unknown.  Set by tlb_bank_switch; any full flush of
++     * a banked mmu_idx forgets it, because an ASID change that does not go
++     * through a bank switch (EL2/E2H regimes, TCR.A1/AS writes) always
++     * comes with one.
++     */
++    int live_asid;
+     uint64_t tick;
+     TLBBank b[BANK_MAX];
+ } TLBBanks;
+@@ -625,6 +639,7 @@ static int asid_banks = -1;
+ uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+ uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_kjc_split;
++uint64_t tlbstat_ngrange, tlbstat_rskip;
+ 
+ int tlb_asid_banks(void)
+ {
+@@ -721,6 +736,20 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+                 end = (end + ((vaddr)1 << d->small_bits) - 1) & -((vaddr)1 << d->small_bits);
+                 l = end - a;
+             }
++            if (!d->user_global && tlb_range_is_user(a, l) &&
++                (l >> TARGET_PAGE_BITS) > (tlb_n_entries(f) >> 4) &&
++                ((a + l - 1) & d->large_page_mask) != d->large_page_addr) {
++                int n = tlb_table_range_clear_ng_locked(d, f, a, l, mask);
++
++                if (n >= 0) {
++                    TLBSTAT(tlbstat_ngrange);
++                    d->n_used_entries -= n;
++                    if (vt) {
++                        d->n_used_entries -= tlb_vtlb_range_clear_mask_locked(d, a, l, mask);
++                    }
++                    continue;
++                }
++            }
+             if ((l >> TARGET_PAGE_BITS) > (f->mask >> CPU_TLB_ENTRY_BITS) ||
+                 ((a + l - 1) & d->large_page_mask) == d->large_page_addr) {
+                 b->tlb_stale = b->jc_stale = true;
+@@ -820,6 +849,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+         }
+         B->b[0].asid = -2;      /* whatever the live tables hold now */
+         B->cur = 0;
++        B->live_asid = -1;
+         /*
+          * Kernel (TTBR1-half) TBs move to one per-vCPU cache shared by every bank, so an ASID
+          * switch keeps them.  Bank caches hold only TTBR0-half entries from here on.
+@@ -904,6 +934,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+     }
+     cpu->tb_jmp_cache = nb->jc;
+     B->cur = nb - B->b;
++    B->live_asid = asid;
+     if (nb->tlb_stale) {
+         uint64_t ts0 = tlbprof_t();
+         nb->notdirty_pending = false;
+@@ -983,18 +1014,31 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+     }
+ }
+ 
+-static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+-                                        int64_t now)
++/*
++ * Empty the live table of @mmu_idx only.  For a page or range invalidation
++ * that is cheaper as a full flush of the live table: the inactive banks get
++ * the same page/range invalidation from tlb_banks_flush_range_locked, so
++ * they must not go stale (that threw away every other address space's TLB,
++ * kernel entries included, on each big munmap).
++ */
++static void tlb_flush_live_mmuidx_locked(CPUState *cpu, int mmu_idx,
++                                         int64_t now)
+ {
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+     CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+ 
+     TLBSTAT(tlbstat_fullflush[mmu_idx & 15]);
+-    tlb_banks_mark_stale_locked(cpu, mmu_idx);
+     tlb_mmu_resize_locked(desc, fast, now);
+     tlb_mmu_flush_locked(desc, fast);
+ }
+ 
++static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
++                                        int64_t now)
++{
++    tlb_banks_mark_stale_locked(cpu, mmu_idx);
++    tlb_flush_live_mmuidx_locked(cpu, mmu_idx, now);
++}
++
+ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
+ {
+     size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
+@@ -1272,6 +1316,9 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ 
+     if (asked & BANK_MASK) {
+         tlb_banks_mark_stale_locked(cpu, 0);
++        if (tlb_banks(cpu)) {
++            tlb_banks(cpu)->live_asid = -1;
++        }
+     }
+     all_dirty = cpu->neg.tlb.c.dirty;
+     to_clean = asked & all_dirty;
+@@ -1304,7 +1351,7 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+     }
+ }
+ 
+-void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
++static void tlb_flush_by_mmuidx_1(CPUState *cpu, MMUIdxMap idxmap)
+ {
+     tlb_debug("mmu_idx: 0x%" PRIx16 "\n", idxmap);
+ 
+@@ -1313,12 +1360,17 @@ void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
+     tlb_flush_by_mmuidx_async_work(cpu, RUN_ON_CPU_HOST_INT(idxmap));
+ }
+ 
++void tlb_flush_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
++{
++    tlb_flush_by_mmuidx_1(cpu, idxmap);
++}
++
+ void tlb_flush(CPUState *cpu)
+ {
+-    tlb_flush_by_mmuidx(cpu, ALL_MMUIDX_BITS);
++    tlb_flush_by_mmuidx_1(cpu, ALL_MMUIDX_BITS);
+ }
+ 
+-void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)
++static void tlb_flush_by_mmuidx_all_cpus_synced_1(CPUState *src_cpu, MMUIdxMap idxmap)
+ {
+     const run_on_cpu_func fn = tlb_flush_by_mmuidx_async_work;
+ 
+@@ -1327,9 +1379,14 @@ void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)
+     tlb_run_all_cpus_synced(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap), 0);
+ }
+ 
++void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)
++{
++    tlb_flush_by_mmuidx_all_cpus_synced_1(src_cpu, idxmap);
++}
++
+ void tlb_flush_all_cpus_synced(CPUState *src_cpu)
+ {
+-    tlb_flush_by_mmuidx_all_cpus_synced(src_cpu, ALL_MMUIDX_BITS);
++    tlb_flush_by_mmuidx_all_cpus_synced_1(src_cpu, ALL_MMUIDX_BITS);
+ }
+ 
+ static bool tlb_hit_page_mask_anyprot(CPUTLBEntry *tlb_entry,
+@@ -1483,6 +1540,87 @@ static int tlb_vtlb_range_clear_mask_locked(CPUTLBDesc *d, vaddr addr,
+     return n;
+ }
+ 
++
++/*
++ * Range invalidation of a whole table through its non-global summary.
++ * Valid only when every entry that can match is non-global: the range lies
++ * in the TTBR0 half and the table holds no TTBR0-half global entry
++ * (!user_global), so the candidates are exactly the slots the ng bitmap
++ * marks.  A munmap/exec teardown range of thousands of pages then costs
++ * O(user entries) instead of a per-page loop or a full flush (which also
++ * dropped the kernel entries of the table).  Returns the number of main
++ * entries cleared, or -1 (nothing done) when @mask is not a low-bit window.
++ */
++static bool tlb_range_is_user(vaddr addr, vaddr len)
++{
++    return !extract64(addr, 55, 1) && !extract64(addr + len - 1, 55, 1) &&
++           addr + len > addr;
++}
++
++static int tlb_table_range_clear_ng_locked(CPUTLBDesc *d, CPUTLBDescFast *f,
++                                           vaddr addr, vaddr len, vaddr mask)
++{
++    size_t n = tlb_n_entries(f), nw = tlb_wr_words(n);
++    uint64_t *bits = tlb_ng_bits(f);
++    vaddr base, em;
++    int r = 0;
++
++    if (mask == (vaddr)-1) {
++        base = addr;
++        em = TARGET_PAGE_MASK | TLB_INVALID_MASK;
++    } else if ((mask & (mask + 1)) == 0) {
++        base = addr & mask;
++        if (base + len > mask + 1 || base + len <= base) {
++            return -1;
++        }
++        em = mask & (TARGET_PAGE_MASK | TLB_INVALID_MASK);
++    } else {
++        return -1;
++    }
++    if (unlikely(ng_check_on)) {
++        for (size_t i = 0; i < n; i++) {
++            if (!tlb_entry_is_empty(&f->table[i]) && !d->fulltlb[i].global &&
++                !(bits[i >> 6] & (1ull << (i & 63)))) {
++                fprintf(stderr, "ng bitmap missing index %zu (range)\n", i);
++                abort();
++            }
++            if (!tlb_entry_is_empty(&f->table[i]) && d->fulltlb[i].global &&
++                !extract64(tlb_entry_page(&f->table[i]), 55, 1) && !d->user_global) {
++                fprintf(stderr, "user global without user_global index %zu\n", i);
++                abort();
++            }
++        }
++    }
++    for (size_t w = 0; w < nw; w++) {
++        uint64_t m = bits[w];
++
++        while (m) {
++            size_t i = w * 64 + ctz64(m);
++            CPUTLBEntry *te = &f->table[i];
++            uint64_t q;
++
++            m &= m - 1;
++            q = te->addr_read & em;
++            if ((vaddr)(q - base) < len && !(q & (TARGET_PAGE_SIZE - 1))) {
++                goto hit;
++            }
++            q = qatomic_read(&te->addr_write) & em;
++            if ((vaddr)(q - base) < len && !(q & (TARGET_PAGE_SIZE - 1))) {
++                goto hit;
++            }
++            q = te->addr_code & em;
++            if (!((vaddr)(q - base) < len && !(q & (TARGET_PAGE_SIZE - 1)))) {
++                continue;
++            }
++        hit:
++            memset(te, -1, sizeof(*te));
++            bits[w] &= ~(1ull << (i & 63));
++            r++;
++        }
++    }
++    return r;
++}
++
+ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+ {
+     vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
+@@ -1492,7 +1630,7 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+     TLBSTAT(tlbstat_pageflush);
+     if ((page & lp_mask) == lp_addr) {
+         TLBSTAT(tlbstat_lpflush);
+-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
++        tlb_flush_live_mmuidx_locked(cpu, midx, get_clock_realtime());
+     } else {
+         int sb = cpu->neg.tlb.d[midx].small_bits;
+         vaddr base = page, end = page + TARGET_PAGE_SIZE;
+@@ -1685,6 +1823,18 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+             len = end - addr;
+         }
+     }
++    if (tlb_fix() && !d->user_global && tlb_range_is_user(addr, len) &&
++        (len >> TARGET_PAGE_BITS) > (tlb_n_entries(f) >> 4) &&
++        ((addr + len - 1) & d->large_page_mask) != d->large_page_addr) {
++        int n = tlb_table_range_clear_ng_locked(d, f, addr, len, mask);
++
++        if (n >= 0) {
++            TLBSTAT(tlbstat_ngrange);
++            d->n_used_entries -= n;
++            d->n_used_entries -= tlb_vtlb_range_clear_mask_locked(d, addr, len, mask);
++            return;
++        }
++    }
+     if (mask < f->mask ||
+         (tlb_fix() ? (len >> TARGET_PAGE_BITS) > (f->mask >> CPU_TLB_ENTRY_BITS)
+                    : len > f->mask)) {
+@@ -1692,7 +1842,7 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+         tlb_debug("forcing full flush midx %d ("
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx "+%016" VADDR_PRIx ")\n",
+                   midx, addr, mask, len);
+-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
++        tlb_flush_live_mmuidx_locked(cpu, midx, get_clock_realtime());
+         return;
+     }
+ 
+@@ -1706,7 +1856,7 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+         tlb_debug("forcing full flush midx %d ("
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx ")\n",
+                   midx, d->large_page_addr, d->large_page_mask);
+-        tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
++        tlb_flush_live_mmuidx_locked(cpu, midx, get_clock_realtime());
+         return;
+     }
+ 
+@@ -1732,10 +1882,58 @@ typedef struct {
+     int asid;
+ } TLBFlushRangeData;
+ 
++/*
++ * Empty the entries of the jump cache for pcs on the pages of [a, end)
++ * (page aligned, one VA half).  Per page (the page's own group) while the
++ * range has fewer pages than the cache has page groups, else one pass over
++ * the regions filled since their last clear: a range TLBI of thousands of
++ * pages used to scan its page group once per page.
++ */
++static void tb_jmp_cache_clear_vrange_exact(CPUJumpCache *jc, vaddr a, vaddr end)
++{
++    uint64_t npages = (end - a) >> TARGET_PAGE_BITS;
++
++    if (npages <= (jc->size >> jc->page_bits)) {
++        for (vaddr pg = a; pg != end; pg += TARGET_PAGE_SIZE) {
++            tb_jmp_cache_clear_page_exact(jc, pg);
++        }
++        return;
++    }
++    if (unlikely(macl_jcstat_on)) {
++        macl_jcstat[1]++;
++    }
++    TB_JMP_CACHE_FOREACH_DIRTY(jc, false, i0, n) {
++        for (uint32_t i = i0; i < i0 + n && i < jc->size; i++) {
++            if ((vaddr)((qatomic_read(&jc->array[i].pc) & TARGET_PAGE_MASK) - a) < end - a) {
++                qatomic_set(&jc->array[i].tb, NULL);
++            }
++        }
++    }
++}
++
++/* Clear the live caches (bank or kernel, by VA half) for the pages of [a, end). */
++static void tlb_jmp_cache_clear_live_range(CPUState *cpu, vaddr a, vaddr end)
++{
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++
++    if (unlikely(!jc)) {
++        return;
++    }
++    if (extract64(a, 55, 1) == extract64(end - 1, 55, 1) && end > a) {
++        tb_jmp_cache_clear_vrange_exact(tb_jmp_cache_for(jc, a), a, end);
++        return;
++    }
++    for (vaddr pg = a; pg != end; pg += TARGET_PAGE_SIZE) {
++        tb_jmp_cache_clear_page(cpu, pg);
++    }
++}
++
+ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+                                               TLBFlushRangeData d)
+ {
+     int mmu_idx;
++    MMUIdxMap live = d.idxmap;
++    TLBBanks *B;
+ 
+     assert_cpu_is_self(cpu);
+ 
+@@ -1745,8 +1943,28 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+     int sb = 0;
+     uint64_t t0 = tlbprof_t(), t1;
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    /*
++     * An invalidation scoped to another ASID than the one the live banked
++     * tables were filled under can only hit their global entries: none
++     * exist for a TTBR0-half range unless the table recorded a TTBR0-half
++     * global.  XNU tears an exited/exec'd task's map down with range TLBIs
++     * of that task's ASID, broadcast to every vCPU, while each runs another
++     * address space.
++     */
++    B = tlb_banks(cpu);
++    if (d.asid >= 0 && B && B->live_asid >= 0 && B->live_asid != d.asid &&
++        tlb_range_is_user(d.addr, d.len)) {
++        for (mmu_idx = 0; mmu_idx < BANK_NIDX; mmu_idx++) {
++            if (((live >> mmu_idx) & 1) && !cpu->neg.tlb.d[mmu_idx].user_global) {
++                live &= ~(1u << mmu_idx);
++            }
++        }
++        if (live != d.idxmap) {
++            TLBSTAT(tlbstat_rskip);
++        }
++    }
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+-        if ((d.idxmap >> mmu_idx) & 1) {
++        if ((live >> mmu_idx) & 1) {
+             sb = MAX(sb, cpu->neg.tlb.d[mmu_idx].small_bits);
+             tlb_flush_range_locked(cpu, mmu_idx, d.addr, d.len, d.bits);
+         }
+@@ -1760,33 +1978,37 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+         tp->rflush++;
+         tp->rpages += d.len >> TARGET_PAGE_BITS;
+     }
+-    if (sb > TARGET_PAGE_BITS) {
+-        vaddr end = d.addr + d.len;
+-        d.addr &= -((vaddr)1 << sb);
+-        end = (end + ((vaddr)1 << sb) - 1) & -((vaddr)1 << sb);
+-        d.len = end - d.addr;
+-    }
+-
+     /*
+-     * If the length is larger than the jump cache size, then it will take
+-     * longer to clear each entry individually than it will to clear it all.
++     * The live jump cache holds TBs looked up through the live tables'
++     * translations: nothing to clear when none of them was touched.
+      */
+-    if (d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
+-        tcg_flush_jmp_cache(cpu);
++    if (!live) {
+         if (tlbprof_on) {
+             TLBPROF(cpu)->cyc_rflush += tlbprof_t() - t0;
+         }
+         return;
+     }
++    if (sb > TARGET_PAGE_BITS) {
++        vaddr end = d.addr + d.len;
++        d.addr &= -((vaddr)1 << sb);
++        end = (end + ((vaddr)1 << sb) - 1) & -((vaddr)1 << sb);
++        d.len = end - d.addr;
++    }
+ 
+     /*
+      * Discard jump cache entries for any tb which might potentially
+      * overlap the flushed pages, which includes the previous.
+      */
+-    d.addr -= TARGET_PAGE_SIZE;
+-    for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE + 1; i < n; i++) {
+-        tb_jmp_cache_clear_page(cpu, d.addr);
+-        d.addr += TARGET_PAGE_SIZE;
++    if (tlb_fix()) {
++        tlb_jmp_cache_clear_live_range(cpu, d.addr - TARGET_PAGE_SIZE, d.addr + d.len);
++    } else if (d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
++        tcg_flush_jmp_cache(cpu);
++    } else {
++        d.addr -= TARGET_PAGE_SIZE;
++        for (vaddr i = 0, n = d.len / TARGET_PAGE_SIZE + 1; i < n; i++) {
++            tb_jmp_cache_clear_page(cpu, d.addr);
++            d.addr += TARGET_PAGE_SIZE;
++        }
+     }
+     if (tlbprof_on) {
+         TLBPROF(cpu)->cyc_rflush += tlbprof_t() - t0;
+-- 
+2.56.1
+

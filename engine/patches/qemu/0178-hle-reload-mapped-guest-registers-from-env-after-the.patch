@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:46:10 +0000
+Subject: [PATCH 178/225] hle: reload mapped guest registers from env after the
+ HLE dispatch call
+
+macl_hle_try emitted macl_slow_begin, the argument moves into RDI/RSI/RDX and the call, then
+exited through macl_exit_indirect with the register state still claiming the pre-call host
+mappings.  A pinned guest register living in a caller-saved home (or in RDI/RSI/RDX) reached the
+return site's hot entry clobbered, and a guest X0 cached in a callee-saved home kept the argument
+instead of the result.  On macOS 27.3 with only strlen listed, launchd aborted in
+__pthread_init (_simple_getenv lost X20 across strlen) and the guest reset 10 s into boot.
+Reload every mapped guest register from env after the call.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-hle.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-hle.c b/target/arm/tcg/macl/a64-hle.c
+index a268c0e..7ae3e7d 100644
+--- a/target/arm/tcg/macl/a64-hle.c
++++ b/target/arm/tcg/macl/a64-hle.c
+@@ -698,6 +698,19 @@ bool macl_hle_try(MaclCtx *c)
+     x_mov_ri(c, HR_RDX, meta);
+     x_call_abs(c, macl_hle_dispatch);
+ 
++    /*
++     * The call clobbered the caller-saved host registers (RDI/RSI/RDX were also the argument
++     * registers) and dispatch wrote env->xregs[0].  Every guest register still mapped to a host
++     * register must be reloaded from env (current after macl_slow_begin): otherwise a pinned
++     * register in a caller-saved home reaches the return site's hot entry clobbered, and a
++     * guest X0 cached in a callee-saved home keeps the stale argument instead of the result.
++     */
++    for (int h = 0; h < 16; h++) {
++        if (c->st.h2g[h] >= 0) {
++            x_ld(c, 1, h, HR_ENV, MOFF_X(c->st.h2g[h]));
++        }
++    }
++
+     /* Return like the routine's own RET: target is guest X30. */
+     x_ld(c, 1, HR_RAX, HR_ENV, MOFF_X(30));
+     macl_exit_indirect(c, HR_RAX);
+-- 
+2.56.1
+

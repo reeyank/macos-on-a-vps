@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:04:03 +0000
+Subject: [PATCH 189/225] target/arm: TCR_EL1/TCR_EL12 writes of the current
+ value do not flush the TLB
+
+A write that leaves TCR unchanged changes no translation and no ASID; the
+unconditional tlb_flush also retired every ASID bank.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/helper.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index a43dda8..58f276b 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -2970,7 +2970,14 @@ static void vmsa_tcr_el12_write(CPUARMState *env, const ARMCPRegInfo *ri,
+ {
+     ARMCPU *cpu = env_archcpu(env);
+ 
+-    /* For AArch64 the A1 bit could result in a change of ASID, so TLB flush. */
++    /*
++     * For AArch64 the A1 bit could result in a change of ASID, so TLB flush.
++     * Rewriting the value already there changes nothing a TLB entry or the
++     * ASID depends on: no flush (it also retired every ASID bank).
++     */
++    if (raw_read(env, ri) == value) {
++        return;
++    }
+     tlb_flush(CPU(cpu));
+     raw_write(env, ri, value);
+ }
+-- 
+2.56.1
+

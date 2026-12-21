@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:59:17 +0000
+Subject: [PATCH 115/225] macl dispatch: synchronous exceptions and ERET
+ without the BQL when EL-change hooks are no-ops
+
+Every SVC/abort took the BQL in cpu_handle_exception for do_interrupt,
+and every ERET took it again in helper_exception_return, only to run the
+EL-change hooks.  The registered hooks are the GICv3 CPU interface's (a
+no-op without EL2 and EL3, per gicv3_init_cpuif), the PMU's (a pre hook
+exists with a PMU) and RME's (needs EL3).  arm_el_change_hooks_needed()
+is false under QEMU_MACL=1 when the CPU has no EL2/EL3 and no pre hooks
+(vmapple and virt as we run them); then exception entry and return skip
+the hooks, and cpu_handle_exception delivers EXCP_SWI / DATA_ABORT /
+PREFETCH_ABORT / UDEF without the BQL (tcg_excp_nobql, installed by the
+MACL dispatch code; PSCI, semihosting and interrupts keep the lock).
+do_interrupt touches interrupt_request only atomically.
+
+Linux guest smp 4, four processes in parallel getppid loops (psys):
+0.275 -> 0.127 s (TCG 0.481); 4-way fork+exec 0.426 -> 0.408 (TCG 0.577).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c                | 12 ++++++++---
+ include/exec/translation-block.h    |  3 +++
+ target/arm/cpu.h                    |  2 ++
+ target/arm/helper.c                 | 32 ++++++++++++++++++++++++++---
+ target/arm/tcg/helper-a64.c         |  8 +++++---
+ target/arm/tcg/macl/macl-dispatch.c | 28 +++++++++++++++++++++++++
+ 6 files changed, 76 insertions(+), 9 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 26dbb38..2485241 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -324,6 +324,8 @@ static inline void macl_ds(CPUState *cpu, vaddr pc, int what)
+     }
+ }
+ 
++bool (*tcg_excp_nobql)(CPUState *cpu);
++
+ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+ {
+     TranslationBlock *tb;
+@@ -864,9 +866,13 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *excp)
+     if (replay_exception()) {
+         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+ 
+-        bql_lock();
+-        tcg_ops->do_interrupt(cpu);
+-        bql_unlock();
++        if (tcg_excp_nobql && tcg_excp_nobql(cpu)) {
++            tcg_ops->do_interrupt(cpu);
++        } else {
++            bql_lock();
++            tcg_ops->do_interrupt(cpu);
++            bql_unlock();
++        }
+         cpu->exception_index = -1;
+ 
+         if (unlikely(cpu_single_stepping(cpu))) {
+diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
+index 6dc9bb6..5ad74f1 100644
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -234,4 +234,7 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
+ extern int (*tcg_alt_translate)(CPUState *cpu, TranslationBlock *tb, vaddr pc,
+                                 void *host_pc, int *max_insns);
+ 
++/* MACL: may the pending exception of @cpu be delivered without the BQL? (cpu-exec.c) */
++extern bool (*tcg_excp_nobql)(CPUState *cpu);
++
+ #endif /* EXEC_TRANSLATION_BLOCK_H */
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index 863c133..d537df5 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -2738,6 +2738,8 @@ void arm_register_el_change_hook(ARMCPU *cpu, ARMELChangeHookFn *hook, void
+ void arm_rebuild_hflags(CPUARMState *env);
+ /* MACL: arm_rebuild_hflags for AArch64 exception entry/return (memoised, see hflags.c) */
+ void arm_rebuild_hflags_el_change(CPUARMState *env);
++/* MACL: false when exception entry/return may skip the EL-change hooks (helper.c) */
++bool arm_el_change_hooks_needed(ARMCPU *cpu);
+ 
+ /**
+  * aa32_vfp_dreg:
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index edb6a6e..8bf6f13 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -9900,6 +9900,25 @@ static void tcg_handle_semihosting(CPUState *cs)
+  *       and KVM to re-inject guest debug exceptions, and to
+  *       inject a Synchronous-External-Abort.
+  */
++/*
++ * MACL: are the EL-change hooks observable on this CPU?  The registered hooks are the GICv3
++ * CPU interface's, a no-op without EL2 and EL3 ("the GIC interrupt state only changes on EL
++ * changes involving EL2 or EL3", gicv3_init_cpuif), the PMU's (a pre hook is registered with
++ * it) and RME's timer hook (RME implies EL3).  When they are not, exception entry and return
++ * skip them, and with them the BQL they need.  Always true without QEMU_MACL=1.
++ */
++bool arm_el_change_hooks_needed(ARMCPU *cpu)
++{
++    static int macl = -1;
++
++    if (unlikely(macl < 0)) {
++        const char *e = getenv("QEMU_MACL");
++        macl = e && *e == '1';
++    }
++    return !macl || arm_feature(&cpu->env, ARM_FEATURE_EL2) ||
++           arm_feature(&cpu->env, ARM_FEATURE_EL3) || !QLIST_EMPTY(&cpu->pre_el_change_hooks);
++}
++
+ void arm_cpu_do_interrupt(CPUState *cs)
+ {
+     ARMCPU *cpu = ARM_CPU(cs);
+@@ -9943,10 +9962,15 @@ void arm_cpu_do_interrupt(CPUState *cs)
+      * Hooks may change global state so BQL should be held, also the
+      * BQL needs to be held for any modification of
+      * cs->interrupt_request.
++     * MACL: without observable hooks a synchronous exception is taken without the BQL
++     * (tcg_excp_nobql); interrupt_request is only touched with atomics below.
+      */
+-    g_assert(bql_locked());
++    bool hooks = arm_el_change_hooks_needed(cpu);
+ 
+-    arm_call_pre_el_change_hook(cpu);
++    if (hooks) {
++        g_assert(bql_locked());
++        arm_call_pre_el_change_hook(cpu);
++    }
+ 
+     assert(!excp_is_internal(cs->exception_index));
+     if (arm_el_is_aa64(env, new_el)) {
+@@ -9955,7 +9979,9 @@ void arm_cpu_do_interrupt(CPUState *cs)
+         arm_cpu_do_interrupt_aarch32(cs);
+     }
+ 
+-    arm_call_el_change_hook(cpu);
++    if (hooks) {
++        arm_call_el_change_hook(cpu);
++    }
+ 
+     if (tcg_enabled()) {
+         cpu_set_interrupt(cs, CPU_INTERRUPT_EXITTB);
+diff --git a/target/arm/tcg/helper-a64.c b/target/arm/tcg/helper-a64.c
+index 7e42287..3913d70 100644
+--- a/target/arm/tcg/helper-a64.c
++++ b/target/arm/tcg/helper-a64.c
+@@ -753,9 +753,11 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
+      */
+     aarch64_sve_change_el(env, cur_el, new_el, return_to_aa64);
+ 
+-    bql_lock();
+-    arm_call_el_change_hook(cpu);
+-    bql_unlock();
++    if (arm_el_change_hooks_needed(cpu)) {
++        bql_lock();
++        arm_call_el_change_hook(cpu);
++        bql_unlock();
++    }
+ 
+     return;
+ 
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 7ad28ca..57bc50b 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -138,6 +138,34 @@ static void bti_hook_install(void)
+ }
+ #endif
+ 
++#ifndef CONFIG_USER_ONLY
++/*
++ * Synchronous exceptions (SVC, aborts, UNDEF) need the BQL only for the EL-change hooks; PSCI
++ * (HVC/SMC), semihosting and interrupts keep it.  See arm_el_change_hooks_needed.
++ */
++static bool macl_excp_nobql(CPUState *cs)
++{
++    switch (cs->exception_index) {
++    case EXCP_SWI:
++    case EXCP_DATA_ABORT:
++    case EXCP_PREFETCH_ABORT:
++    case EXCP_UDEF:
++        return !arm_el_change_hooks_needed(ARM_CPU(cs));
++    default:
++        return false;
++    }
++}
++
++static void __attribute__((constructor)) macl_excp_nobql_install(void)
++{
++    const char *e = getenv("QEMU_MACL");
++
++    if (e && *e == '1') {
++        tcg_excp_nobql = macl_excp_nobql;
++    }
++}
++#endif
++
+ void macl_dispatch_init(void)
+ {
+ #ifdef CONFIG_USER_ONLY
+-- 
+2.56.1
+

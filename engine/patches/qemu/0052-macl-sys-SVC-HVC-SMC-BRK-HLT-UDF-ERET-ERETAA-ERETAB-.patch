@@ -1,0 +1,371 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:48:04 +0000
+Subject: [PATCH 052/225] macl sys: SVC/HVC/SMC/BRK/HLT/UDF,
+ ERET/ERETAA/ERETAB, DC ZVA (system mode) and PAC data instructions (identity
+ under pauth_fast, canonical-pointer AUT, PACGA/XPAC helpers)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-pac.c | 139 +++++++++++++++++++++++++-
+ target/arm/tcg/macl/a64-sys.c | 177 +++++++++++++++++++++++++++++++++-
+ 2 files changed, 314 insertions(+), 2 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-pac.c b/target/arm/tcg/macl/a64-pac.c
+index 9370623..acd8a78 100644
+--- a/target/arm/tcg/macl/a64-pac.c
++++ b/target/arm/tcg/macl/a64-pac.c
+@@ -1,10 +1,147 @@
+ /*
+- * MACL engine: pointer authentication data instructions, identity semantics (seam: sys). Empty in the skeleton.
++ * MACL engine: pointer authentication data instructions (seam: sys).
+  * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Reference: translate-a64.c gen_pacaut / do_xpac / trans_PACGA.  Under QEMU_PAUTH_FAST=1
++ * (required by the engine) the signing forms (PACIA..PACDB) are the identity and the
++ * authenticating forms (AUTIA..AUTDB) return their input when bits [55:47] are all equal and
++ * call the real helper otherwise (gen_pauth_sign / gen_pauth_auth).  XPACI/XPACD and PACGA
++ * always call their helpers, as TCG does.  With pointer authentication not active at the
++ * current EL, the PAC/AUT/XPAC data ops are no-ops (gen_pacaut / do_xpac).
++ *
++ * Operands are loaded from env after macl_slow_begin(), not through macl_rx(): the argument
++ * registers RSI/RDX/RDI are also guest-cache registers, so reading a cached guest register
++ * after writing an argument into one of them would read the wrong value.
+  */
+ #include "macl.h"
++#include "helper.h"
++#include "helper-a64.h"
++
++static bool pauth_fast(void)
++{
++    static int mode = -1;
++    if (mode < 0) {
++        const char *e = getenv("QEMU_PAUTH_FAST");
++        mode = e && *e == '1';
++    }
++    return mode;
++}
++
++static void set_pc(MaclCtx *c, uint64_t pc)
++{
++    if ((int64_t)pc == (int32_t)pc) {
++        x_st_i(c, 1, HR_ENV, MOFF_PC, pc);
++    } else {
++        x_mov_ri(c, HR_RCX, pc);
++        x_st(c, 1, HR_RCX, HR_ENV, MOFF_PC);
++    }
++}
++
++/* source operand from env into hr: zero (z form), Xn (31 = XZR), or Xn/SP (31 = SP) */
++static void load_src_env(MaclCtx *c, int hr, int rn, bool z, bool sp)
++{
++    if (z || (rn == 31 && !sp)) {
++        x_mov_ri(c, hr, 0);
++    } else {
++        x_ld(c, 1, hr, HR_ENV, MOFF_X(rn));
++    }
++}
+ 
+ bool macl_tr_pac(MaclCtx *c)
+ {
++    uint32_t insn = c->insn;
++
++    if ((insn & 0xffe0fc00) == 0x9ac03000) {           /* PACGA Xd, Xn, Xm|SP */
++        int rm = extract32(insn, 16, 5), rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++
++        if (!dc_isar_feature(aa64_pauth, &c->dc)) {
++            return false;
++        }
++        macl_slow_begin(c);
++        set_pc(c, c->pc);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        load_src_env(c, HR_RSI, rn, false, false);     /* cpu_reg(s, rn) */
++        load_src_env(c, HR_RDX, rm, false, true);      /* cpu_reg_sp(s, rm) */
++        x_call_abs(c, HELPER(pacga));
++        macl_slow_end(c, -1);
++        if (rd != 31) {
++            x_mov_rr(c, 1, macl_wx(c, rd), HR_RAX);
++        }
++        return true;
++    }
++    if ((insn & 0xfffffc00) == 0xdac14000 || (insn & 0xfffffc00) == 0xdac14400) {
++        /* XPACI / XPACD Xd */
++        int rd = extract32(insn, 0, 5);
++
++        if (!dc_isar_feature(aa64_pauth, &c->dc)) {
++            return false;
++        }
++        if (!c->dc.pauth_active) {
++            return true;
++        }
++        macl_slow_begin(c);
++        set_pc(c, c->pc);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        load_src_env(c, HR_RSI, rd, false, false);
++        x_call_abs(c, (insn & 0x400) ? (const void *)HELPER(xpacd)
++                                     : (const void *)HELPER(xpaci));
++        macl_slow_end(c, -1);
++        if (rd != 31) {
++            x_mov_rr(c, 1, macl_wx(c, rd), HR_RAX);
++        }
++        return true;
++    }
++    if ((insn & 0xffff0000) == 0xdac10000) {           /* PACIA..AUTDB */
++        int rd = extract32(insn, 0, 5), rn = extract32(insn, 5, 5);
++        int op = extract32(insn, 10, 3), z = extract32(insn, 13, 1);
++        int hsrc;
++
++        if (!dc_isar_feature(aa64_pauth, &c->dc)) {
++            return false;
++        }
++        if (z && rn != 31) {
++            return false;                              /* gen_pacaut returns false: unallocated */
++        }
++        if (!c->dc.pauth_active) {
++            return true;
++        }
++        if (!pauth_fast()) {
++            return false;
++        }
++        if (op < 4) {
++            /* PACIA..PACDB under pauth_fast: gen_pauth_sign moves old rd to rd: no-op */
++            return true;
++        }
++        if (rd == 31) {
++            /* old XZR reads as 0: bits [55:47] are all equal, so the fast path is a no-op */
++            return true;
++        }
++        /* AUTIA..AUTDB: identity if old Xd bits [55:47] are all equal, else the real helper */
++        macl_slow_begin(c);
++        set_pc(c, c->pc);
++        x_ld(c, 1, HR_RAX, HR_ENV, MOFF_X(rd));
++        {
++            int slow, done;
++            x_mov_rr(c, 1, HR_RDX, HR_RAX);
++            x_shift_ri(c, XS_SHL, 1, HR_RDX, 8);
++            x_shift_ri(c, XS_SAR, 1, HR_RDX, 55);
++            x_alu_ri(c, XA_ADD, 1, HR_RDX, 1);
++            x_alu_ri(c, XA_CMP, 1, HR_RDX, 1);
++            slow = x_jcc(c, XC_A);
++            done = x_jmp(c);
++            x_patch_here(c, slow);
++            x_mov_rr(c, 1, HR_RDI, HR_ENV);
++            x_ld(c, 1, HR_RSI, HR_ENV, MOFF_X(rd));   /* x = old Xd */
++            load_src_env(c, HR_RDX, rn, z, true);     /* y = Xn (31 = SP) or 0 */
++            x_call_abs(c, op == 4 ? (const void *)HELPER(autia)
++                        : op == 5 ? (const void *)HELPER(autib)
++                        : op == 6 ? (const void *)HELPER(autda)
++                        : (const void *)HELPER(autdb));
++            x_patch_here(c, done);
++            macl_slow_end(c, -1);
++            x_mov_rr(c, 1, macl_wx(c, rd), HR_RAX);
++        }
++        return true;
++    }
+     return false;
+ }
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 58ddd47..259d0b7 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -624,8 +624,42 @@ static bool tr_sysreg(MaclCtx *c)
+     case ARM_CP_CURRENTEL:
+         emit_movi_gpr(c, rt, (uint64_t)c->dc.current_el << 2);
+         return true;
++    case ARM_CP_DC_ZVA: {
++#ifdef CONFIG_USER_ONLY
++        /*
++         * TCG's dc_zva helper resolves the block through QEMU's CPUTLB, which the tier's
++         * user-mode memory path does not maintain; let TCG run it.
++         */
++        return false;
++#else
++        /* clean_data_tbi(rt): identity in system mode */
++        uint32_t syn = syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread);
++
++        if (c->dc.mte_active[0]) {
++            return false;
++        }
++        macl_slow_begin(c);
++        set_pc(c, c->pc);
++        if (need_helper) {
++            x_mov_rr(c, 1, HR_RDI, HR_ENV);
++            x_mov_ri(c, HR_RSI, key);
++            x_mov_ri(c, HR_RDX, syn);
++            x_mov_ri(c, HR_RCX, isread ? 1 : 0);
++            x_call_abs(c, HELPER(access_check_cp_reg));
++        }
++        if (rt == 31) {
++            x_mov_ri(c, HR_RSI, 0);
++        } else {
++            x_ld(c, 1, HR_RSI, HR_ENV, MOFF_X(rt));
++        }
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_call_abs(c, HELPER(dc_zva));
++        macl_slow_end(c, -1);
++        return true;
++#endif
++    }
+     default:
+-        return false;                    /* DC ZVA, GCS ops, DC GVA: TCG */
++        return false;                    /* GCS ops, DC GVA: TCG */
+     }
+ 
+     /* ---- inline fast paths for the hot registers ---- */
+@@ -709,6 +743,134 @@ static bool tr_sysreg(MaclCtx *c)
+     return true;
+ }
+ 
++/* ----------------------------------------------------- exception generation and ERET */
++
++static void exit_nopc(MaclCtx *c)
++{
++    macl_dispatch_btype_reset(c);
++    x_mov_ri(c, HR_RAX, 0);
++    x_jmp_abs(c, tcg_macl_tb_ret_addr);
++    c->ended = true;
++}
++
++/* SVC, HVC, SMC, BRK, HLT */
++static bool tr_excgen(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int imm = extract32(insn, 5, 16);
++
++    if ((insn & 0xffe0001f) == 0xd4000001) {           /* SVC */
++        if (c->dc.fgt_svc) {
++            emit_exception(c, 0, EXCP_UDEF, syn_aa64_svc(imm), 2);
++        } else {
++            emit_exception(c, 4, EXCP_SWI, syn_aa64_svc(imm), -1);
++        }
++        return true;
++    }
++    if ((insn & 0xffe0001f) == 0xd4000002) {           /* HVC */
++        if (c->dc.current_el == 0) {
++            emit_exception(c, 0, EXCP_UDEF, syn_uncategorized(), -1);
++            return true;
++        }
++        macl_slow_begin(c);
++        set_pc(c, c->pc);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_call_abs(c, HELPER(pre_hvc));
++        emit_exception(c, 4, EXCP_HVC, syn_aa64_hvc(imm), c->dc.current_el == 3 ? 3 : 2);
++        return true;
++    }
++    if ((insn & 0xffe0001f) == 0xd4000003) {           /* SMC */
++        if (c->dc.current_el == 0) {
++            emit_exception(c, 0, EXCP_UDEF, syn_uncategorized(), -1);
++            return true;
++        }
++        macl_slow_begin(c);
++        set_pc(c, c->pc);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_mov_ri(c, HR_RSI, syn_aa64_smc(imm));
++        x_call_abs(c, HELPER(pre_smc));
++        emit_exception(c, 4, EXCP_SMC, syn_aa64_smc(imm), 3);
++        return true;
++    }
++    if ((insn & 0xffe0001f) == 0xd4200000) {           /* BRK */
++        macl_slow_begin(c);
++        set_pc(c, c->pc);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_mov_ri(c, HR_RSI, syn_aa64_bkpt(imm));
++        x_call_abs(c, HELPER(exception_bkpt_insn));
++        c->ended = true;
++        return true;
++    }
++    if ((insn & 0xffe0001f) == 0xd4400000) {           /* HLT */
++        if (semihosting_enabled(c->dc.current_el == 0) && imm == 0xf000) {
++            macl_slow_begin(c);
++            set_pc(c, c->pc);
++            x_mov_rr(c, 1, HR_RDI, HR_ENV);
++            x_mov_ri(c, HR_RSI, EXCP_SEMIHOST);
++            x_call_abs(c, HELPER(exception_internal));
++            c->ended = true;
++        } else {
++            emit_exception(c, 0, EXCP_UDEF, syn_uncategorized(), -1);
++        }
++        return true;
++    }
++    return false;
++}
++
++/* ERET / ERETAA / ERETAB as trans_ERET / trans_ERETA */
++static bool tr_eret(MaclCtx *c, bool ereta, bool m)
++{
++#ifndef CONFIG_USER_ONLY
++    int el = c->dc.current_el;
++
++    if (el == 0) {
++        /* trans_ERET returns false at EL0: unallocated encoding */
++        emit_exception(c, 0, EXCP_UDEF, syn_uncategorized(), -1);
++        return true;
++    }
++    if (c->dc.trap_eret) {
++        emit_exception(c, 0, EXCP_UDEF, syn_erettrap(ereta ? (m ? 3 : 2) : 0), 2);
++        return true;
++    }
++    if (ereta) {
++        if (!dc_isar_feature(aa64_pauth, &c->dc)) {
++            return false;
++        }
++        if (c->dc.pauth_active && !pauth_fast()) {
++            return false;
++        }
++    }
++    macl_slow_begin(c);
++    x_ld(c, 1, HR_RAX, HR_ENV, (int32_t)offsetof(CPUARMState, elr_el[el]));
++    if (ereta && c->dc.pauth_active) {
++        /* gen_pauth_auth under pauth_fast: identity when bits [55:47] are all equal */
++        int slow, done;
++        x_mov_rr(c, 1, HR_RDX, HR_RAX);
++        x_shift_ri(c, XS_SHL, 1, HR_RDX, 8);
++        x_shift_ri(c, XS_SAR, 1, HR_RDX, 55);
++        x_alu_ri(c, XA_ADD, 1, HR_RDX, 1);
++        x_alu_ri(c, XA_CMP, 1, HR_RDX, 1);
++        slow = x_jcc(c, XC_A);
++        done = x_jmp(c);
++        x_patch_here(c, slow);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_mov_rr(c, 1, HR_RSI, HR_RAX);
++        x_ld(c, 1, HR_RDX, HR_ENV, MOFF_X(31));
++        x_call_abs(c, m ? (const void *)HELPER(autib_combined)
++                        : (const void *)HELPER(autia_combined));
++        x_patch_here(c, done);
++    }
++    x_mov_rr(c, 1, HR_RSI, HR_RAX);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_call_abs(c, HELPER(exception_return));
++    macl_slow_end(c, -1);
++    exit_nopc(c);
++    return true;
++#else
++    return false;
++#endif
++}
++
+ bool macl_tr_sys(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -725,5 +887,18 @@ bool macl_tr_sys(MaclCtx *c)
+     if ((insn & 0xffc00000) == 0xd5000000 && extract32(insn, 19, 2) != 0) {
+         return tr_sysreg(c);
+     }
++    if ((insn & 0xff000000) == 0xd4000000) {
++        return tr_excgen(c);
++    }
++    if (insn == 0xd69f03e0) {
++        return tr_eret(c, false, false);
++    }
++    if ((insn & 0xfffffbff) == 0xd69f0bff) {
++        return tr_eret(c, true, extract32(insn, 10, 1));
++    }
++    if ((insn >> 16) == 0) {
++        emit_exception(c, 0, EXCP_UDEF, syn_uncategorized(), -1);
++        return true;
++    }
+     return false;
+ }
+-- 
+2.56.1
+

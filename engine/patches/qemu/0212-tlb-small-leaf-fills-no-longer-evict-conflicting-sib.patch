@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:06:10 +0000
+Subject: [PATCH 212/225] tlb: small-leaf fills no longer evict conflicting
+ siblings by default (QEMU_TLB_LEAF_EVICT=1 restores)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 8f20a47..559be75 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -552,10 +552,10 @@ static inline bool tlb_fix(void)
+ #define TLBFIX_SMALL_MAX 16 /* leaves up to 64K are tracked precisely */
+ 
+ /*
+- * QEMU_TLB_LEAF_EVICT=0: a small-leaf fill installs the requested page and
+- * only those sibling pages whose slot is empty (the behaviour before
+- * fe9c24db82); 1 (default) installs every sibling, evicting a conflicting
+- * entry into the victim TLB.  QEMU_TLB_VICTIM_FLAGS=0: victim lookups match
++ * QEMU_TLB_LEAF_EVICT=0 (default): a small-leaf fill installs the requested
++ * page and only those sibling pages whose slot is empty; 1 installs every
++ * sibling, evicting a conflicting entry into the victim TLB (measured ~+30%
++ * on macOS exec/plutil, bench interleave).  QEMU_TLB_VICTIM_FLAGS=0: victim lookups match
+  * only entries without TLB_NOTDIRTY/TLB_FORCE_SLOW (before 8b139c42e7).
+  * Both are A/B knobs for macOS measurements.
+  */
+@@ -564,7 +564,7 @@ static inline bool tlb_leaf_evict(void)
+ {
+     if (unlikely(tlb_leaf_evict_on < 0)) {
+         const char *e = getenv("QEMU_TLB_LEAF_EVICT");
+-        tlb_leaf_evict_on = e ? atoi(e) != 0 : 1;
++        tlb_leaf_evict_on = e ? atoi(e) != 0 : 0;
+     }
+     return tlb_leaf_evict_on;
+ }
+-- 
+2.56.1
+

@@ -1,0 +1,50 @@
+# class sys-el0: system instructions reachable at EL0 under qemu-aarch64: MRS/MSR of EL0 registers,
+# PSTATE immediates, hints (incl. PAC hint forms), barriers, cache maintenance by VA, PAC data
+# instructions (identity PAC under QEMU_PAUTH_FAST), BRK/UDF/HLT. Registers that trap at EL0 raise SIGILL
+# in both tiers and are compared through the fault dump. Non-deterministic registers (CNTVCT, RNDR) are
+# left out on purpose.
+# MRS/MSR: 1101010100 L 1 o0 op1:3 CRn:4 CRm:4 op2:3 Rt
+MRS_NZCV     | 1101010100 1 1 1 011 0100 0010 000 rt:5          | rt=w weight=3
+MSR_NZCV     | 1101010100 0 1 1 011 0100 0010 000 rt:5          | rt=r weight=3
+MRS_FPCR     | 1101010100 1 1 1 011 0100 0100 000 rt:5          | rt=w weight=2
+MSR_FPCR     | 1101010100 0 1 1 011 0100 0100 000 rt:5          | rt=r weight=2
+MRS_FPSR     | 1101010100 1 1 1 011 0100 0100 001 rt:5          | rt=w weight=2
+MSR_FPSR     | 1101010100 0 1 1 011 0100 0100 001 rt:5          | rt=r weight=2
+MRS_TPIDR    | 1101010100 1 1 1 011 1101 0000 010 rt:5          | rt=w weight=3
+MSR_TPIDR    | 1101010100 0 1 1 011 1101 0000 010 rt:5          | rt=r weight=3
+MRS_TPIDRRO  | 1101010100 1 1 1 011 1101 0000 011 rt:5          | rt=w
+MSR_TPIDRRO  | 1101010100 0 1 1 011 1101 0000 011 rt:5          | rt=r weight=0.03
+MRS_TPIDR2   | 1101010100 1 1 1 011 1101 0000 101 rt:5          | rt=w
+MRS_CTR      | 1101010100 1 1 1 011 0000 0000 001 rt:5          | rt=w
+MRS_DCZID    | 1101010100 1 1 1 011 0000 0000 111 rt:5          | rt=w
+MRS_CNTFRQ   | 1101010100 1 1 1 011 1110 0000 000 rt:5          | rt=w
+MRS_DAIF     | 1101010100 1 1 1 011 0100 0010 001 rt:5          | rt=w weight=0.03
+MRS_DIT      | 1101010100 1 1 1 011 0100 0010 101 rt:5          | rt=w
+MSR_DIT      | 1101010100 0 1 1 011 0100 0010 101 rt:5          | rt=r
+MRS_SSBS     | 1101010100 1 1 1 011 0100 0010 110 rt:5          | rt=w
+MRS_ID       | 1101010100 1 1 1 000 0000 crm:4 op2:3 rt:5       | rt=w weight=0.03
+MRS_MIDR     | 1101010100 1 1 1 000 0000 0000 op2:3 rt:5        | rt=w op2=0,5,6 weight=0.03
+# MRS_EL1 reads S3_0_<crn>_<crm>_<op2> at EL1 in the system runner. Volatile registers are rejected:
+# ELR/SPSR (left by every IRQ), TPIDR_EL1 (the runner's x0 stash), ISR/DISR (pending interrupt state),
+# and the GIC registers CRn=12 CRm>=8 (ICC_IAR* acknowledges and depends on timer-IRQ timing, AP1R*).
+MRS_EL1      | 1101010100 1 1 1 000 crn:4 crm:4 op2:3 rt:5      | rt=w crn=1,2,4,5,6,10,12,13 weight=0.03 | reject: (crn, crm, op2) in {(4, 0, 0), (4, 0, 1), (13, 0, 4), (12, 1, 0), (12, 1, 1)} or (crn == 12 and crm >= 8)
+# PSTATE immediates: DIT (op1 011, op2 010), SSBS (op1 011, op2 001), PAN/UAO/SPSel/DAIF (trap at EL0)
+MSR_i        | 1101010100 0 00 011 0100 imm:4 op2:3 11111       | op2=1,2 weight=2
+MSR_i_trap   | 1101010100 0 00 op1:3 0100 imm:4 op2:3 11111     | op1=0,3 weight=0.03
+# Hints: CRm:op2 space; includes NOP, YIELD, WFE, SEV(L), PAC hint forms, BTI, CSDB, DGH, CLRBHB
+HINT         | 1101010100 0 00 011 0010 crm:4 op2:3 11111       | weight=4 crm=0-6 | reject: crm == 0 and op2 == 3
+# Barriers: CLREX, DSB, DMB, ISB, SB
+BARRIER      | 1101010100 0 00 011 0011 crm:4 op2:3 11111       | op2=2,4,5,6 weight=2 | reject: op2 == 4 and crm in (0, 4)
+# DC/IC by VA (op1 011): DC ZVA (7,4,1), CVAC (7,10,1), CVAU (7,11,1), CVAP (7,12,1), CIVAC (7,14,1), IC IVAU (7,5,1)
+DC_VA        | 1101010100 0 01 011 0111 crm:4 001 rt:5          | rt=base:64 crm=4,5,10,11,12,13,14
+# PAC data processing (1-source): PACIA..AUTDB with modifier register, Z forms, XPACI/XPACD
+PAC_1SRC     | 1 1 0 11010110 00001 0 0 0 0 opc:2 rn:5 rd:5       | rd=w rn=rsp weight=2
+AUT_1SRC     | 1 1 0 11010110 00001 0 0 0 1 opc:2 rn:5 rd:5       | rd=w rn=rsp weight=0.3
+PACZ_1SRC    | 1 1 0 11010110 00001 0 0 1 0 opc:2 11111 rd:5      | rd=w weight=2
+AUTZ_1SRC    | 1 1 0 11010110 00001 0 0 1 1 opc:2 11111 rd:5      | rd=w weight=0.3
+XPAC         | 1 1 0 11010110 00001 0 1 000 D:1 11111 rd:5     | rd=w
+PACGA        | 1 0 0 11010110 rm:5 001100 rn:5 rd:5             | rd=w rn=r rm=rsp
+# Exceptions taken to the harness: BRK (SIGTRAP), UDF and HLT (SIGILL)
+BRK          | 11010100 001 imm:16 000 00                       | weight=0.03
+UDF          | 0000000000000000 imm:16                          | weight=0.03
+HLT          | 11010100 010 imm:16 000 00                       | weight=0.03

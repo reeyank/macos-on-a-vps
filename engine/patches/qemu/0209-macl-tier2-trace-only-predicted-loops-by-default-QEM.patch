@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:38:52 +0000
+Subject: [PATCH 209/225] macl tier2: trace only predicted loops by default
+ (QEMU_MACL_T2_SCOPE)
+
+A trace through straight code duplicates its successors' code into every
+predecessor's TB and pays a longer translation for little gain: on the Linux guest
+boot, tracing every block grows host code by 35% (43.0 -> 57.8 MB) and translation
+work (recorded ops) by 38% for +3.0% host instructions over T1.  With
+QEMU_MACL_T2_SCOPE=loops (default) only a block that predict_loop shows reaching a
+direct branch back to its start becomes a trace; every other block is a plain
+tier-1 block.  predict_loop now returns the loop length; TFS still needs
+QEMU_MACL_T2_TFS_MIN (16).  "all" keeps the old behaviour.
+
+Host instructions, T2 vs T1: Linux guest smp1 +3.0% -> -0.3% (code +5.5%),
+t1 30 0.986 -> 0.965; the ireg/icall/loops kernels are equal or better than with
+every block traced (gcd 0.874 -> 0.862).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-trace.c | 67 +++++++++++++++++++++++---------
+ 1 file changed, 48 insertions(+), 19 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-trace.c b/target/arm/tcg/macl/macl-trace.c
+index eef3c0d..88e70a7 100644
+--- a/target/arm/tcg/macl/macl-trace.c
++++ b/target/arm/tcg/macl/macl-trace.c
+@@ -218,16 +218,7 @@ static int8_t tfs_build(MaclCtx *c, int8_t *g_out, int8_t *h_out, uint32_t used)
+     return (int8_t)n;
+ }
+ 
+-/*
+- * Predict whether the trace from start will reach a direct branch back to start (a loop
+- * back-edge) before an instruction that ends the trace (indirect branch, exception, ...).
+- * Walks the guest instructions the same way the trace finder follows them: straight-line
+- * code, unconditional b/bl to forward targets, conditionals along their fall-through.  Used
+- * only to decide whether the trace-fixed-register prologue can pay for itself; a false
+- * negative just leaves TFS off.
+- */
+-static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *used,
+-                         uint32_t freq[32])
++static int tfs_min_loop(void)
+ {
+     static int min_loop = -1;
+ 
+@@ -235,6 +226,38 @@ static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *us
+         const char *e = getenv("QEMU_MACL_T2_TFS_MIN");
+         min_loop = e ? atoi(e) : 16;
+     }
++    return min_loop;
++}
++
++/*
++ * QEMU_MACL_T2_SCOPE=loops (default): only a block that predict_loop shows reaching a direct
++ * branch back to its start becomes a trace; every other block is a plain tier-1 block.  Traces
++ * of straight code duplicate their successors' code (Linux boot: +35% host code, +38%
++ * translation work) and earn little.  "all" traces every block.
++ */
++static bool trace_scope_loops(void)
++{
++    static int loops = -1;
++
++    if (loops < 0) {
++        const char *e = getenv("QEMU_MACL_T2_SCOPE");
++        loops = !(e && !strcmp(e, "all"));
++    }
++    return loops;
++}
++
++/*
++ * Predict whether the trace from start will reach a direct branch back to start (a loop
++ * back-edge) before an instruction that ends the trace (indirect branch, exception, ...).
++ * Walks the guest instructions the same way the trace finder follows them: straight-line
++ * code, unconditional b/bl to forward targets, conditionals along their fall-through.
++ * Returns the loop length in instructions, 0 when no back-edge is predicted.  It decides
++ * whether a block becomes a trace (scope "loops") and whether the trace-fixed-register
++ * prologue can pay for itself (length >= QEMU_MACL_T2_TFS_MIN).
++ */
++static int predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *used,
++                        uint32_t freq[32])
++{
+     *used = 0;
+     memset(freq, 0, 32 * sizeof(uint32_t));
+     uint64_t page_end = (start & TARGET_PAGE_MASK) + TARGET_PAGE_SIZE;
+@@ -245,13 +268,13 @@ static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *us
+         int64_t off;
+ 
+         if (pc < start || pc >= page_end || (pc & 3)) {
+-            return false;
++            return 0;
+         }
+         w = ldl_le_p(c->code + (pc - start));
+         if ((w >> 16) == 0 || (w & 0xfe1ff000) == 0xd61f0000 ||
+             (w & 0xff000000) == 0xd4000000 || w == 0xd69f03e0 ||
+             (w & 0xfffffbff) == 0xd69f0bff) {
+-            return false;       /* udf, indirect branch/ret, exception, eret */
++            return 0;       /* udf, indirect branch/ret, exception, eret */
+         }
+         if ((w & 0x7e000000) == 0x34000000 ||               /* cbz / cbnz */
+             (w & 0x7e000000) == 0x36000000) {               /* tbz / tbnz */
+@@ -273,10 +296,10 @@ static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *us
+         if ((w & 0x7c000000) == 0x14000000) {               /* b / bl */
+             off = sextract32(w, 0, 26) * 4;
+             if ((int64_t)pc + off == (int64_t)start && pc > start) {
+-                return steps + 1 >= min_loop;
++                return steps + 1;
+             }
+             if ((int64_t)pc + off <= (int64_t)start) {
+-                return false;   /* backward target cannot continue the trace */
++                return 0;   /* backward target cannot continue the trace */
+             }
+             pc = (uint64_t)((int64_t)pc + off);
+             continue;
+@@ -284,7 +307,7 @@ static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *us
+         if ((w & 0xff000010) == 0x54000000) {               /* b.cond */
+             off = sextract32(w, 5, 19) * 4;
+             if ((int64_t)pc + off == (int64_t)start && pc > start) {
+-                return steps + 1 >= min_loop;
++                return steps + 1;
+             }
+             pc += 4;
+             continue;
+@@ -292,7 +315,7 @@ static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *us
+         if ((w & 0x7e000000) == 0x34000000) {               /* cbz / cbnz */
+             off = sextract32(w, 5, 19) * 4;
+             if ((int64_t)pc + off == (int64_t)start && pc > start) {
+-                return steps + 1 >= min_loop;
++                return steps + 1;
+             }
+             pc += 4;
+             continue;
+@@ -300,14 +323,14 @@ static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *us
+         if ((w & 0x7e000000) == 0x36000000) {               /* tbz / tbnz */
+             off = sextract32(w, 5, 14) * 4;
+             if ((int64_t)pc + off == (int64_t)start && pc > start) {
+-                return steps + 1 >= min_loop;
++                return steps + 1;
+             }
+             pc += 4;
+             continue;
+         }
+         pc += 4;
+     }
+-    return false;
++    return 0;
+ }
+ 
+ /*
+@@ -397,7 +420,13 @@ void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
+ 
+             pin_min = e ? atoi(e) : 8;
+         }
+-        if (tr.loop_ok && predict_loop(c, tr.start, MIN(max_insns, 256), &used, freq)) {
++        int len = tr.loop_ok ? predict_loop(c, tr.start, MIN(max_insns, 256), &used, freq) : 0;
++
++        if (!len && trace_scope_loops()) {
++            tr.on = false;          /* not a loop: plain tier-1 block */
++            return;
++        }
++        if (len >= tfs_min_loop()) {
+             if (!tr.lc) {
+                 tr.tfs_n = (uint8_t)tfs_build(c, tr.tfs_g, tr.tfs_h, used);
+             }
+-- 
+2.56.1
+

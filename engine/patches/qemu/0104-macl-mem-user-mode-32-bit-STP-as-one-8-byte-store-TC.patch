@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:37:19 +0000
+Subject: [PATCH 104/225] macl mem: user-mode 32-bit STP as one 8-byte store
+ (TCG commits nothing on a page-crossing fault)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index 3066e2c..f3b3473 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -835,6 +835,26 @@ void macl_mem_stp(MaclCtx *c, int s1, int s2, MemOp mop, int memidx)
+     g_assert(s1 != HR_RCX && s1 != HR_RAX && s2 != HR_RCX && s2 != HR_RAX);
+     macl_flags_clobber(c);
+     user_addr_a(c, mop, MMU_DATA_STORE);
++    if (size == MO_64) {
++        /* TCG stores a 32-bit pair as one 8-byte access: nothing is committed if it faults */
++        if (s1 < 0 && s2 < 0) {
++            u_store(c, -1, MO_64, 0);
++            return;
++        }
++        x_leax(c, 1, HR_RAX, HR_RAX, HR_RCX, 0, 0);
++        if (s2 < 0) {
++            x_mov_ri(c, HR_RDX, 0);
++        } else {
++            x_mov_rr(c, 0, HR_RDX, s2);
++        }
++        x_shift_ri(c, XS_SHL, 1, HR_RDX, 32);
++        if (s1 >= 0) {
++            x_mov_rr(c, 0, HR_RCX, s1);
++            x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RCX);
++        }
++        x_st(c, 1, HR_RDX, HR_RAX, 0);
++        return;
++    }
+     u_store(c, s1, size - 1, 0);
+     u_store(c, s2, size - 1, 4 << (size - MO_64));
+ }
+-- 
+2.56.1
+

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:19:40 +0000
+Subject: [PATCH 124/225] tlb: get_page_addr_code_hostp takes the ram_addr from
+ the TLB entry instead of searching RAM blocks
+
+Every TB lookup miss goes through get_page_addr_code, which mapped the host
+pointer back to a ram_addr with qemu_ram_addr_from_host (an RCU RAM block
+search; 2.8-3% of host time in the bench track's macOS exec20/plutil10 profiles).
+For RAM the fill already stored ram_addr(page) - page in xlat_offset.  ROMD
+keeps the search.  Verified equal to the search on every call over the 16K
+tlbbench suite and a test-guest boot (temporary assert, not committed).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index eed3dc4..a18cd20 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -2749,6 +2749,13 @@ tb_page_addr_t get_page_addr_code_hostp(CPUArchState *env, vaddr addr,
+         return -1;
+     }
+ 
++    /*
++     * For RAM, the fill stored ram_addr(page) - page in xlat_offset: no need
++     * to search the RAM blocks for the host pointer (ROMD keeps the search).
++     */
++    if (likely(tlb_fix() && memory_region_is_ram(full->section->mr))) {
++        return addr + full->xlat_offset;
++    }
+     return qemu_ram_addr_from_host_nofail(p);
+ }
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:29:41 +0000
+Subject: [PATCH 064/225] macl core-regs: default pinned set {0,1,2,3}
+
+Instruction-count sweep over ireg (mix/u128/sha/collatz/bits/gcd) and icall (indirect call table,
+recursion, stack array loop) shows {0,1,2,3} within 1% geomean of the best set ({0,1,2,3,4,5})
+and better than the old {0,1,2,19,20,31} on every kernel, most by 5-20% (call 3.40G->3.30G,
+rec 6.01G->5.93G, mix 3.84G->3.74G, u128 7.44G->6.33G, gcd 2.64G->2.50G).  Fewer pins also cuts
+cold-entry loads and btype-entry spills on indirect/call-heavy code.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 309df51..b4d8acd 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -31,7 +31,7 @@ static uint32_t pin_gmask;
+ 
+ static void pin_init(void)
+ {
+-    static const int8_t dflt[] = { 0, 1, 2, 19, 20, 31 };
++    static const int8_t dflt[] = { 0, 1, 2, 3 };
+     const char *e = getenv("QEMU_MACL_PIN");
+     int n = 0;
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:19:23 +0000
+Subject: [PATCH 077/225] macl simd-fp: fix vcmpunordps/pd VEX prefix after
+ x_vex_rr_imm8 refactor (pp=dbl not 1)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index e9bedbc..9c30c6e 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -2081,7 +2081,7 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+     x_mxcsr(c, 3, HR_RSP, -12);                     /* stmxcsr [rsp-12] */
+ 
+     /* any NaN lane in the result, or any exception flag other than inexact? */
+-    x_vex_rr_imm8(c, 1, 1, dbl, 0, 0xc2, 3, 2, 2, 3);   /* vcmpunordps/pd xmm3, xmm2, xmm2 */
++    x_vex_rr_imm8(c, dbl, 1, 0, 0, 0xc2, 3, 2, 2, 3);   /* vcmpunordps/pd xmm3, xmm2, xmm2 */
+     x_vex_rr(c, dbl, 1, 0, 0, 0x50, HR_RAX, 0, 3);  /* vmovmskps/pd eax, xmm3 */
+     x_shift_ri(c, XS_SHL, 0, HR_RAX, 8);            /* NaN lane bits out of the flag field */
+     x_ld(c, 0, HR_RCX, HR_RSP, -12);
+-- 
+2.56.1
+

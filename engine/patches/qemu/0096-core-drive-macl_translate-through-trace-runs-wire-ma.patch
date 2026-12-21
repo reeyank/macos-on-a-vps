@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:47:37 +0000
+Subject: [PATCH 096/225] core: drive macl_translate through trace runs; wire
+ macl-trace.c into meson and stats
+
+The instruction loop follows a cursor instead of pc + n*4: when an instruction ends the block
+and macl_trace_next() returns a continuation pc, translation resumes there with a new straight
+run (flags_live_segment now takes the run's base pc; liveness is indexed per run) bounded by
+the page end and the remaining budget (max_insns from cflags under QEMU_MACL_T2, else the page
+bound as before).  macl_trace_begin at the hot entry, macl_trace_insn_begin per instruction,
+macl_trace_close before the fall-through exit, tb->size from macl_trace_size.  macl-rt.c prints
+macl_trace_summary with the engine stats.  With QEMU_MACL_T2 unset the emitted code is
+unchanged.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c | 80 +++++++++++++++++++++++----------
+ target/arm/tcg/macl/macl-rt.c   |  2 +
+ target/arm/tcg/macl/meson.build |  1 +
+ 3 files changed, 59 insertions(+), 24 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 0fa20e6..483d38b 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -4,6 +4,7 @@
+  */
+ #include "macl.h"
+ #include "macl-hle.h"
++#include "macl-trace.h"
+ #include "exec/helper-proto-common.h"
+ #include "accel/tcg/tb-cpu-state.h"
+ 
+@@ -611,19 +612,20 @@ static bool exit_flags_live(MaclCtx *c, uint64_t pc, uint32_t insn)
+  * at their first branch, which keeps the walk off the rest of the page.  Returns the index one
+  * past the run.
+  */
+-static int flags_live_segment(MaclCtx *c, bool *live_after, int from, int n_max)
++static int flags_live_segment(MaclCtx *c, bool *live_after, uint64_t base, int from, int n_max)
+ {
++    const uint8_t *code = c->code + (base - c->pc_first);   /* the run's guest code */
+     int end = from;
+     bool live = true;
+ 
+-    while (end < n_max - 1 && !(macl_flags_effect(ldl_le_p(c->code + end * 4)) & MFE_END)) {
++    while (end < n_max - 1 && !(macl_flags_effect(ldl_le_p(code + end * 4)) & MFE_END)) {
+         end++;
+     }
+     for (int i = end; i >= from; i--) {
+-        uint32_t insn = ldl_le_p(c->code + i * 4);
++        uint32_t insn = ldl_le_p(code + i * 4);
+         int fe = macl_flags_effect(insn);
+         if (fe & MFE_END) {
+-            live_after[i] = macl_precise_flags || exit_flags_live(c, c->pc_first + i * 4, insn);
++            live_after[i] = macl_precise_flags || exit_flags_live(c, base + i * 4, insn);
+             live = (fe & MFE_READ) || live_after[i];
+         } else {
+             live_after[i] = live || macl_precise_flags;
+@@ -659,6 +661,21 @@ static bool insn_ends_block(uint32_t insn)
+     return insn == 0xd69f03e0 || (insn & 0xfffffbff) == 0xd69f0bff;   /* ERET / ERETAA / ERETAB */
+ }
+ 
++/* length of the block at code: up to and including the first instruction that ends it */
++static int block_length(const uint8_t *code, int max)
++{
++    int n = 0;
++
++    while (n < max) {
++        uint32_t w = ldl_le_p(code + n * 4);
++        n++;
++        if (insn_ends_block(w)) {
++            break;
++        }
++    }
++    return n;
++}
++
+ static bool tr_insn(MaclCtx *c)
+ {
+     uint32_t op0 = extract32(c->insn, 25, 4);
+@@ -703,7 +720,8 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+     uint32_t cflags = tb_cflags(tb);
+     uint8_t *highwater = tcg_ctx->code_gen_highwater;
+     bool live_after[TCG_MAX_INSNS];
+-    int n_max, n, exitreq, live_done = 0;
++    int n_max, n_total, n, exitreq, live_done = 0, run, run_max, max_req = *max_insns;
++    uint64_t cur;
+ 
+     if (!is_a64(cpu_env(cpu))) {
+         return MACL_DECLINE;
+@@ -741,14 +759,9 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+     }
+ 
+     /* Pre-scan the block length: stop at the first instruction that certainly ends it. */
+-    n_max = 0;
+-    while (n_max < dc->base.max_insns) {
+-        uint32_t w = ldl_le_p(host_pc + n_max * 4);
+-        n_max++;
+-        if (insn_ends_block(w)) {
+-            break;
+-        }
+-    }
++    n_max = block_length(host_pc, dc->base.max_insns);
++    /* QEMU_MACL_T2: the trace may continue past the first block, up to max_insns in total */
++    n_total = macl_trace_enabled() ? MAX(n_max, max_req) : n_max;
+     c->pc_first = pc;
+     c->code = host_pc;
+     c->buf = c->p = (uint8_t *)tcg_ctx->code_gen_ptr;
+@@ -769,7 +782,7 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+ 
+     tb->jmp_reset_offset[0] = TB_JMP_OFFSET_INVALID;
+     tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
+-    tcg_ctx->gen_insn_data = tcg_malloc(sizeof(uint64_t) * n_max * INSN_START_WORDS);
++    tcg_ctx->gen_insn_data = tcg_malloc(sizeof(uint64_t) * n_total * INSN_START_WORDS);
+     tcg_ctx->data_gen_ptr = NULL;
+ 
+     if (c->p + 256 > highwater) {
+@@ -787,6 +800,7 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+     {
+     int hot = c->p - c->buf;
+     int stats_imm_off = 0;
++    macl_trace_begin(c, n_total, !(cflags & CF_NOIRQ));
+     if (macl_stats_on) {
+         /* per-vCPU counter (a shared one ping-pongs its cache line); patched with the count */
+         x_alu_mi(c, XA_ADD, 1, HR_ENV, (int32_t)offsetof(CPUARMState, macl_insns), 0x7fffffff);
+@@ -804,7 +818,10 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+     }
+     {
+ 
+-        for (n = 0; n < n_max; n++) {
++        cur = pc;
++        run = 0;
++        run_max = n_max;
++        for (n = 0; n < n_total; n++) {
+             MaclRegState save = c->st;
+             uint8_t *p0 = c->p;
+             uint8_t goto0 = c->goto_used;
+@@ -812,19 +829,20 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+             if (c->p + 2048 > highwater) {
+                 return -1;
+             }
+-            if (c->p - c->buf > 0xe000) {
++            if (c->p - c->buf > 0xe000 || run >= run_max) {
+                 break;
+             }
+             c->idx = n;
+-            c->pc = pc + n * 4;
+-            c->insn = ldl_le_p(c->code + n * 4);
++            c->pc = cur;
++            c->insn = ldl_le_p(c->code + (cur - pc));
+             c->pinned = 0;
+-            if (n >= live_done) {
+-                live_done = flags_live_segment(c, live_after, n, n_max);
++            if (run >= live_done) {
++                live_done = flags_live_segment(c, live_after, cur - run * 4, run, run_max);
+             }
+-            c->fl_live_after = live_after[n];
++            c->fl_live_after = live_after[run];
+             c->syn = 0;
+             macl_rec_insn_begin(c);
++            macl_trace_insn_begin(c);
+             if (!tr_insn(c)) {
+                 c->st = save;
+                 c->p = p0;
+@@ -847,14 +865,28 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+                 (c->syn & ARM_INSN_START_WORD2_MASK) >> ARM_INSN_START_WORD2_SHIFT;
+             tcg_ctx->gen_insn_end_off[n] = c->p - c->buf;
+             if (c->ended) {
++                uint64_t next;
++
++                if (macl_trace_next(c, &next)) {
++                    c->ended = false;
++                    cur = next;
++                    run = 0;
++                    run_max = block_length(c->code + (next - pc),
++                                           MIN(-(next | TARGET_PAGE_MASK) / 4, n_total - n - 1));
++                    live_done = 0;
++                    continue;
++                }
+                 n++;
+                 break;
+             }
++            cur += 4;
++            run++;
+         }
++        macl_trace_close(c);
+         if (!c->ended) {
+             c->fl_live_after = true;
+-            c->pc = pc + n * 4;
+-            macl_exit_goto_tb(c, pc + n * 4);
++            c->pc = cur;
++            macl_exit_goto_tb(c, cur);
+         }
+         if (macl_stats_on) {
+             x_patch_imm32(c, stats_imm_off, (int32_t)n);
+@@ -879,7 +911,7 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+         }
+         fprintf(stderr, "\n");
+     }
+-    tb->size = n * 4;
++    tb->size = macl_trace_size(c, n * 4);
+     tb->icount = n;
+     tb->macl_hot = hot;
+     }
+diff --git a/target/arm/tcg/macl/macl-rt.c b/target/arm/tcg/macl/macl-rt.c
+index d1854ae..161d2ea 100644
+--- a/target/arm/tcg/macl/macl-rt.c
++++ b/target/arm/tcg/macl/macl-rt.c
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: GPL-2.0-or-later
+  */
+ #include "macl.h"
++#include "macl-trace.h"
+ #include "qemu/atomic.h"
+ #include "macl-hle.h"
+ 
+@@ -57,6 +58,7 @@ void macl_stats_exit(void)
+ {
+     if (macl_stats_on) {
+         macl_stats_dump();
++        macl_trace_summary();
+     }
+     macl_rec_summary();
+ }
+diff --git a/target/arm/tcg/macl/meson.build b/target/arm/tcg/macl/meson.build
+index b6e1663..57d1389 100644
+--- a/target/arm/tcg/macl/meson.build
++++ b/target/arm/tcg/macl/meson.build
+@@ -2,6 +2,7 @@ arm_ss.add(when: 'TARGET_AARCH64', if_true: files(
+   'macl-core.c',
+   'macl-rt.c',
+   'macl-rec.c',
++  'macl-trace.c',
+   'macl-mem.c',
+   'a64-int.c',
+   'a64-branch.c',
+-- 
+2.56.1
+

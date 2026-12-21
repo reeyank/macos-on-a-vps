@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 06:17:03 +0000
+Subject: [PATCH 223/225] hle: cheap call path (no per-hit atomic when stats
+ are off, reload only clobbered pins, RET-style slot exit) and
+ QEMU_MACL_HLE_OVH per-call TSC instrumentation
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-hle.c | 139 ++++++++++++++++++++++++++++++----
+ 1 file changed, 123 insertions(+), 16 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-hle.c b/target/arm/tcg/macl/a64-hle.c
+index ef52bb6..4ceffa6 100644
+--- a/target/arm/tcg/macl/a64-hle.c
++++ b/target/arm/tcg/macl/a64-hle.c
+@@ -14,6 +14,8 @@
+ #include "macl.h"
+ #include "macl-hle.h"
+ #include <zlib.h>
++
++void macl_exit_indirect_bt(MaclCtx *c, int hr_pc, int btype, int kind);
+ #ifdef CONFIG_USER_ONLY
+ #include "user/guest-base.h"
+ #else
+@@ -69,7 +71,41 @@ static HleEnt *hle_tab;
+ static int hle_n;
+ static bool hle_parsed;
+ 
+-static uint64_t hle_hits[ARRAY_SIZE(hle_impls)];
++#define HLE_MAX_VCPU 64
++static uint64_t hle_hits[HLE_MAX_VCPU][ARRAY_SIZE(hle_impls)] __attribute__((aligned(64)));
++static bool hle_ovh_on;
++static __thread uint64_t hle_ovh_t0;
++static uint64_t hle_ovh_adapt[ARRAY_SIZE(hle_impls)];
++static uint64_t hle_ovh_total[ARRAY_SIZE(hle_impls)];
++
++static inline uint64_t hle_rdtsc(void)
++{
++    uint32_t lo, hi;
++
++    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
++    return ((uint64_t)hi << 32) | lo;
++}
++
++/* Per-call overhead instrumentation (QEMU_MACL_HLE_OVH=1, with QEMU_MACL_STATS>0 to print):
++ * hle_ovh_begin/end time the call-out TB entry -> return-target load in host TSC cycles, and
++ * dispatch times the adapter body (guest memory probes + libc/zlib).  The difference is the
++ * call path (spills, reloads, dispatch call, exit).  Measurement mode only: adds two helper calls
++ * per HLE hit and is skipped if a pinned guest register lives in a caller-saved host home. */
++void macl_hle_ovh_begin(void);
++void macl_hle_ovh_begin(void)
++{
++    hle_ovh_t0 = hle_rdtsc();
++}
++
++void macl_hle_ovh_end(uint32_t idx);
++void macl_hle_ovh_end(uint32_t idx)
++{
++    uint64_t d = hle_rdtsc() - hle_ovh_t0;
++
++    if (idx < ARRAY_SIZE(hle_impls)) {
++        __atomic_fetch_add(&hle_ovh_total[idx], d, __ATOMIC_RELAXED);
++    }
++}
+ 
+ void macl_hle_stats_dump(void);
+ void macl_hle_stats_dump(void)
+@@ -79,10 +115,30 @@ void macl_hle_stats_dump(void)
+     }
+     fprintf(stderr, "MACL HLE hits:");
+     for (int i = 0; i < ARRAY_SIZE(hle_impls); i++) {
+-        fprintf(stderr, " %s=%" PRIu64, hle_impls[i].name,
+-                __atomic_load_n(&hle_hits[i], __ATOMIC_RELAXED));
++        uint64_t h = 0;
++
++        for (int c = 0; c < HLE_MAX_VCPU; c++) {
++            h += __atomic_load_n(&hle_hits[c][i], __ATOMIC_RELAXED);
++        }
++        fprintf(stderr, " %s=%" PRIu64, hle_impls[i].name, h);
+     }
+     fprintf(stderr, "\n");
++    if (hle_ovh_on) {
++        fprintf(stderr, "MACL HLE overhead (host TSC cycles/call, adapter/tb):");
++        for (int i = 0; i < ARRAY_SIZE(hle_impls); i++) {
++            uint64_t h = 0;
++
++            for (int c = 0; c < HLE_MAX_VCPU; c++) {
++                h += __atomic_load_n(&hle_hits[c][i], __ATOMIC_RELAXED);
++            }
++            if (h) {
++                fprintf(stderr, " %s=%" PRIu64 "/%" PRIu64, hle_impls[i].name,
++                        __atomic_load_n(&hle_ovh_adapt[i], __ATOMIC_RELAXED) / h,
++                        __atomic_load_n(&hle_ovh_total[i], __ATOMIC_RELAXED) / h);
++            }
++        }
++        fprintf(stderr, "\n");
++    }
+ }
+ 
+ static uint64_t hle_slide;
+@@ -124,11 +180,14 @@ static void hle_parse(void)
+     }
+     {
+         const char *sl = getenv("QEMU_MACL_HLE_SLIDE");
++        const char *ovh = getenv("QEMU_MACL_HLE_OVH");
++
+         if (sl && !strcmp(sl, "auto")) {
+             hle_auto = true;
+         } else if (sl && *sl) {
+             hle_slide = strtoull(sl, NULL, 16);
+         }
++        hle_ovh_on = ovh && *ovh == '1';
+     }
+     f = fopen(path, "r");
+     if (!f) {
+@@ -787,21 +846,55 @@ uint64_t macl_hle_dispatch(CPUARMState *env, const HleImpl *impl, uint32_t meta)
+     };
+     uint64_t r;
+ 
+-    __atomic_fetch_add(&hle_hits[impl - hle_impls], 1, __ATOMIC_RELAXED);
+-    r = impl->fn(env, &m);
++    int idx = impl - hle_impls;
++
++    if (macl_stats_on) {
++        CPUState *cpu = env_cpu(env);
++        unsigned ci = cpu->cpu_index;
++
++        if (ci >= HLE_MAX_VCPU) {
++            ci = 0;
++        }
++        hle_hits[ci][idx]++;
++    }
++    if (hle_ovh_on) {
++        uint64_t t0 = hle_rdtsc();
++
++        r = impl->fn(env, &m);
++        __atomic_fetch_add(&hle_ovh_adapt[idx], hle_rdtsc() - t0, __ATOMIC_RELAXED);
++    } else {
++        r = impl->fn(env, &m);
++    }
+     env->xregs[0] = r;
+     return r;
+ }
+ 
++static const uint32_t hle_caller_saved =
++    (1u << HR_RSI) | (1u << HR_RDI) | (1u << HR_R8) | (1u << HR_R9) |
++    (1u << HR_R10) | (1u << HR_R11);
++
++static bool hle_ovh_emittable(MaclCtx *c)
++{
++    for (int h = 0; h < 16; h++) {
++        if (c->st.h2g[h] >= 0 && (hle_caller_saved & (1u << h))) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ /* Emit the call-out TB body; called by tr_insn() at block start. */
+ bool macl_hle_try(MaclCtx *c)
+ {
+     const HleImpl *impl = hle_lookup(c->pc_first, c->code);
+     uint32_t meta = 0;
++    int idx;
++    bool ovh;
+ 
+     if (!impl) {
+         return false;
+     }
++    idx = (int)(impl - hle_impls);
+ #ifdef CONFIG_USER_ONLY
+     meta = c->dc.tbid;
+ #else
+@@ -809,7 +902,17 @@ bool macl_hle_try(MaclCtx *c)
+ #endif
+ 
+     c->fl_live_after = true;
+-    macl_slow_begin(c);                     /* full guest state -> env; EFLAGS dead */
++    ovh = hle_ovh_on && hle_ovh_emittable(c);
++    if (ovh) {
++        x_call_abs(c, macl_hle_ovh_begin);
++    }
++    /*
++     * At a call-out TB only the pinned guest registers are mapped (in their callee-saved
++     * homes) and dirty.  macl_slow_begin materialises them to env so the adapter reads exact
++     * arguments and a guest fault inside an accessor unwinds with exact register state; the
++     * host C call preserves the callee-saved homes.
++     */
++    macl_slow_begin(c);
+     x_mov_ri(c, HR_RAX, c->pc_first);
+     x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);    /* env->pc = routine entry while in C */
+ 
+@@ -819,20 +922,24 @@ bool macl_hle_try(MaclCtx *c)
+     x_call_abs(c, macl_hle_dispatch);
+ 
+     /*
+-     * The call clobbered the caller-saved host registers (RDI/RSI/RDX were also the argument
+-     * registers) and dispatch wrote env->xregs[0].  Every guest register still mapped to a host
+-     * register must be reloaded from env (current after macl_slow_begin): otherwise a pinned
+-     * register in a caller-saved home reaches the return site's hot entry clobbered, and a
+-     * guest X0 cached in a callee-saved home keeps the stale argument instead of the result.
++     * The host C call clobbered caller-saved host registers and dispatch wrote env->xregs[0];
++     * reload a mapped caller-saved home and guest x0.  Callee-saved pinned homes survive the
++     * call, so x1-x3 need no loads back; the exit enters the caller TB's hot entry with every
++     * pinned register live in its home.  Return like the routine's own RET: target is guest
++     * X30, BTYPE 0, SLOT_IC (per-site direct-link/target cache, not a generic lookup).
+      */
+     for (int h = 0; h < 16; h++) {
+-        if (c->st.h2g[h] >= 0) {
+-            x_ld(c, 1, h, HR_ENV, MOFF_X(c->st.h2g[h]));
++        int g = c->st.h2g[h];
++
++        if (g >= 0 && (g == 0 || (hle_caller_saved & (1u << h)))) {
++            x_ld(c, 1, h, HR_ENV, MOFF_X(g));
+         }
+     }
+-
+-    /* Return like the routine's own RET: target is guest X30. */
++    if (ovh) {
++        x_mov_ri(c, HR_RDI, idx);
++        x_call_abs(c, macl_hle_ovh_end);
++    }
+     x_ld(c, 1, HR_RAX, HR_ENV, MOFF_X(30));
+-    macl_exit_indirect(c, HR_RAX);
++    macl_exit_indirect_bt(c, HR_RAX, 0, 2);
+     return true;
+ }
+-- 
+2.56.1
+

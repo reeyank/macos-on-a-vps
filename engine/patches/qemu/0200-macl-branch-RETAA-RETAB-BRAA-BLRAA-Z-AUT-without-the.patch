@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:26:30 +0000
+Subject: [PATCH 200/225] macl/branch: RETAA/RETAB, BRAA/BLRAA(Z) AUT without
+ the up-front env sync
+
+The AUT of the target ran macl_sync before the identity check, storing
+pinned registers the hot MACL exit would keep live.  Use macl_pac_aut on
+RAX: identity path rorx; add; test; je, helper path syncs env itself.
+BTI btype selection and the dispatch/jump-cache exit are unchanged.
+Ownership of the AUT part handed over by the engine track.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-branch.c | 28 +++-------------------------
+ 1 file changed, 3 insertions(+), 25 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-branch.c b/target/arm/tcg/macl/a64-branch.c
+index 8da7285..85520e9 100644
+--- a/target/arm/tcg/macl/a64-branch.c
++++ b/target/arm/tcg/macl/a64-branch.c
+@@ -179,31 +179,9 @@ static void tr_indirect(MaclCtx *c, int rn, bool link, bool ret, int pac, int mo
+         x_mov_rr(c, 1, HR_RAX, macl_rx(c, rn));
+     }
+     if (pac && c->dc.pauth_active) {
+-        int hm = mod < 0 ? -1 : macl_rx(c, mod);
+-        int slow, done;
+-
+-        macl_sync(c);       /* env exact: the AUT helper may raise FPAC */
+-        /* fast iff bits [55:47] are all equal: ((x << 8) >>s 55) + 1 <= 1 unsigned */
+-        x_mov_rr(c, 1, HR_RDX, HR_RAX);
+-        x_shift_ri(c, XS_SHL, 1, HR_RDX, 8);
+-        x_shift_ri(c, XS_SAR, 1, HR_RDX, 55);
+-        x_alu_ri(c, XA_ADD, 1, HR_RDX, 1);
+-        x_alu_ri(c, XA_CMP, 1, HR_RDX, 1);
+-        slow = x_jcc(c, XC_A);
+-        done = x_jmp(c);
+-        x_patch_here(c, slow);
+-        macl_slow_begin(c);
+-        if (hm < 0) {
+-            x_mov_ri(c, HR_RDX, 0);
+-        } else {
+-            x_mov_rr(c, 1, HR_RDX, hm);
+-        }
+-        x_mov_rr(c, 1, HR_RSI, HR_RAX);
+-        x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-        x_call_abs(c, pac == 1 ? (const void *)HELPER(autia_combined)
+-                               : (const void *)HELPER(autib_combined));
+-        macl_slow_end(c, -1);
+-        x_patch_here(c, done);
++        /* AUT of the target in RAX; env is synced only on the helper path (FPAC) */
++        macl_pac_aut(c, HR_RAX, -1, mod, pac == 1 ? (const void *)HELPER(autia_combined)
++                                                  : (const void *)HELPER(autib_combined));
+     }
+     emit_tbi(c);
+     if (link) {
+-- 
+2.56.1
+

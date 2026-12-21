@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:05:11 +0000
+Subject: [PATCH 158/225] tlb: branchless victim TLB lookup, and match victim
+ entries that carry slow-path flags
+
+On XNU (~1.5-2.5M misses/s) victim_tlb_hit was 3.7-6.9% of host time: the
+hot instructions were the eight compares of the victim loop (branch
+mispredicts).  The scan now builds an 8-bit match mask branchlessly and
+takes the lowest match.  The compare ignores TLB_NOTDIRTY and
+TLB_FORCE_SLOW: an entry swapped back in is exactly what was in the main
+TLB before it was evicted, and the slow path checks the flags as usual.
+Previously any flagged entry could never hit the victim TLB, so a store to
+a clean (code-protected / write-tracked) page that had been evicted paid a
+full walk.  TLB_INVALID_MASK still excludes a match so a PAGE_WRITE_INV
+entry re-runs the fill before a store.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 59 +++++++++++++++++++++++++++-------------------
+ 1 file changed, 35 insertions(+), 24 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index dbe8f91..5dc6563 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -2804,38 +2804,49 @@ static bool tlb_bank_share_global(CPUState *cpu, size_t mmu_idx,
+ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+                            MMUAccessType access_type, vaddr page)
+ {
+-    size_t vidx;
++    CPUTLBDesc *d = &cpu->neg.tlb.d[mmu_idx];
+     uint64_t t0 = tlbprof_t();
++    uint64_t m = 0;
+     bool r;
+ 
+     assert_cpu_is_self(cpu);
+     if (tlbprof_on) {
+         TLBPROF(cpu)->miss++;
+     }
+-    for (vidx = 0; vidx < CPU_VTLB_SIZE; ++vidx) {
+-        CPUTLBEntry *vtlb = &cpu->neg.tlb.d[mmu_idx].vtable[vidx];
+-        uint64_t cmp = tlb_read_idx(vtlb, access_type);
+-
+-        if (cmp == page) {
+-            TLBSTAT(tlbstat_victim);
+-            /* Found entry in victim tlb, swap tlb and iotlb.  */
+-            CPUTLBEntry tmptlb, *tlb = &cpu_tlb_fast(cpu, mmu_idx)->table[index];
+-
+-            qemu_spin_lock(&cpu->neg.tlb.c.lock);
+-            copy_tlb_helper_locked(&tmptlb, tlb);
+-            copy_tlb_helper_locked(tlb, vtlb);
+-            copy_tlb_helper_locked(vtlb, &tmptlb);
+-            qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+-
+-            CPUTLBEntryFull *f1 = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
+-            CPUTLBEntryFull *f2 = &cpu->neg.tlb.d[mmu_idx].vfulltlb[vidx];
+-            CPUTLBEntryFull tmpf;
+-            tmpf = *f1; *f1 = *f2; *f2 = tmpf;
+-            if (tlbprof_on) {
+-                TLBPROF(cpu)->cyc_miss += tlbprof_t() - t0;
+-            }
+-            return true;
++    /*
++     * One branchless pass over the victim entries: the eight compares of the
++     * original loop were the hot mispredictions of the TLB miss path.  The
++     * entry is compared without its slow-path flags (TLB_NOTDIRTY on a clean
++     * writable page, TLB_FORCE_SLOW): an entry that was in the main TLB when
++     * it was accessed to its slow path can be swapped back in the same way,
++     * and the slow path sees the flags then.  TLB_INVALID_MASK still means no
++     * match: a PAGE_WRITE_INV entry must re-run the fill before a store.
++     */
++    for (size_t vidx = 0; vidx < CPU_VTLB_SIZE; ++vidx) {
++        uint64_t cmp = tlb_read_idx(&d->vtable[vidx], access_type);
++
++        m |= (uint64_t)((cmp & ~(uint64_t)(TLB_NOTDIRTY | TLB_FORCE_SLOW)) == page) << vidx;
++    }
++    if (m) {
++        size_t vidx = ctz64(m);
++        CPUTLBEntry *vtlb = &d->vtable[vidx];
++        CPUTLBEntry tmptlb, *tlb = &cpu_tlb_fast(cpu, mmu_idx)->table[index];
++
++        TLBSTAT(tlbstat_victim);
++        qemu_spin_lock(&cpu->neg.tlb.c.lock);
++        copy_tlb_helper_locked(&tmptlb, tlb);
++        copy_tlb_helper_locked(tlb, vtlb);
++        copy_tlb_helper_locked(vtlb, &tmptlb);
++        qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++
++        CPUTLBEntryFull *f1 = &d->fulltlb[index];
++        CPUTLBEntryFull *f2 = &d->vfulltlb[vidx];
++        CPUTLBEntryFull tmpf;
++        tmpf = *f1; *f1 = *f2; *f2 = tmpf;
++        if (tlbprof_on) {
++            TLBPROF(cpu)->cyc_miss += tlbprof_t() - t0;
+         }
++        return true;
+     }
+     r = tlb_bank_share_global(cpu, mmu_idx, access_type, page);
+     if (tlbprof_on) {
+-- 
+2.56.1
+

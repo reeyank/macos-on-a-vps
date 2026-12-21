@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:15:48 +0000
+Subject: [PATCH 191/225] macl/int: rematerialise live flags by re-emitting
+ their producer
+
+When an integer op that does not set NZCV must clobber EFLAGS while the lazy
+flags are live, it parked them in AX (lahf; seto; ...; add al,0x7f; sahf).
+If the flags came from the previous instruction and are a pure function of
+registers this instruction does not write, re-emit the producer afterwards
+instead: cmp Xn, Xm|#imm and subs Rd != Rn (cmp), tst / ands / bics (test),
+subs Rd == Rn (lea rdx,[Rd+op2]; cmp rdx,op2 recovers the old Rn), adds/cmn
+#imm (mov/lea rdx; add).  The record chains through consecutive consumers.
+Loop tails like subs w2,w2,#1; and; eor; b.ne go from 4 extra host insns per
+consumer to 2 (t1: 14.00 -> 13.47 static host insns per executed guest insn).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 136 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 132 insertions(+), 4 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index 95cc7b2..f9bdd21 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -78,9 +78,98 @@ static void fl_drop(MaclCtx *c)
+ }
+ 
+ /*
+- * Emit flag-clobbering x86 for an instruction that does not set NZCV.  If the lazy flags are busy,
+- * park them in AX (lahf: SF/ZF/CF, seto al: OF) instead of materialising them to env; the code
+- * between fl_hold and fl_release must leave RAX alone and may clobber EFLAGS freely.
++ * Flag rematerialisation.  A producer whose NZCV is a pure function of guest registers that are still
++ * live records how to recompute its EFLAGS exactly:
++ *   FR_CMP   cmp g1, g2|imm          (cmp; subs with Rd distinct from its sources)
++ *   FR_TEST  test g1, g2|imm         (tst; ands/bics on the result Rd: N, Z from it, C = V = 0)
++ *   FR_SUBRB lea rdx, [g1 + g2|imm]; cmp rdx, g2|imm   (subs Rd == Rn: g1 = new Rd, rdx = old Rn)
++ *   FR_ADD   mov rdx, g1; add rdx, imm                 (adds/cmn #imm with Rd != Rn)
++ *   FR_ADDRB lea rdx, [g1 - imm]; add rdx, imm         (adds Rd == Rn, #imm)
++ * When the very next instruction must clobber the live flags and does not write those registers, it
++ * drops them and re-emits the recipe afterwards instead of parking them (lahf/seto ... add/sahf).
++ * The record chains: after a re-emit, the next instruction may do the same.
++ */
++enum { FR_CMP, FR_TEST, FR_SUBRB, FR_ADD, FR_ADDRB };
++typedef struct FlRec {
++    const uint8_t *buf;
++    int idx;
++    uint8_t mode, kind, w;
++    bool has_imm;
++    int8_t g1, g2;
++    int32_t imm;
++} FlRec;
++static __thread FlRec fl_rec;
++static __thread bool fl_remat_pending;
++
++static void fl_record(MaclCtx *c, int mode, int w, int g1, int g2, bool has_imm, int32_t imm)
++{
++    fl_rec.buf = c->buf;
++    fl_rec.idx = c->idx;
++    fl_rec.mode = mode;
++    fl_rec.kind = mode == FR_TEST ? MFK_LOGIC : mode >= FR_ADD ? MFK_ADD : MFK_SUB;
++    fl_rec.w = w;
++    fl_rec.has_imm = has_imm;
++    fl_rec.g1 = g1;
++    fl_rec.g2 = has_imm ? -1 : g2;
++    fl_rec.imm = imm;
++}
++
++/* the live host flags were produced by the previous instruction's recorded op and its inputs survive */
++static bool fl_remat_ok(MaclCtx *c)
++{
++    int rd = extract32(c->insn, 0, 5);
++
++    return fl_rec.buf == c->buf && fl_rec.idx == c->idx - 1 && c->st.fl_state == MFL_HOST &&
++           c->st.fl_kind == fl_rec.kind && rd != fl_rec.g1 && rd != fl_rec.g2;
++}
++
++static void fl_remat_emit(MaclCtx *c)
++{
++    int w = fl_rec.w, h1 = macl_rx(c, fl_rec.g1), h2 = fl_rec.has_imm ? -1 : macl_rx(c, fl_rec.g2);
++    int32_t imm = fl_rec.imm;
++
++    switch (fl_rec.mode) {
++    case FR_CMP:
++        if (h2 < 0) {
++            x_alu_ri(c, XA_CMP, w, h1, imm);
++        } else {
++            x_alu_rr(c, XA_CMP, w, h1, h2);
++        }
++        break;
++    case FR_TEST:
++        if (h2 < 0) {
++            x_test_ri(c, w, h1, imm);
++        } else {
++            x_test_rr(c, w, h1, h2);
++        }
++        break;
++    case FR_SUBRB:
++        if (h2 < 0) {
++            x_lea(c, w, HR_RDX, h1, imm);
++            x_alu_ri(c, XA_CMP, w, HR_RDX, imm);
++        } else {
++            x_leax(c, w, HR_RDX, h1, h2, 0, 0);
++            x_alu_rr(c, XA_CMP, w, HR_RDX, h2);
++        }
++        break;
++    case FR_ADD:
++        x_mov_rr(c, w, HR_RDX, h1);
++        x_alu_ri(c, XA_ADD, w, HR_RDX, imm);
++        break;
++    default:
++        x_lea(c, w, HR_RDX, h1, -imm);
++        x_alu_ri(c, XA_ADD, w, HR_RDX, imm);
++        break;
++    }
++    macl_flags_set(c, fl_rec.kind);
++    fl_rec.idx = c->idx;
++}
++
++/*
++ * Emit flag-clobbering x86 for an instruction that does not set NZCV and writes at most guest Rd
++ * (insn[4:0]).  If the lazy flags are busy, either drop them for a re-emit at fl_release, or park them
++ * in AX (lahf: SF/ZF/CF, seto al: OF) instead of materialising them to env; the code between fl_hold
++ * and fl_release must leave RAX alone and may clobber EFLAGS freely.
+  */
+ static bool fl_hold(MaclCtx *c)
+ {
+@@ -88,6 +177,12 @@ static bool fl_hold(MaclCtx *c)
+         macl_flags_clobber(c);
+         return false;
+     }
++    if (fl_remat_ok(c)) {
++        c->st.fl_state = MFL_ENV;
++        fl_remat_pending = true;
++        return true;
++    }
++    fl_remat_pending = false;
+     x_lahf(c);
+     x_setcc(c, XC_O, HR_RAX);                       /* seto al */
+     c->st.fl_state = MFL_ENV;
+@@ -96,7 +191,10 @@ static bool fl_hold(MaclCtx *c)
+ 
+ static void fl_release(MaclCtx *c, bool held)
+ {
+-    if (held) {
++    if (held && fl_remat_pending) {
++        fl_remat_pending = false;
++        fl_remat_emit(c);
++    } else if (held) {
+         x_add_al_i8(c, 0x7f);                       /* OF = saved OF */
+         x_sahf(c);
+         c->st.fl_state = MFL_HOST;
+@@ -295,6 +393,13 @@ static bool tr_addsub_imm(MaclCtx *c)
+         fl_drop(c);
+     }
+     addsub(c, sf, sub, S, (S && rd == 31) ? -1 : rd, macl_rx(c, rn), -1, 0, imm);
++    if (S) {
++        if (rd == 31 || rd != rn) {
++            fl_record(c, sub ? FR_CMP : FR_ADD, sf, rn, -1, true, imm);
++        } else {
++            fl_record(c, sub ? FR_SUBRB : FR_ADDRB, sf, rd, -1, true, imm);
++        }
++    }
+     return true;
+ }
+ 
+@@ -371,6 +476,13 @@ static bool tr_addsub_reg(MaclCtx *c)
+     }
+     hn = src_zr(c, rn, HR_RDX);
+     addsub(c, sf, sub, S, rd == 31 ? -1 : rd, hn, hm, msh, 0);
++    if (S && sub && rn != 31 && rm != 31 && amount == 0) {
++        if (rd == 31 || (rd != rn && rd != rm)) {
++            fl_record(c, FR_CMP, sf, rn, rm, false, 0);
++        } else if (rd == rn && rd != rm) {
++            fl_record(c, FR_SUBRB, sf, rd, rm, false, 0);
++        }
++    }
+     return true;
+ }
+ 
+@@ -540,6 +652,13 @@ static bool tr_logic_reg(MaclCtx *c)
+     hn = src_zr(c, rn, HR_RDX);
+     logic(c, sf, opc, N, rd == 31 ? -1 : rd, hn, hm, 0);
+     fl_release(c, held);
++    if (opc == 3) {
++        if (rd != 31) {
++            fl_record(c, FR_TEST, sf, rd, rd, false, 0);
++        } else if (!N && !amount && rn != 31 && rm != 31) {
++            fl_record(c, FR_TEST, sf, rn, rm, false, 0);
++        }
++    }
+     return true;
+ }
+ 
+@@ -651,6 +770,13 @@ static bool tr_logic_imm(MaclCtx *c)
+     hn = src_zr(c, rn, HR_RCX);
+     logic(c, sf, opc, false, rd, hn, hm, (int32_t)imm);
+     fl_release(c, held);
++    if (opc == 3) {
++        if (rd >= 0) {
++            fl_record(c, FR_TEST, sf, rd, rd, false, 0);
++        } else if (hm < 0 && rn != 31) {
++            fl_record(c, FR_TEST, sf, rn, -1, true, (int32_t)imm);
++        }
++    }
+     return true;
+ }
+ 
+@@ -1652,6 +1778,8 @@ bool macl_tr_int(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+ 
++    fl_remat_pending = false;
++
+     if (extract32(insn, 26, 3) == 4) {           /* data processing, immediate */
+         switch (extract32(insn, 23, 3)) {
+         case 0: case 1:
+-- 
+2.56.1
+

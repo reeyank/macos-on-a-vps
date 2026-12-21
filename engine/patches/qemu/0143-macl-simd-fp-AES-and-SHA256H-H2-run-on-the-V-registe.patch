@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:40:23 +0000
+Subject: [PATCH 143/225] macl simd-fp: AES and SHA256H/H2 run on the
+ V-register cache
+
+AESE/AESD/AESMC/AESIMC read and write Vd through macl_vc_get/dst/put (no env round trip, and
+the cache now survives a crypto instruction); SHA256H/H2 likewise, saving xmm0 around the two
+legacy sha256rnds2 calls (implicit xmm0 conflicts with a cached guest register).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 90 +++++++++++++++++--------------
+ 1 file changed, 51 insertions(+), 39 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index 5c823a4..b5ef7ea 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -333,40 +333,43 @@ static bool do_gvec_fn4_ool(DisasContext *s, arg_qrrrr_e *a, MFn *fn)
+ }
+ 
+ /*
+- * Inline AES-NI for the AdvSIMD AES instructions.  TCG's crypto_aes* helpers are themselves
++ * Inline AES-NI for the AdvSIMD AES instructions, on the V-register cache (macl-vcache.h), so an
++ * AES round chain keeps its state in host XMM registers.  TCG's crypto_aes* helpers are themselves
+  * AES-NI accelerated on x86 hosts, but each costs a helper call; inline VEX AES is a few host
+  * instructions.  ARM AddRoundKey comes first, x86's comes last, so AESE(x, k) is
+  * AESENCLAST(x ^ k, 0) and AESD(x, k) is AESDECLAST(x ^ k, 0).  AESMC (MixColumns) has no
+  * x86 instruction of its own: AESENC(AESDECLAST(x, 0), 0) cancels the inverse round and leaves
+  * MixColumns(x); AESIMC is the VAESIMC instruction.  Hosts without AES-NI keep the helper.
+  */
+-static void emit_aes_ni(MaclCtx *c, int kind, int rd, int rn)
++static void emit_aes_vc(MaclCtx *c, int kind, int rd, int rn, int rm)
+ {
+     enum { AES_E, AES_D, AES_MC, AES_IMC };
++    int xs, xk, xd, z = MACL_VC_S2;
+ 
+-    x_vmovdqu_ld(c, 0, HR_ENV, MOFF_V(kind <= AES_D ? rd : rn));
+-    x_vex_rr(c, 1, 1, 0, 0, 0xef, 2, 2, 2);            /* vpxor xmm2, xmm2, xmm2 */
+     switch (kind) {
+     case AES_E:
+-        x_vmovdqu_ld(c, 1, HR_ENV, MOFF_V(rn));
+-        x_vex_rr(c, 1, 1, 0, 0, 0xef, 0, 0, 1);        /* vpxor xmm0, xmm0, xmm1 */
+-        x_vex_rr(c, 1, 2, 0, 0, 0xdd, 0, 0, 2);        /* vaesenclast xmm0, xmm0, xmm2 */
+-        break;
+     case AES_D:
+-        x_vmovdqu_ld(c, 1, HR_ENV, MOFF_V(rn));
+-        x_vex_rr(c, 1, 1, 0, 0, 0xef, 0, 0, 1);
+-        x_vex_rr(c, 1, 2, 0, 0, 0xdf, 0, 0, 2);        /* vaesdeclast xmm0, xmm0, xmm2 */
++        xs = macl_vc_get(c, rd);
++        xk = (rm == rd) ? xs : macl_vc_get(c, rm);
++        xd = macl_vc_dst(c, rd);
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, z, z, z);            /* vpxor z, z, z */
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, xd, xs, xk);         /* xd = state ^ key */
++        x_vex_rr(c, 1, 2, 0, 0, kind == AES_E ? 0xdd : 0xdf, xd, xd, z);   /* vaesenc/vaesdeclast */
+         break;
+     case AES_MC:
+-        x_vex_rr(c, 1, 2, 0, 0, 0xdf, 0, 0, 2);        /* vaesdeclast */
+-        x_vex_rr(c, 1, 2, 0, 0, 0xdc, 0, 0, 2);        /* vaesenc */
++        xs = macl_vc_get(c, rn);
++        xd = macl_vc_dst(c, rd);
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, z, z, z);
++        x_vex_rr(c, 1, 2, 0, 0, 0xdf, MACL_VC_S0, xs, z); /* vaesdeclast */
++        x_vex_rr(c, 1, 2, 0, 0, 0xdc, xd, MACL_VC_S0, z); /* vaesenc */
+         break;
+-    case AES_IMC:
+-        x_vex_rr(c, 1, 2, 0, 0, 0xdb, 0, 0, 0);        /* vaesimc xmm0, xmm0 */
++    default:
++        xs = macl_vc_get(c, rn);
++        xd = macl_vc_dst(c, rd);
++        x_vex_rr(c, 1, 2, 0, 0, 0xdb, xd, 0, xs);         /* vaesimc xd, xs */
+         break;
+     }
+-    x_vmovdqu_st(c, 0, HR_ENV, MOFF_V(rd));
+-    vec_clear_from(c, rd, 16);
++    macl_vc_put(c, rd, xd, true);
+ }
+ 
+ static bool trans_AESE(DisasContext *s, arg_AESE *a)
+@@ -376,7 +379,7 @@ static bool trans_AESE(DisasContext *s, arg_AESE *a)
+     }
+     if (fp_access_check(s)) {
+         if (cpuinfo & CPUINFO_AES) {
+-            emit_aes_ni(mc(s), 0, a->rd, a->rm);
++            emit_aes_vc(mc(s), 0, a->rd, a->rm, a->rm);
+         } else {
+             gen_gvec_op3_ool(s, true, a->rd, a->rd, a->rm, 0, HELPER(crypto_aese));
+         }
+@@ -391,7 +394,7 @@ static bool trans_AESD(DisasContext *s, arg_AESD *a)
+     }
+     if (fp_access_check(s)) {
+         if (cpuinfo & CPUINFO_AES) {
+-            emit_aes_ni(mc(s), 1, a->rd, a->rm);
++            emit_aes_vc(mc(s), 1, a->rd, a->rm, a->rm);
+         } else {
+             gen_gvec_op3_ool(s, true, a->rd, a->rd, a->rm, 0, HELPER(crypto_aesd));
+         }
+@@ -406,7 +409,7 @@ static bool trans_AESMC(DisasContext *s, arg_AESMC *a)
+     }
+     if (fp_access_check(s)) {
+         if (cpuinfo & CPUINFO_AES) {
+-            emit_aes_ni(mc(s), 2, a->rd, a->rn);
++            emit_aes_vc(mc(s), 2, a->rd, a->rn, 0);
+         } else {
+             gen_gvec_op2_ool(s, true, a->rd, a->rn, 0, HELPER(crypto_aesmc));
+         }
+@@ -421,7 +424,7 @@ static bool trans_AESIMC(DisasContext *s, arg_AESIMC *a)
+     }
+     if (fp_access_check(s)) {
+         if (cpuinfo & CPUINFO_AES) {
+-            emit_aes_ni(mc(s), 3, a->rd, a->rn);
++            emit_aes_vc(mc(s), 3, a->rd, a->rn, 0);
+         } else {
+             gen_gvec_op2_ool(s, true, a->rd, a->rn, 0, HELPER(crypto_aesimc));
+         }
+@@ -472,28 +475,37 @@ static bool host_sha_ni(void)
+ 
+ static void emit_sha256_4r(MaclCtx *c, bool out_efgh, int rd, int r_abcd, int r_efgh, int rm)
+ {
+-    /* SHA256RNDS2 dst(reg), src(rm) with implicit xmm0: dst = (C,D,G,H) layout [H,G,D,C] in and
+-     * (A,B,E,F) layout [F,E,B,A] out; rm = (A,B,E,F) in; xmm0 = the two W+K dwords. */
+-    x_ldqu(c, 1, HR_ENV, MOFF_V(r_abcd));
+-    x_pshufd(c, 1, 1, 0xb1);                    /* T = [b,a,d,c] */
+-    x_ldqu(c, 2, HR_ENV, MOFF_V(r_efgh));
+-    x_pshufd(c, 2, 2, 0xb1);                    /* U = [f,e,h,g] */
+-    x_movdqa(c, 3, 2);
+-    x_punpckhqdq(c, 3, 1);                      /* (C,D,G,H) = [h,g,d,c] */
+-    x_punpcklqdq(c, 2, 1);                      /* (A,B,E,F) = [f,e,b,a] */
+-    x_ldqu(c, 0, HR_ENV, MOFF_V(rm));       /* xmm0 = W+K dwords */
+-    x_sha256rnds2(c, 3, 2);                     /* xmm3 = r1 = (A,B,E,F) after 2 rounds */
++    /*
++     * SHA256RNDS2 has no VEX form and reads its two W+K dwords from xmm0 implicitly, while the
++     * cache may hold a guest V register there: save xmm0, run the two rounds on scratch
++     * registers, restore xmm0.  dst = (C,D,G,H) layout [H,G,D,C] in, (A,B,E,F) layout [F,E,B,A]
++     * out; rm = (A,B,E,F) in.  S0..S2 are MACL_VC_S0..S2.
++     */
++    int xa = macl_vc_get(c, r_abcd);
++    int xe = (r_efgh == r_abcd) ? xa : macl_vc_get(c, r_efgh);
++    int xw = macl_vc_get(c, rm);
++    int xd = macl_vc_dst(c, rd);
++    const int s0 = MACL_VC_S0, s1 = MACL_VC_S1, s2 = MACL_VC_S2;
++
++    x_pshufd(c, s0, xa, 0xb1);                  /* T = [b,a,d,c] */
++    x_pshufd(c, s1, xe, 0xb1);                  /* U = [f,e,h,g] */
++    x_vex_rr(c, 1, 1, 0, 0, 0x6d, s2, s1, s0);  /* s2 = (C,D,G,H) = vpunpckhqdq(U, T) */
++    x_vex_rr(c, 1, 1, 0, 0, 0x6c, s1, s1, s0);  /* s1 = (A,B,E,F) = vpunpcklqdq(U, T) */
++    x_vex_rr(c, 1, 1, 0, 0, 0x6f, s0, 0, 0);    /* s0 = xmm0 (saved) */
++    x_vex_rr(c, 1, 1, 0, 0, 0x6f, 0, 0, xw);    /* xmm0 = W+K dwords */
++    x_sha256rnds2(c, s2, s1);                   /* s2 = r1 = (A,B,E,F) after 2 rounds */
+     x_pshufd(c, 0, 0, 0x0e);                    /* [w2,w3,w0,w0] */
+-    x_sha256rnds2(c, 2, 3);                     /* xmm2 = r2: dst was old (A,B,E,F) = new (C,D,G,H) */
+-    x_pshufd(c, 2, 2, 0x1b);                    /* X = [A4,B4,E4,F4] */
+-    x_pshufd(c, 3, 3, 0x1b);                    /* Y = [C4,D4,G4,H4] */
++    x_sha256rnds2(c, s1, s2);                   /* s1 = r2: dst was old (A,B,E,F) = new (C,D,G,H) */
++    x_vex_rr(c, 1, 1, 0, 0, 0x6f, 0, 0, s0);    /* restore xmm0 */
++    x_pshufd(c, s1, s1, 0x1b);                  /* X = [A4,B4,E4,F4] */
++    x_pshufd(c, s2, s2, 0x1b);                  /* Y = [C4,D4,G4,H4] */
+     if (out_efgh) {
+-        x_punpckhqdq(c, 2, 3);                  /* [E4,F4,G4,H4] = [e4,f4,g4,h4] */
++        x_vex_rr(c, 1, 1, 0, 0, 0x6d, s1, s1, s2); /* [E4,F4,G4,H4] = [e4,f4,g4,h4] */
+     } else {
+-        x_punpcklqdq(c, 2, 3);                  /* [A4,B4,C4,D4] = [a4,b4,c4,d4] */
++        x_vex_rr(c, 1, 1, 0, 0, 0x6c, s1, s1, s2); /* [A4,B4,C4,D4] = [a4,b4,c4,d4] */
+     }
+-    x_stqu(c, 2, HR_ENV, MOFF_V(rd));
+-    vec_clear_from(c, rd, 16);
++    x_vex_rr(c, 1, 1, 0, 0, 0x6f, xd, 0, s1);   /* xd = result */
++    macl_vc_put(c, rd, xd, true);
+ }
+ 
+ static bool trans_SHA256H(DisasContext *s, arg_SHA256H *a)
+-- 
+2.56.1
+

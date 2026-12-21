@@ -1,0 +1,537 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:43:31 +0000
+Subject: [PATCH 208/225] tcg: vCPU-owned ARM generic timers (timed park, host
+ timer while running)
+
+With MTTCG, every guest generic-timer expiry woke the main loop (eventfd
+notify on timer_mod, ppoll timeout), ran the callback there under the BQL,
+and then kicked the target vCPU across threads. macOS on vmapple does this
+~30k times a second while its vCPUs sit in WFI, with ~87k timer mods/s.
+
+Under QEMU_MACL=1 with the private park loop (not icount, not replay), the
+ARM generic timers go on a per-vCPU timer list group that the vCPU thread
+services itself:
+- parked, it sleeps on its own condition with a CLOCK_MONOTONIC timed wait
+  until the next local deadline and runs expired timers (taking the BQL);
+- running, a per-thread POSIX timer (SIGEV_THREAD_ID) raises exit_request
+  at the deadline; it is armed lazily before cpu_exec and disarmed on park;
+- a timer moved earlier by the vCPU itself requests a loop exit so it re-arms;
+  from any other thread it kicks the vCPU;
+- host timers and parked sleeps are capped at 10 s, so far-off deadlines
+  near INT64_MAX are rechecked rather than overflowed.
+
+QEMU_LOCAL_TIMERS=0 keeps the timers on the main loop. WAKESTAT adds
+local_run / local_arm / local_sig per vCPU.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+
+A running vCPU is preempted for its timers at most once per
+QEMU_LOCAL_TIMER_GAP_US (default 250 us) after the last local timer run:
+a guest timer period shorter than the emulated handler (the system
+difftest's 3000-tick vtimer) otherwise keeps it in timer interrupts
+without progress. Parked vCPUs keep exact timed waits.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/tcg-accel-ops-mttcg.c   |   6 +
+ include/system/cpu-local-timers.h |  26 +++
+ include/system/wakestat.h         |   3 +
+ system/cpus.c                     | 275 +++++++++++++++++++++++++++++-
+ target/arm/cpu.c                  |  18 +-
+ util/qemu-timer.c                 |  11 +-
+ 6 files changed, 328 insertions(+), 11 deletions(-)
+ create mode 100644 include/system/cpu-local-timers.h
+
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index a279106..4d095de 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -37,6 +37,7 @@
+ #include "tcg-accel-ops.h"
+ #include "system/wakestat.h"
+ #include "system/cpus.h"
++#include "system/cpu-local-timers.h"
+ #include "tcg-accel-ops-mttcg.h"
+ 
+ typedef struct MttcgForceRcuNotifier {
+@@ -137,6 +138,7 @@ static void *mttcg_cpu_thread_fn(void *arg)
+         return NULL;
+     }
+ 
++    cpu_local_timers_thread_init(cpu);
+     bql_unlock();
+     for (;;) {
+         WakeStatCPU *ws = wake_stat_for_idx(cpu->cpu_index);
+@@ -171,10 +173,14 @@ static void *mttcg_cpu_thread_fn(void *arg)
+             break;
+         }
+ 
++        if (cpu_local_timers_service(cpu, false)) {
++            continue;
++        }
+         if (mttcg_cpu_should_park(cpu)) {
+             mttcg_cpu_wake_park(cpu);
+             continue;
+         }
++        cpu_local_timers_service(cpu, true);
+ 
+         if (unlikely(wake_stat_on)) {
+             qatomic_inc(&ws->execs);
+diff --git a/include/system/cpu-local-timers.h b/include/system/cpu-local-timers.h
+new file mode 100644
+index 0000000..2d61aa2
+--- /dev/null
++++ b/include/system/cpu-local-timers.h
+@@ -0,0 +1,26 @@
++/*
++ * vCPU-local guest timers for the MTTCG private park loop.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef SYSTEM_CPU_LOCAL_TIMERS_H
++#define SYSTEM_CPU_LOCAL_TIMERS_H
++
++#include "qemu/timer.h"
++
++/*
++ * Timer list group whose timers the vCPU thread runs itself (or NULL to use
++ * the main loop's).  Call while realizing the CPU, before its thread starts.
++ */
++QEMUTimerListGroup *cpu_local_timers(CPUState *cpu);
++
++/* vCPU thread: set up the host timer that preempts a running vCPU. */
++void cpu_local_timers_thread_init(CPUState *cpu);
++/*
++ * vCPU thread, without the BQL: run expired local timers (taking the BQL)
++ * and arm the host timer for the next local deadline.  Returns true when it
++ * ran timers, so the caller re-evaluates whether to park.
++ */
++bool cpu_local_timers_service(CPUState *cpu, bool will_run);
++
++#endif
+diff --git a/include/system/wakestat.h b/include/system/wakestat.h
+index ae6caa2..d939368 100644
+--- a/include/system/wakestat.h
++++ b/include/system/wakestat.h
+@@ -29,6 +29,9 @@ typedef struct WakeStatCPU {
+     uint64_t nobql_items;
+     uint64_t intr_nobql;
+     uint64_t intr_bql;
++    uint64_t local_run;
++    uint64_t local_arm;
++    uint64_t local_sig;
+     uint64_t parked;
+ } WakeStatCPU;
+ 
+diff --git a/system/cpus.c b/system/cpus.c
+index 192c5e0..514858f 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -42,6 +42,7 @@
+ #include "hw/core/boards.h"
+ #include "hw/core/hw-error.h"
+ #include "system/wakestat.h"
++#include "system/cpu-local-timers.h"
+ #include "system/tcg.h"
+ #include "qemu/timer.h"
+ #include "trace.h"
+@@ -377,6 +378,22 @@ typedef struct CPUWakeState {
+     QemuMutex lock;
+     QemuCond cond;
+     bool parked;                 /* protected by lock */
++    /*
++     * vCPU-local guest timers (the ARM generic timers): the vCPU thread runs
++     * them itself, sleeping until the next one when parked and preempted by
++     * a host timer signal when running, so a guest timer interrupt costs no
++     * main loop wakeup and no cross-thread wake of the vCPU.
++     */
++    CPUState *cpu;
++    QEMUTimerListGroup tlg;
++    bool tlg_on;
++    bool in_service;             /* vCPU thread only */
++#ifdef CONFIG_LINUX
++    timer_t htimer;
++    bool htimer_ok;
++    int64_t armed;               /* host CLOCK_MONOTONIC ns, INT64_MAX: none */
++    int64_t last_run;            /* host ns when local timers last ran */
++#endif
+ } CPUWakeState;
+ 
+ static inline CPUWakeState *cpu_wake_state(CPUState *cpu)
+@@ -403,6 +420,232 @@ bool cpu_wake_ready(CPUState *cpu)
+     return cpu->wake != NULL;
+ }
+ 
++#if defined(CONFIG_LINUX) && defined(CONFIG_PTHREAD_CONDATTR_SETCLOCK)
++#define CPU_LOCAL_TIMERS 1
++#define CPU_LOCAL_TIMER_SIG (SIGRTMIN + 7)
++/*
++ * A disabled or rolled-over generic timer sits near INT64_MAX.  Host timers
++ * and parked sleeps are capped at this horizon; the vCPU then rechecks.
++ */
++#define CPU_LOCAL_TIMER_HORIZON (10 * NANOSECONDS_PER_SECOND)
++
++/*
++ * A running vCPU is preempted for its timers at most once per this gap
++ * (QEMU_LOCAL_TIMER_GAP_US, default 250).  Without it a guest timer period
++ * shorter than the emulated handler (the difftest's 3000-tick vtimer) keeps
++ * the vCPU in timer interrupts forever; the main loop path rate-limited the
++ * same way, only by its own wakeup latency.
++ */
++static int64_t cpu_local_timer_gap(void)
++{
++    static int64_t gap = -1;
++
++    if (unlikely(gap < 0)) {
++        const char *e = getenv("QEMU_LOCAL_TIMER_GAP_US");
++
++        gap = (e && *e ? atoll(e) : 250) * SCALE_US;
++    }
++    return gap;
++}
++
++static bool cpu_local_timers_enabled(void)
++{
++    static int on = -1;
++
++    if (unlikely(on < 0)) {
++        const char *m = getenv("QEMU_MACL");
++        const char *e = getenv("QEMU_LOCAL_TIMERS");
++
++        on = m && *m == '1' && !(e && *e == '0') &&
++             tcg_enabled() && qemu_tcg_mttcg_enabled() && !cpu_wake_legacy() &&
++             qemu_clock_use_for_deadline(QEMU_CLOCK_VIRTUAL) &&
++             replay_mode == REPLAY_MODE_NONE;
++    }
++    return on;
++}
++
++/* A guest timer moved earlier: make the vCPU recompute its deadline. */
++static void cpu_local_timers_notify(void *opaque, QEMUClockType type)
++{
++    CPUWakeState *s = opaque;
++    CPUState *cpu = s->cpu;
++
++    if (current_cpu == cpu) {
++        if (!s->in_service) {
++            /* Leave cpu_exec so the loop re-arms the host timer. */
++            qatomic_store_release(&cpu->exit_request, true);
++            qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
++        }
++        return;
++    }
++    if (qatomic_read(&cpu->created)) {
++        qemu_cpu_kick(cpu);
++    }
++}
++
++QEMUTimerListGroup *cpu_local_timers(CPUState *cpu)
++{
++    CPUWakeState *s;
++
++    if (!cpu_local_timers_enabled()) {
++        return NULL;
++    }
++    cpu_wake_init(cpu);
++    s = cpu->wake;
++    if (!s->tlg_on) {
++        s->cpu = cpu;
++        timerlistgroup_init(&s->tlg, cpu_local_timers_notify, s);
++        s->tlg_on = true;
++    }
++    return &s->tlg;
++}
++
++static void cpu_local_timer_sig(int sig, siginfo_t *si, void *uc)
++{
++    CPUState *cpu = si->si_value.sival_ptr;
++    CPUWakeState *s;
++
++    if (si->si_code != SI_TIMER || !cpu) {
++        return;
++    }
++    s = cpu->wake;
++    qatomic_set(&s->armed, INT64_MAX);
++    qatomic_store_release(&cpu->exit_request, true);
++    qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
++    if (unlikely(wake_stat_on)) {
++        qatomic_inc(&wake_stat_for_idx(cpu->cpu_index)->local_sig);
++    }
++}
++
++void cpu_local_timers_thread_init(CPUState *cpu)
++{
++    static gsize sig_once;
++    CPUWakeState *s = cpu->wake;
++    struct sigevent sev = { 0 };
++    sigset_t set;
++
++    if (!s || !s->tlg_on) {
++        return;
++    }
++    if (g_once_init_enter(&sig_once)) {
++        struct sigaction sa = { 0 };
++
++        sa.sa_sigaction = cpu_local_timer_sig;
++        sa.sa_flags = SA_SIGINFO | SA_RESTART;
++        sigemptyset(&sa.sa_mask);
++        sigaction(CPU_LOCAL_TIMER_SIG, &sa, NULL);
++        g_once_init_leave(&sig_once, 1);
++    }
++    sev.sigev_notify = SIGEV_THREAD_ID;
++    sev.sigev_signo = CPU_LOCAL_TIMER_SIG;
++    sev.sigev_value.sival_ptr = cpu;
++    sev._sigev_un._tid = qemu_get_thread_id();
++    s->armed = INT64_MAX;
++    if (timer_create(CLOCK_MONOTONIC, &sev, &s->htimer) == 0) {
++        s->htimer_ok = true;
++    } else {
++        error_report("vCPU local timers: timer_create failed: %s",
++                     strerror(errno));
++        exit(1);
++    }
++    sigemptyset(&set);
++    sigaddset(&set, CPU_LOCAL_TIMER_SIG);
++    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
++}
++
++static int64_t cpu_local_deadline(CPUWakeState *s)
++{
++    return timerlist_deadline_ns(s->tlg.tl[QEMU_CLOCK_VIRTUAL]);
++}
++
++bool cpu_local_timers_service(CPUState *cpu, bool will_run)
++{
++    CPUWakeState *s = cpu->wake;
++    int64_t dl;
++
++    if (!s || !s->htimer_ok) {
++        return false;
++    }
++    dl = cpu_local_deadline(s);
++    if (dl == 0) {
++        s->in_service = true;
++        bql_lock();
++        timerlist_run_timers(s->tlg.tl[QEMU_CLOCK_VIRTUAL]);
++        bql_unlock();
++        s->in_service = false;
++        s->last_run = get_clock();
++        if (unlikely(wake_stat_on)) {
++            qatomic_inc(&wake_stat_for_idx(cpu->cpu_index)->local_run);
++        }
++        return true;
++    }
++    if (will_run && dl > 0) {
++        int64_t abs = MAX(get_clock() + MIN(dl, CPU_LOCAL_TIMER_HORIZON),
++                          s->last_run + cpu_local_timer_gap());
++
++        if (abs < qatomic_read(&s->armed)) {
++            struct itimerspec its = {
++                .it_value.tv_sec = abs / NANOSECONDS_PER_SECOND,
++                .it_value.tv_nsec = abs % NANOSECONDS_PER_SECOND,
++            };
++
++            qatomic_set(&s->armed, abs);
++            timer_settime(s->htimer, TIMER_ABSTIME, &its, NULL);
++            if (unlikely(wake_stat_on)) {
++                qatomic_inc(&wake_stat_for_idx(cpu->cpu_index)->local_arm);
++            }
++        }
++    }
++    return false;
++}
++
++/*
++ * Parking: the timed wait takes over from the host timer, so disarm it
++ * rather than take a signal for a deadline the wait already covers.
++ */
++static void cpu_local_timers_disarm(CPUWakeState *s)
++{
++    static const struct itimerspec zero;
++
++    if (s->htimer_ok && qatomic_read(&s->armed) != INT64_MAX) {
++        qatomic_set(&s->armed, INT64_MAX);
++        timer_settime(s->htimer, 0, &zero, NULL);
++    }
++}
++
++/* Parked: the relative deadline to sleep until, -1 for none, 0 if due. */
++static int64_t cpu_local_park_deadline(CPUWakeState *s)
++{
++    if (!s->htimer_ok) {
++        return -1;
++    }
++    return cpu_local_deadline(s);
++}
++#else
++QEMUTimerListGroup *cpu_local_timers(CPUState *cpu)
++{
++    return NULL;
++}
++
++void cpu_local_timers_thread_init(CPUState *cpu)
++{
++}
++
++bool cpu_local_timers_service(CPUState *cpu, bool will_run)
++{
++    return false;
++}
++
++static int64_t cpu_local_park_deadline(CPUWakeState *s)
++{
++    return -1;
++}
++
++static void cpu_local_timers_disarm(CPUWakeState *s)
++{
++}
++#endif
++
+ /* Measurement/debug knob: QEMU_MTTCG_LEGACY=1 runs the old BQL park loop. */
+ bool cpu_wake_legacy(void)
+ {
+@@ -460,6 +703,8 @@ void mttcg_cpu_wake_park(CPUState *cpu)
+     CPUWakeState *s = cpu_wake_state(cpu);
+     WakeStatCPU *ws = wake_stat_for_idx(cpu->cpu_index);
+     bool slept = false;
++    bool timed_out = false;
++    int64_t dl;
+ 
+     assert(s);
+     for (;;) {
+@@ -469,6 +714,7 @@ void mttcg_cpu_wake_park(CPUState *cpu)
+         if (!slept) {
+             slept = true;
+             qemu_plugin_vcpu_idle_cb(cpu);
++            cpu_local_timers_disarm(s);
+         }
+         qemu_mutex_lock(&s->lock);
+         s->parked = true;
+@@ -477,17 +723,44 @@ void mttcg_cpu_wake_park(CPUState *cpu)
+             qemu_mutex_unlock(&s->lock);
+             break;
+         }
++        dl = cpu_local_park_deadline(s);
++        if (dl == 0) {
++            s->parked = false;
++            qemu_mutex_unlock(&s->lock);
++            break;
++        }
+         if (unlikely(wake_stat_on)) {
+             qatomic_inc(&ws->wait_enter);
+             qatomic_set(&ws->parked, 1);
+         }
+-        qemu_cond_wait(&s->cond, &s->lock);
++        if (dl > 0) {
++            struct timespec ts;
++
++            if (dl > CPU_LOCAL_TIMER_HORIZON) {
++                dl = CPU_LOCAL_TIMER_HORIZON;
++            }
++            int64_t abs;
++
++            clock_gettime(CLOCK_MONOTONIC, &ts);
++            abs = ts.tv_sec * NANOSECONDS_PER_SECOND + ts.tv_nsec + dl;
++            ts.tv_sec = abs / NANOSECONDS_PER_SECOND;
++            ts.tv_nsec = abs % NANOSECONDS_PER_SECOND;
++            if (pthread_cond_timedwait(&s->cond.cond, &s->lock.lock, &ts) ==
++                ETIMEDOUT) {
++                timed_out = true;
++            }
++        } else {
++            qemu_cond_wait(&s->cond, &s->lock);
++        }
+         if (unlikely(wake_stat_on)) {
+             qatomic_set(&ws->parked, 0);
+             qatomic_inc(&ws->wait_wake);
+         }
+         s->parked = false;
+         qemu_mutex_unlock(&s->lock);
++        if (timed_out) {
++            break;
++        }
+     }
+     if (slept) {
+         qemu_plugin_vcpu_resume_cb(cpu);
+diff --git a/target/arm/cpu.c b/target/arm/cpu.c
+index bec210e..f10d955 100644
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -19,6 +19,9 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#ifndef CONFIG_USER_ONLY
++#include "system/cpu-local-timers.h"
++#endif
+ #include "exec/translation-block.h"
+ #include "qemu/qemu-print.h"
+ #include "qemu/timer.h"
+@@ -1969,20 +1972,21 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
+ #ifndef CONFIG_USER_ONLY
+     {
+         uint64_t scale = gt_cntfrq_period_ns(cpu);
++        QEMUTimerListGroup *gt_tlg = cpu_local_timers(CPU(cpu));
+ 
+-        cpu->gt_timer[GTIMER_PHYS] = timer_new(QEMU_CLOCK_VIRTUAL, scale,
++        cpu->gt_timer[GTIMER_PHYS] = timer_new_full(gt_tlg, QEMU_CLOCK_VIRTUAL, scale, 0,
+                                                arm_gt_ptimer_cb, cpu);
+-        cpu->gt_timer[GTIMER_VIRT] = timer_new(QEMU_CLOCK_VIRTUAL, scale,
++        cpu->gt_timer[GTIMER_VIRT] = timer_new_full(gt_tlg, QEMU_CLOCK_VIRTUAL, scale, 0,
+                                                arm_gt_vtimer_cb, cpu);
+-        cpu->gt_timer[GTIMER_HYP] = timer_new(QEMU_CLOCK_VIRTUAL, scale,
++        cpu->gt_timer[GTIMER_HYP] = timer_new_full(gt_tlg, QEMU_CLOCK_VIRTUAL, scale, 0,
+                                               arm_gt_htimer_cb, cpu);
+-        cpu->gt_timer[GTIMER_SEC] = timer_new(QEMU_CLOCK_VIRTUAL, scale,
++        cpu->gt_timer[GTIMER_SEC] = timer_new_full(gt_tlg, QEMU_CLOCK_VIRTUAL, scale, 0,
+                                               arm_gt_stimer_cb, cpu);
+-        cpu->gt_timer[GTIMER_HYPVIRT] = timer_new(QEMU_CLOCK_VIRTUAL, scale,
++        cpu->gt_timer[GTIMER_HYPVIRT] = timer_new_full(gt_tlg, QEMU_CLOCK_VIRTUAL, scale, 0,
+                                                   arm_gt_hvtimer_cb, cpu);
+-        cpu->gt_timer[GTIMER_S_EL2_PHYS] = timer_new(QEMU_CLOCK_VIRTUAL, scale,
++        cpu->gt_timer[GTIMER_S_EL2_PHYS] = timer_new_full(gt_tlg, QEMU_CLOCK_VIRTUAL, scale, 0,
+                                                      arm_gt_sel2timer_cb, cpu);
+-        cpu->gt_timer[GTIMER_S_EL2_VIRT] = timer_new(QEMU_CLOCK_VIRTUAL, scale,
++        cpu->gt_timer[GTIMER_S_EL2_VIRT] = timer_new_full(gt_tlg, QEMU_CLOCK_VIRTUAL, scale, 0,
+                                                      arm_gt_sel2vtimer_cb, cpu);
+     }
+ #endif
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 0c6ae75..4028954 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -813,13 +813,15 @@ void wake_stat_maybe_print(bool force)
+         WakeStatCPU *n = &wake_stat_cpu[i];
+         WakeStatCPU *o = &wake_stat_prev_cpu[i];
+         if (n->execs == o->execs && n->kick_total == o->kick_total &&
+-            n->irq_kick == o->irq_kick && n->wait_enter == o->wait_enter) {
++            n->irq_kick == o->irq_kick && n->wait_enter == o->wait_enter &&
++            n->local_run == o->local_run) {
+             continue;
+         }
+         fprintf(stderr,
+                 "WAKESTAT cpu%d: exec=%llu ex_int=%llu ex_other=%llu bql=%llu "
+                 "kick=%llu(parked=%llu awake=%llu) irq=%llu(skip=%llu halted=%llu running=%llu) "
+-                "wait=%llu wake=%llu slow_stop=%llu slow_work=%llu nobql=%llu intr_nobql=%llu intr_bql=%llu\n",
++                "wait=%llu wake=%llu slow_stop=%llu slow_work=%llu nobql=%llu intr_nobql=%llu intr_bql=%llu "
++                "local_run=%llu local_arm=%llu local_sig=%llu\n",
+                 i,
+                 (unsigned long long)WS_DELTA(n->execs, o->execs),
+                 (unsigned long long)WS_DELTA(n->ex_interrupt, o->ex_interrupt),
+@@ -838,7 +840,10 @@ void wake_stat_maybe_print(bool force)
+                 (unsigned long long)WS_DELTA(n->slow_work, o->slow_work),
+                 (unsigned long long)WS_DELTA(n->nobql_items, o->nobql_items),
+                 (unsigned long long)WS_DELTA(n->intr_nobql, o->intr_nobql),
+-                (unsigned long long)WS_DELTA(n->intr_bql, o->intr_bql));
++                (unsigned long long)WS_DELTA(n->intr_bql, o->intr_bql),
++                (unsigned long long)WS_DELTA(n->local_run, o->local_run),
++                (unsigned long long)WS_DELTA(n->local_arm, o->local_arm),
++                (unsigned long long)WS_DELTA(n->local_sig, o->local_sig));
+     }
+     wake_stat_prev = cur;
+     memcpy(wake_stat_prev_cpu, wake_stat_cpu, sizeof(wake_stat_prev_cpu));
+-- 
+2.56.1
+

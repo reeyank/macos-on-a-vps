@@ -1,0 +1,997 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:03:56 +0000
+Subject: [PATCH 194/225] macl tier2: plan register allocation over virtual
+ register ids across traces
+
+Guest registers are virtual registers 16..47 in a per-trace def/use stream: every
+macl_rx/wx/rwx request, every helper-call boundary (macl_slow_end, full and lite) and
+every observation point (an instruction that can exit, fault or read env, and
+macl_slow_begin) is recorded while a looped trace (QEMU_MACL_T2_RA=2: also straight
+traces that reloaded an evicted value) is translated.  The trace is then translated
+again with the stream as a plan (macl-t2-alloc.c):
+
+- reg_alloc picks the callee-saved homes for vregs read after the next helper call,
+  and evicts the vreg read furthest in the future or dead (Belady), clean first;
+- an evicted dirty vreg whose next event is a full definition with no observation
+  point before it is not stored (dead store);
+- a looped trace gets a planned loop head: the vregs the first pass held in host
+  registers at its back-edge and reads before redefining are loaded once at entry
+  and the back-edge moves them back into place (lc_reconcile) instead of storing and
+  reloading them every iteration; carried vregs the loop never defines stay clean,
+  and a trace with an inline backward side exit keeps its whole head clean.  This
+  replaces the fixed x4,x5 TFS for planned traces.
+
+The plan only chooses hosts and victims; all cache rules (instruction pins, core
+pins, slow_begin/lite spills, side-exit snapshots, flags) stay in macl-core.c.  The
+replay is checked request by request and falls back to LRU on any difference.
+QEMU_MACL_T2_RA=0 disables it, QEMU_MACL_T2_HEAD=0 keeps TFS heads.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c     | 117 ++++++--
+ target/arm/tcg/macl/macl-t2-alloc.c | 430 ++++++++++++++++++++++++++++
+ target/arm/tcg/macl/macl-trace.c    | 140 +++++++--
+ target/arm/tcg/macl/macl-trace.h    |  21 ++
+ target/arm/tcg/macl/meson.build     |   1 +
+ 5 files changed, 676 insertions(+), 33 deletions(-)
+ create mode 100644 target/arm/tcg/macl/macl-t2-alloc.c
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 483d38b..326e7e9 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -63,11 +63,67 @@ static void pin_init(void)
+ 
+ /* ------------------------------------------------------------------ regs */
+ 
++/*
++ * Tier 2 (macl-t2-alloc.c): choose with the trace's def/use plan.  A free host comes from the
++ * callee-saved homes when g is read after the next helper call, else from the caller-saved
++ * ones; a victim is the furthest-read (or dead) vreg, clean before dirty, then LRU.
++ */
++static int reg_pick_planned(MaclCtx *c, int g)
++{
++    MaclRegState *s = &c->st;
++    bool callee = macl_t2a_across_call(g);
++    int i, h, best = -1, bd = -1;
++    bool bclean = false;
++
++    for (i = 0; i < ARRAY_SIZE(alloc_order); i++) {
++        h = alloc_order[i];
++        if (s->h2g[h] < 0) {
++            bool hc = !(CALLER_SAVED & (1 << h));
++            if (hc == callee) {
++                return h;
++            }
++            if (best < 0) {
++                best = h;
++            }
++        }
++    }
++    if (best >= 0) {
++        return best;
++    }
++    for (i = 0; i < ARRAY_SIZE(alloc_order); i++) {
++        int og, d;
++        bool clean;
++
++        h = alloc_order[i];
++        if (c->pinned & (1 << h)) {
++            continue;
++        }
++        og = s->h2g[h];
++        d = macl_t2a_next_read(og);
++        clean = !(s->dirty & (1u << og));
++        if (best < 0 || d > bd || (d == bd && clean && !bclean) ||
++            (d == bd && clean == bclean && s->stamp[h] < s->stamp[best])) {
++            best = h;
++            bd = d;
++            bclean = clean;
++        }
++    }
++    return best;
++}
++
+ static int reg_alloc(MaclCtx *c, int g)
+ {
+     MaclRegState *s = &c->st;
+     int i, h, victim = -1;
+ 
++    if (macl_t2a_planning()) {
++        h = reg_pick_planned(c, g);
++        g_assert(h >= 0);
++        if (s->h2g[h] < 0) {
++            goto got;
++        }
++        goto evict;
++    }
+     for (i = 0; i < ARRAY_SIZE(alloc_order); i++) {
+         h = alloc_order[i];
+         if (s->h2g[h] < 0) {
+@@ -79,13 +135,15 @@ static int reg_alloc(MaclCtx *c, int g)
+     }
+     h = victim;
+     g_assert(h >= 0);
++evict:
+     {
+         int og = s->h2g[h];
+-        if (s->dirty & (1u << og)) {
++        if ((s->dirty & (1u << og)) && !(macl_t2a_planning() && macl_t2a_dead_store(og))) {
+             x_st(c, 1, h, HR_ENV, MOFF_X(og));
+-            s->dirty &= ~(1u << og);
+         }
++        s->dirty &= ~(1u << og);
+         s->g2h[og] = -1;
++        macl_t2a_evicted(og);
+     }
+ got:
+     s->h2g[h] = g;
+@@ -100,31 +158,38 @@ static int reg_touch(MaclCtx *c, int h)
+     return h;
+ }
+ 
+-int macl_rx(MaclCtx *c, int g)
++/* kind: 1 use, 2 def, 3 use+def (the tier-2 vreg event, see macl-t2-alloc.c) */
++static int reg_get(MaclCtx *c, int g, int kind)
+ {
+     int h = c->st.g2h[g];
+-    if (h < 0) {
++    bool miss = h < 0;
++
++    if (miss) {
+         h = reg_alloc(c, g);
+-        x_ld(c, 1, h, HR_ENV, MOFF_X(g));
++        if (kind & 1) {
++            x_ld(c, 1, h, HR_ENV, MOFF_X(g));
++        }
++    }
++    macl_t2a_acc(g, kind, miss);
++    if (kind & 2) {
++        c->st.dirty |= 1u << g;
+     }
+     return reg_touch(c, h);
+ }
+ 
++int macl_rx(MaclCtx *c, int g)
++{
++    return reg_get(c, g, 1);
++}
++
+ int macl_wx(MaclCtx *c, int g)
+ {
+-    int h = c->st.g2h[g];
+-    if (h < 0) {
+-        h = reg_alloc(c, g);
+-    }
+-    c->st.dirty |= 1u << g;
+-    return reg_touch(c, h);
++    return reg_get(c, g, 2);
+ }
+ 
+ int macl_rwx(MaclCtx *c, int g)
+ {
+-    int h = macl_rx(c, g);
+-    c->st.dirty |= 1u << g;
+-    return h;
++    return reg_get(c, g, 3);
+ }
+ 
+ static void regs_store_mask(MaclCtx *c, uint32_t mask)
+@@ -310,6 +375,7 @@ done:
+ 
+ void macl_slow_begin(MaclCtx *c)
+ {
++    macl_t2a_observe();
+     flags_materialize(c);
+     c->st.fl_state = MFL_ENV;
+     regs_store_dirty(c);
+@@ -318,6 +384,8 @@ void macl_slow_begin(MaclCtx *c)
+ void macl_slow_end(MaclCtx *c, int keep_hr)
+ {
+     MaclRegState *s = &c->st;
++
++    macl_t2a_call();
+     for (int h = 0; h < 16; h++) {
+         if ((CALLER_SAVED & (1 << h)) && s->h2g[h] >= 0 && h != keep_hr) {
+             x_ld(c, 1, h, HR_ENV, MOFF_X(s->h2g[h]));
+@@ -715,7 +783,8 @@ static bool tr_insn(MaclCtx *c)
+ 
+ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc, int *max_insns)
+ {
+-    MaclCtx ctx, *c = &ctx;
++    MaclCtx ctx, c0, *c = &ctx;
++    bool retry = false;
+     DisasContext *dc = &c->dc;
+     uint32_t cflags = tb_cflags(tb);
+     uint8_t *highwater = tcg_ctx->code_gen_highwater;
+@@ -780,15 +849,19 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+     }
+     c->st.dirty = pin_gmask;    /* entered hot: env is stale for every pinned register */
+ 
+-    tb->jmp_reset_offset[0] = TB_JMP_OFFSET_INVALID;
+-    tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
+     tcg_ctx->gen_insn_data = tcg_malloc(sizeof(uint64_t) * n_total * INSN_START_WORDS);
+     tcg_ctx->data_gen_ptr = NULL;
++    c0 = *c;
++again:
++    tb->jmp_reset_offset[0] = TB_JMP_OFFSET_INVALID;
++    tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
++    live_done = 0;
+ 
+     if (c->p + 256 > highwater) {
+         return -1;
+     }
+     macl_rec_begin(c);
++    macl_t2a_begin(c, retry);
+     /* cold entry: pinned registers from env; then the hot entry */
+     for (int i = 0; i < n_pin; i++) {
+         x_ld(c, 1, pin_h[i], HR_ENV, MOFF_X(pin_g[i]));
+@@ -843,12 +916,14 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+             c->syn = 0;
+             macl_rec_insn_begin(c);
+             macl_trace_insn_begin(c);
++            macl_t2a_insn_begin(c);
+             if (!tr_insn(c)) {
+                 c->st = save;
+                 c->p = p0;
+                 c->goto_used = goto0;
+                 c->ended = false;
+                 macl_rec_rollback(c);
++                macl_t2a_rollback();
+                 if (n == 0) {
+                     macl_stats_decline(c->insn);
+                     macl_rec_abort(c);
+@@ -904,6 +979,14 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+         macl_rec_abort(c);
+         return -1;
+     }
++    if (macl_t2a_end(c)) {
++        /* tier 2: the trace hit register pressure; translate it again with its vreg plan */
++        macl_rec_abort(c);
++        macl_trace_uncount();
++        *c = c0;
++        retry = true;
++        goto again;
++    }
+     if (getenv("QEMU_MACL_DEBUG")) {
+         fprintf(stderr, "macl tb pc=%" PRIx64 " n=%d:", (uint64_t)pc, n);
+         for (int i = 0; i < n; i++) {
+diff --git a/target/arm/tcg/macl/macl-t2-alloc.c b/target/arm/tcg/macl/macl-t2-alloc.c
+new file mode 100644
+index 0000000..af2916e
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-t2-alloc.c
+@@ -0,0 +1,430 @@
++/*
++ * MACL tier 2: trace-wide register allocation over virtual register ids (QEMU_MACL_T2=1).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Guest registers are virtual registers 16..47 (X0..X30, SP), as in spec/05-tier2.md.  The
++ * trace body is translated once in record mode: every register cache request (macl_rx = use,
++ * macl_wx = def, macl_rwx = use+def) and every helper-call boundary (macl_slow_end, full and
++ * lite) appends one event to a def/use stream, and evictions are noted.  When that pass reloaded
++ * a value it had evicted earlier in the same trace (register pressure), the trace is translated
++ * again in replay mode with the stream as an allocation plan:
++ *
++ *  - a free host is taken from the callee-saved homes when the vreg is read after the next
++ *    helper call (no reload after the call), else from the caller-saved ones, keeping the
++ *    callee-saved homes for values that cross calls;
++ *  - the victim of an eviction is the host whose vreg is read furthest in the future (Belady),
++ *    a vreg whose next event is a full definition, or that has no further event, being dead;
++ *    clean before dirty on ties (no store), then least recently used.  Core pinned vregs are
++ *    read at the end of the trace (exits repair their homes) and, in a looped trace, again at
++ *    their first use in the next iteration.
++ *
++ * Every other rule stays with the tier-1 cache: pinning within an instruction, core pins, TFS
++ * precoloring, slow_begin/lite spills, side-exit snapshots and flags.  The plan only changes
++ * which host register is chosen, so the emitted guest semantics are the tier-1 ones.  Replay
++ * checks the stream event by event; on any difference (an emitter whose requests depend on
++ * cache residency) the rest of the trace falls back to LRU.
++ */
++#include "macl.h"
++#include "macl-trace.h"
++
++#define T2A_MAX_EV 8192
++#define T2A_VREG0  16
++
++enum { T2A_OFF, T2A_RECORD, T2A_PENDING, T2A_REPLAY };
++enum { EV_R = 1, EV_W = 2, EV_RW = 3, EV_CALL = 4, EV_OBS = 8 };
++
++typedef struct T2Ev {
++    uint8_t v;          /* vreg id 16..47, 0 for a helper-call boundary */
++    uint8_t kind;
++} T2Ev;
++
++typedef struct T2Alloc {
++    int mode;
++    bool bad;           /* record overflow or replay divergence: no plan from here on */
++    bool looped;        /* the recorded trace has a back-edge */
++    bool insn_obs;      /* the instruction being translated observes env */
++    bool inner_exit;    /* the recorded trace leaves backwards (into an inner loop) */
++    int nev, cur, regret, loads;
++    uint32_t evicted, keep, pins;
++    uint32_t written;   /* vregs the recorded pass defines anywhere */
++    int8_t be_g2h[32];  /* cache map at the first back-edge of the recorded pass */
++    int8_t head[32];    /* planned loop head: non-pin vreg -> host, -1 */
++    uint16_t pin_hmask;
++    int16_t last[32], first[32];
++    struct {
++        int nev, cur, regret, loads;
++        bool bad;
++        uint32_t evicted;
++        int16_t last[32];
++    } mark;
++    T2Ev ev[T2A_MAX_EV];
++    int16_t next[T2A_MAX_EV];       /* next event index of the same vreg, -1 */
++    int16_t next_call[T2A_MAX_EV + 1];
++    int16_t next_obs[T2A_MAX_EV + 1];
++} T2Alloc;
++
++static __thread T2Alloc *ta;
++static int ta_min_regret = -1;
++static uint64_t st_traces, st_replays, st_bad, st_loads_rec, st_loads_rep, st_dse;
++
++/* QEMU_MACL_T2_RA: 0 off, 1 (default) looped traces, 2 also straight traces under pressure */
++static bool t2a_enabled(void)
++{
++    if (ta_min_regret < 0) {
++        const char *e = getenv("QEMU_MACL_T2_RA");
++        ta_min_regret = e ? atoi(e) : 1;
++    }
++    return ta_min_regret > 0 && macl_trace_enabled();
++}
++
++void macl_t2a_begin(MaclCtx *c, bool retry)
++{
++    if (!t2a_enabled()) {
++        return;
++    }
++    if (!ta) {
++        ta = g_new0(T2Alloc, 1);
++    }
++    memset(ta->last, -1, sizeof(ta->last));
++    ta->cur = 0;
++    ta->loads = 0;
++    ta->bad = false;
++    if (retry && ta->mode == T2A_PENDING) {
++        ta->mode = T2A_REPLAY;
++        return;
++    }
++    ta->mode = T2A_RECORD;
++    ta->nev = 0;
++    ta->regret = 0;
++    ta->evicted = 0;
++    ta->keep = 0;
++    ta->pins = 0;
++    ta->pin_hmask = 0;
++    ta->looped = false;
++    ta->inner_exit = false;
++    for (int g = 0; g < 32; g++) {
++        if (c->st.g2h[g] >= 0) {
++            ta->pins |= 1u << g;        /* core pinned: its home is repaired at every exit */
++            ta->pin_hmask |= 1u << c->st.g2h[g];
++        }
++    }
++    ta->keep = ta->pins;
++}
++
++bool macl_t2a_planning(void)
++{
++    return ta && ta->mode == T2A_REPLAY && !ta->bad;
++}
++
++/*
++ * Instructions that may observe guest registers in env (an exit, a side exit, a memory access
++ * that can fault, a helper, HLE at a block head) get an observation event.  Only integer data
++ * processing routed to the int seam is known never to read env for a guest register except
++ * through macl_slow_begin, which records its own observation.
++ */
++static bool insn_observes(MaclCtx *c)
++{
++    uint32_t insn = c->insn, op0 = extract32(insn, 25, 4);
++
++    if (c->idx == 0) {
++        return true;
++    }
++    if ((op0 & 0xe) == 0x8) {
++        return false;
++    }
++    if ((op0 & 0x7) == 0x5) {
++        return (insn & 0xffff0000) == 0xdac10000 || (insn & 0xffe0fc00) == 0x9ac03000;
++    }
++    return true;
++}
++
++static void t2a_event(int v, int kind);
++static int t2a_next_ev(int g);
++
++void macl_t2a_insn_begin(MaclCtx *c)
++{
++    if (!ta || (ta->mode != T2A_RECORD && ta->mode != T2A_REPLAY)) {
++        return;
++    }
++    ta->mark.nev = ta->nev;
++    ta->mark.cur = ta->cur;
++    ta->mark.regret = ta->regret;
++    ta->mark.loads = ta->loads;
++    ta->mark.bad = ta->bad;
++    ta->mark.evicted = ta->evicted;
++    memcpy(ta->mark.last, ta->last, sizeof(ta->last));
++    ta->insn_obs = insn_observes(c);
++    if (ta->insn_obs) {
++        t2a_event(0, EV_OBS);
++    }
++}
++
++/* macl_slow_begin: env must be exact for every guest register from here */
++void macl_t2a_observe(void)
++{
++    if (ta && (ta->mode == T2A_RECORD || ta->mode == T2A_REPLAY)) {
++        t2a_event(0, EV_OBS);
++    }
++}
++
++/*
++ * Eviction of a dirty vreg whose next event is a full definition, with no observation event
++ * before it: the store is dead (nothing reads env for it before it is redefined).
++ */
++bool macl_t2a_dead_store(int g)
++{
++    int i = t2a_next_ev(g), o;
++
++    if (ta->insn_obs || i < 0 || ta->ev[i].kind != EV_W) {
++        return false;
++    }
++    o = ta->next_obs[ta->cur];
++    if (o >= 0 && o < i) {
++        return false;
++    }
++    qatomic_inc(&st_dse);
++    return true;
++}
++
++void macl_t2a_rollback(void)
++{
++    if (!ta || (ta->mode != T2A_RECORD && ta->mode != T2A_REPLAY)) {
++        return;
++    }
++    if (ta->mode == T2A_RECORD) {
++        ta->nev = ta->mark.nev;
++    }
++    ta->cur = ta->mark.cur;
++    ta->regret = ta->mark.regret;
++    ta->loads = ta->mark.loads;
++    ta->bad = ta->mark.bad;
++    ta->evicted = ta->mark.evicted;
++    memcpy(ta->last, ta->mark.last, sizeof(ta->last));
++}
++
++static void t2a_event(int v, int kind)
++{
++    if (ta->mode == T2A_RECORD) {
++        if (ta->nev >= T2A_MAX_EV) {
++            ta->bad = true;
++            return;
++        }
++        ta->ev[ta->nev].v = v;
++        ta->ev[ta->nev].kind = kind;
++        ta->nev++;
++    } else if (!ta->bad) {
++        if (ta->cur >= ta->nev || ta->ev[ta->cur].v != v || ta->ev[ta->cur].kind != kind) {
++            ta->bad = true;
++            return;
++        }
++        if (v) {
++            ta->last[v - T2A_VREG0] = ta->cur;
++        }
++        ta->cur++;
++    }
++}
++
++void macl_t2a_acc(int g, int kind, bool miss)
++{
++    if (!ta || (ta->mode != T2A_RECORD && ta->mode != T2A_REPLAY)) {
++        return;
++    }
++    if (miss && (kind & EV_R)) {
++        ta->loads++;
++        if (ta->mode == T2A_RECORD && (ta->evicted & (1u << g))) {
++            ta->regret++;
++        }
++    }
++    t2a_event(T2A_VREG0 + g, kind);
++}
++
++void macl_t2a_evicted(int g)
++{
++    if (ta && ta->mode == T2A_RECORD) {
++        ta->evicted |= 1u << g;
++    }
++}
++
++void macl_t2a_call(void)
++{
++    if (!ta || (ta->mode != T2A_RECORD && ta->mode != T2A_REPLAY)) {
++        return;
++    }
++    t2a_event(0, EV_CALL);
++}
++
++void macl_t2a_backedge(const MaclRegState *s, uint32_t keep)
++{
++    if (ta && ta->mode == T2A_RECORD && !ta->looped) {
++        ta->keep |= keep;
++        ta->looped = true;
++        memcpy(ta->be_g2h, s->g2h, sizeof(ta->be_g2h));
++    }
++}
++
++/*
++ * Planned loop head (replay of a looped trace): the vregs the recorded pass held in host
++ * registers at its back-edge and reads in the loop before redefining them (live-in), each in
++ * the host it had there, excluding the core pinned homes.  The trace loads them once at entry
++ * and the back-edge puts them back instead of storing and reloading them every iteration.
++ */
++/*
++ * An inline backward side exit usually leaves for an inner loop, so many entries of the trace
++ * leave it again before reaching the back-edge.  The planned head then keeps its carried vregs
++ * clean (the back-edge stores the ones it changed), so such exits store nothing.
++ */
++void macl_t2a_inner_exit(void)
++{
++    if (ta && ta->mode == T2A_RECORD) {
++        ta->inner_exit = true;
++    }
++}
++
++bool macl_t2a_head(int8_t head[32], uint32_t *written)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("QEMU_MACL_T2_HEAD");
++        on = !e || *e != '0';
++    }
++    if (!on || !macl_t2a_planning() || !ta->looped) {
++        return false;
++    }
++    memcpy(head, ta->head, sizeof(ta->head));
++    *written = ta->inner_exit ? 0 : ta->written;
++    return true;
++}
++
++/* the event index of vreg g's next request after the replay cursor, -1 */
++static int t2a_next_ev(int g)
++{
++    int l = ta->last[g];
++
++    return l >= 0 ? ta->next[l] : (ta->first[g] >= ta->cur ? ta->first[g] : -1);
++}
++
++/*
++ * Distance in events from the cursor to the next read of guest g, INT_MAX when its value is
++ * dead (next request is a full definition, or none).  Kept vregs (core pins, trace-fixed) are
++ * read at the end of the trace and, in a loop, at their first request of the next iteration.
++ */
++int macl_t2a_next_read(int g)
++{
++    int i = t2a_next_ev(g);
++    bool kept = ta->keep & (1u << g);
++
++    if (i >= 0 && (ta->ev[i].kind & EV_R)) {
++        return i - ta->cur;
++    }
++    if (i >= 0 && !kept) {
++        return INT_MAX;
++    }
++    if (kept) {
++        int f = ta->first[g];
++        return ta->nev - ta->cur + (ta->looped && f >= 0 ? f : 0);
++    }
++    return INT_MAX;
++}
++
++/* is guest g read after the next helper-call boundary (before being redefined)? */
++bool macl_t2a_across_call(int g)
++{
++    int k = ta->next_call[ta->cur];
++
++    if (k < 0) {
++        return false;
++    }
++    for (int j = k + 1; j < ta->nev; j++) {
++        if (ta->ev[j].v == T2A_VREG0 + g) {
++            return ta->ev[j].kind & EV_R;
++        }
++    }
++    return (ta->keep & (1u << g)) != 0;
++}
++
++static void t2a_build(void)
++{
++    int16_t last[32];
++    int nc = -1, no = -1;
++
++    memset(ta->head, -1, sizeof(ta->head));
++    ta->written = 0;
++
++    memset(last, -1, sizeof(last));
++    memset(ta->first, -1, sizeof(ta->first));
++    ta->next_call[ta->nev] = -1;
++    ta->next_obs[ta->nev] = -1;
++    for (int i = ta->nev - 1; i >= 0; i--) {
++        int v = ta->ev[i].v;
++
++        if (v) {
++            int g = v - T2A_VREG0;
++            if (ta->ev[i].kind & EV_W) {
++                ta->written |= 1u << g;
++            }
++            ta->next[i] = last[g];
++            last[g] = i;
++            ta->first[g] = i;
++        } else {
++            ta->next[i] = -1;
++            if (ta->ev[i].kind == EV_CALL) {
++                nc = i;
++            } else {
++                no = i;
++            }
++        }
++        ta->next_call[i] = nc;
++        ta->next_obs[i] = no;
++    }
++    if (ta->looped) {
++        for (int g = 0; g < 32; g++) {
++            int h = ta->be_g2h[g], f = ta->first[g];
++
++            if (h >= 0 && !(ta->pins & (1u << g)) && !(ta->pin_hmask & (1u << h)) &&
++                f >= 0 && (ta->ev[f].kind & EV_R)) {
++                ta->head[g] = h;
++                ta->keep |= 1u << g;
++            }
++        }
++    }
++}
++
++/* end of a translation pass: true asks the driver to translate the trace again with the plan */
++bool macl_t2a_end(MaclCtx *c)
++{
++    if (!ta) {
++        return false;
++    }
++    if (ta->mode == T2A_RECORD) {
++        ta->mode = T2A_OFF;
++        qatomic_inc(&st_traces);
++        if (!ta->bad && (ta->looped || (ta_min_regret > 1 && ta->regret > 0))) {
++            t2a_build();
++            qatomic_add(&st_loads_rec, ta->loads);
++            ta->mode = T2A_PENDING;
++            return true;
++        }
++        return false;
++    }
++    if (ta->mode == T2A_REPLAY) {
++        qatomic_inc(&st_replays);
++        qatomic_add(&st_loads_rep, ta->loads);
++        if (ta->bad) {
++            qatomic_inc(&st_bad);
++        }
++    }
++    ta->mode = T2A_OFF;
++    return false;
++}
++
++void macl_t2a_summary(void)
++{
++    if (!t2a_enabled()) {
++        return;
++    }
++    fprintf(stderr, "MACL-T2RA stats: traces=%" PRIu64 " replanned=%" PRIu64 " diverged=%" PRIu64
++            " static-reloads %" PRIu64 " -> %" PRIu64 " dead-stores %" PRIu64 "\n",
++            qatomic_read(&st_traces), qatomic_read(&st_replays), qatomic_read(&st_bad),
++            qatomic_read(&st_loads_rec), qatomic_read(&st_loads_rep), qatomic_read(&st_dse));
++}
+diff --git a/target/arm/tcg/macl/macl-trace.c b/target/arm/tcg/macl/macl-trace.c
+index 97d2a43..1626c5c 100644
+--- a/target/arm/tcg/macl/macl-trace.c
++++ b/target/arm/tcg/macl/macl-trace.c
+@@ -70,6 +70,12 @@ typedef struct MaclTrace {
+     uint8_t tfs_n;
+     int8_t tfs_g[TRACE_TFS_MAX], tfs_h[TRACE_TFS_MAX];
+ 
++    /* planned loop head (macl-t2-alloc.c replay): loop-carried vreg -> host, replaces TFS */
++    bool lc;
++    uint32_t lc_written;    /* only these carried vregs may be newer than env at the head */
++    int8_t lc_h[32];
++    int8_t pin_home[32];
++
+     TrStub stubs[TRACE_MAX_STUBS];
+     int nstubs;
+ 
+@@ -90,6 +96,19 @@ typedef struct MaclTrace {
+ 
+ static __thread MaclTrace tr;
+ static uint64_t st_tbs, st_traces, st_edges, st_back_edges, st_stubs, st_tfs;
++/* this thread's increments for the current translation, dropped when it is redone */
++static __thread uint32_t tr_cnt[6];
++#define TR_COUNT(i, v) (qatomic_inc(&(v)), tr_cnt[i]++)
++
++void macl_trace_uncount(void)
++{
++    uint64_t *v[6] = { &st_tbs, &st_traces, &st_edges, &st_back_edges, &st_stubs, &st_tfs };
++
++    for (int i = 0; i < 6; i++) {
++        qatomic_sub(v[i], tr_cnt[i]);
++        tr_cnt[i] = 0;
++    }
++}
+ 
+ bool macl_trace_enabled(void)
+ {
+@@ -290,6 +309,7 @@ static bool predict_loop(MaclCtx *c, uint64_t start, int max_insns, uint32_t *us
+ void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
+ {
+     memset(&tr, 0, sizeof(tr));
++    memset(tr_cnt, 0, sizeof(tr_cnt));
+     if (!macl_trace_enabled()) {
+         return;
+     }
+@@ -298,15 +318,17 @@ void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
+     tr.head = x_here(c);
+     tr.max_insns = max_insns;
+     tr.start = tr.end = c->pc_first;
+-    qatomic_inc(&st_tbs);
++    TR_COUNT(0, st_tbs);
+     tr.lo[0] = tr.hi[0] = c->pc_first;
+     tr.nruns = 1;
+     /* everything mapped before the first instruction is a core pinned home */
+     for (int g = 0; g < 32; g++) {
++        tr.pin_home[g] = c->st.g2h[g];
+         if (c->st.g2h[g] >= 0) {
+             tr.pin_gmask |= 1u << g;
+         }
+     }
++    tr.lc = tr.loop_ok && macl_t2a_head(tr.lc_h, &tr.lc_written);
+     tr.tfs_hmask = 0;
+     {
+         uint32_t used = 0, freq[32];
+@@ -318,7 +340,9 @@ void macl_trace_begin(MaclCtx *c, int max_insns, bool irq_check)
+             pin_min = e ? atoi(e) : 8;
+         }
+         if (tr.loop_ok && predict_loop(c, tr.start, MIN(max_insns, 256), &used, freq)) {
+-            tr.tfs_n = (uint8_t)tfs_build(c, tr.tfs_g, tr.tfs_h, used);
++            if (!tr.lc) {
++                tr.tfs_n = (uint8_t)tfs_build(c, tr.tfs_g, tr.tfs_h, used);
++            }
+             for (int g = 0; g < 32; g++) {
+                 if ((tr.pin_gmask & (1u << g)) && freq[g] >= (uint32_t)pin_min) {
+                     tr.pin_prot_hmask |= 1u << c->st.g2h[g];
+@@ -333,6 +357,22 @@ static void tfs_prologue(MaclCtx *c)
+ {
+     MaclRegState *s = &c->st;
+ 
++    if (tr.lc) {
++        for (int g = 0; g < 32; g++) {
++            int h = tr.lc_h[g];
++
++            if (h >= 0) {
++                g_assert(s->h2g[h] < 0 && s->g2h[g] < 0);
++                x_ld(c, 1, h, HR_ENV, MOFF_X(g));
++                s->g2h[g] = h;
++                s->h2g[h] = g;
++                s->dirty |= (1u << g) & tr.lc_written;
++                s->stamp[h] = ++s->clock;
++            }
++        }
++        return;
++    }
++
+     for (int i = 0; i < tr.tfs_n; i++) {
+         int g = tr.tfs_g[i], h = tr.tfs_h[i];
+ 
+@@ -344,7 +384,7 @@ static void tfs_prologue(MaclCtx *c)
+         tr.tfs_gmask |= 1u << g;
+     }
+     if (tr.tfs_n) {
+-        qatomic_inc(&st_tfs);
++        TR_COUNT(5, st_tfs);
+     }
+ }
+ 
+@@ -421,7 +461,7 @@ bool macl_trace_next(MaclCtx *c, uint64_t *next)
+         return false;
+     }
+     tr.have_next = false;
+-    qatomic_inc(&st_edges);
++    TR_COUNT(2, st_edges);
+     tr.lo[tr.nruns] = tr.hi[tr.nruns] = tr.next;
+     tr.nruns++;
+     *next = tr.next;
+@@ -493,10 +533,10 @@ void macl_trace_close(MaclCtx *c)
+     tr.side_pending = 0;
+     if (tr.on && !tr.closed) {
+         if (tr.nruns > 1 || tr.back_edge) {
+-            qatomic_inc(&st_traces);
++            TR_COUNT(1, st_traces);
+         }
+         if (tr.back_edge) {
+-            qatomic_inc(&st_back_edges);
++            TR_COUNT(3, st_back_edges);
+         }
+     }
+     if (tr.on && !tr.closed && !tr.emitting_stub) {
+@@ -537,7 +577,7 @@ void macl_trace_close(MaclCtx *c)
+                 emit_irq_exit(c);
+             }
+             c->ended = true;
+-            qatomic_inc(&st_stubs);
++            TR_COUNT(4, st_stubs);
+         }
+         tr.emitting_stub = false;
+     }
+@@ -553,6 +593,7 @@ void macl_trace_summary(void)
+             " loops=%" PRIu64 " stubs=%" PRIu64 " tfs=%" PRIu64 "\n",
+             qatomic_read(&st_tbs), qatomic_read(&st_traces), qatomic_read(&st_edges),
+             qatomic_read(&st_back_edges), qatomic_read(&st_stubs), qatomic_read(&st_tfs));
++    macl_t2a_summary();
+ }
+ 
+ uint32_t macl_trace_size(MaclCtx *c, uint32_t straight_size)
+@@ -596,6 +637,65 @@ static bool stub_room(MaclCtx *c)
+                (uintptr_t)tcg_ctx->code_gen_highwater;
+ }
+ 
++/*
++ * Back-edge of a trace with a planned loop head: put every loop-carried vreg (core pins in their
++ * homes, the plan's live-in set in its hosts) where the loop head expects it, store and release
++ * everything else.  Carried values stay dirty in their hosts, as at the head.
++ */
++static void lc_reconcile(MaclCtx *c)
++{
++    MaclRegState *s = &c->st;
++    int8_t want[32], owner[16];
++    uint32_t carried = 0;
++
++    memset(owner, -1, sizeof(owner));
++    for (int g = 0; g < 32; g++) {
++        want[g] = (tr.pin_gmask & (1u << g)) ? tr.pin_home[g] : tr.lc_h[g];
++        if (want[g] >= 0) {
++            owner[want[g]] = g;
++            carried |= 1u << g;
++        }
++    }
++    /* release what is not carried, and carried values squatting another's head host */
++    for (int g = 0; g < 32; g++) {
++        int h = s->g2h[g];
++
++        if (h < 0 || want[g] == h || (want[g] >= 0 && owner[h] < 0)) {
++            continue;
++        }
++        if (s->dirty & (1u << g)) {
++            x_st(c, 1, h, HR_ENV, MOFF_X(g));
++            s->dirty &= ~(1u << g);
++        }
++        s->g2h[g] = -1;
++        s->h2g[h] = -1;
++    }
++    /* every head host now holds its own vreg or nothing */
++    for (int g = 0; g < 32; g++) {
++        int th = want[g], h = s->g2h[g];
++
++        if (th < 0 || h == th) {
++            continue;
++        }
++        g_assert(s->h2g[th] < 0);
++        if (h >= 0) {
++            x_mov_rr(c, 1, th, h);
++            s->h2g[h] = -1;
++        } else {
++            x_ld(c, 1, th, HR_ENV, MOFF_X(g));
++        }
++        s->g2h[g] = th;
++        s->h2g[th] = g;
++    }
++    /* the head assumes env current for carried vregs the plan never defines */
++    for (int g = 0; g < 32; g++) {
++        if ((s->dirty & (1u << g)) && (carried & ~tr.pin_gmask & ~tr.lc_written & (1u << g))) {
++            x_st(c, 1, s->g2h[g], HR_ENV, MOFF_X(g));
++        }
++    }
++    s->dirty = carried & (tr.pin_gmask | tr.lc_written);
++}
++
+ static void emit_back_edge(MaclCtx *c)
+ {
+     MaclRegState *s = &c->st;
+@@ -645,18 +745,23 @@ static void emit_back_edge(MaclCtx *c)
+         c->ended = true;
+         return;
+     }
+-    /* Spill only the dirty registers the loop head does not expect to survive: keep the
+-     * pinned homes and the trace-fixed homes in their host registers. */
+-    for (int g = 0; g < 32; g++) {
+-        if (s->dirty & ~keep & (1u << g)) {
+-            int h = s->g2h[g];
+-            if (h >= 0) {
+-                x_st(c, 1, h, HR_ENV, MOFF_X(g));
++    macl_t2a_backedge(s, keep);
++    if (tr.lc) {
++        lc_reconcile(c);
++    } else {
++        /* Spill only the dirty registers the loop head does not expect to survive: keep the
++         * pinned homes and the trace-fixed homes in their host registers. */
++        for (int g = 0; g < 32; g++) {
++            if (s->dirty & ~keep & (1u << g)) {
++                int h = s->g2h[g];
++                if (h >= 0) {
++                    x_st(c, 1, h, HR_ENV, MOFF_X(g));
++                }
++                s->dirty &= ~(1u << g);
+             }
+-            s->dirty &= ~(1u << g);
+         }
++        macl_pin_repair(c);
+     }
+-    macl_pin_repair(c);
+ 
+     /*
+      * Statistics (QEMU_MACL_STATS only): the tier-1 entry counter counted the whole trace
+@@ -720,6 +825,9 @@ bool macl_trace_exit_goto(MaclCtx *c, uint64_t dest)
+             c->ended = true;
+             return true;
+         }
++        if (dest <= c->pc) {
++            macl_t2a_inner_exit();
++        }
+         /* inline side exit: the tier-1 exit follows on this direction only */
+         if (macl_stats_on && tr.nsfix < TRACE_MAX_STUBS) {
+             tr.sfix[tr.nsfix].off = stats_adjust(c, 0);
+diff --git a/target/arm/tcg/macl/macl-trace.h b/target/arm/tcg/macl/macl-trace.h
+index d658058..9233c16 100644
+--- a/target/arm/tcg/macl/macl-trace.h
++++ b/target/arm/tcg/macl/macl-trace.h
+@@ -33,6 +33,27 @@ bool macl_trace_next(MaclCtx *c, uint64_t *next);  /* insn ended the block: cont
+ void macl_trace_close(MaclCtx *c);                 /* no more edges are followed */
+ uint32_t macl_trace_size(MaclCtx *c, uint32_t straight_size);      /* guest bytes covered */
+ 
++void macl_trace_uncount(void);    /* the trace is translated again: drop its stats */
++
++/* trace-wide register allocation (macl-t2-alloc.c): vregs 16..47 = guest X0..X30, SP */
++void macl_t2a_begin(MaclCtx *c, bool retry);   /* each translation pass, before insn 0 */
++void macl_t2a_insn_begin(MaclCtx *c);
++void macl_t2a_observe(void);         /* macl_slow_begin: env is read */
++bool macl_t2a_dead_store(int g);     /* planning: evicting dirty g needs no store */
++void macl_t2a_rollback(void);
++bool macl_t2a_end(MaclCtx *c);       /* true: translate the trace again with the plan */
++void macl_t2a_acc(int g, int kind, bool miss);  /* cache request: 1 use, 2 def, 3 use+def */
++void macl_t2a_evicted(int g);
++void macl_t2a_call(void);            /* helper-call boundary (macl_slow_end) */
++void macl_t2a_backedge(const MaclRegState *s, uint32_t keep);  /* keep: vregs left in homes */
++/* planned loop head state (non-pin vreg -> host) and the vregs the trace defines */
++bool macl_t2a_head(int8_t head[32], uint32_t *written);
++void macl_t2a_inner_exit(void);      /* an inline backward side exit was emitted */
++bool macl_t2a_planning(void);        /* replaying a plan: reg_alloc asks the two below */
++int macl_t2a_next_read(int g);       /* events until g is read again, INT_MAX if dead */
++bool macl_t2a_across_call(int g);    /* g is read after the next helper call */
++void macl_t2a_summary(void);
++
+ /* exits (macl-dispatch.c) */
+ bool macl_trace_exit_goto(MaclCtx *c, uint64_t dest);  /* true: the edge was consumed */
+ void macl_trace_exit_cc(MaclCtx *c, int *xcc, uint64_t *taken, uint64_t *not_taken);
+diff --git a/target/arm/tcg/macl/meson.build b/target/arm/tcg/macl/meson.build
+index 57d1389..a5a8551 100644
+--- a/target/arm/tcg/macl/meson.build
++++ b/target/arm/tcg/macl/meson.build
+@@ -3,6 +3,7 @@ arm_ss.add(when: 'TARGET_AARCH64', if_true: files(
+   'macl-rt.c',
+   'macl-rec.c',
+   'macl-trace.c',
++  'macl-t2-alloc.c',
+   'macl-mem.c',
+   'a64-int.c',
+   'a64-branch.c',
+-- 
+2.56.1
+

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:19:56 +0000
+Subject: [PATCH 118/225] core: call a64-simd's helper-path histogram dump
+ (weak) from macl_stats_exit
+
+linux-user leaves through _exit, so atexit handlers never run there; the stats exit hook is the
+only place a user-mode dump can happen.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-rt.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-rt.c b/target/arm/tcg/macl/macl-rt.c
+index 161d2ea..5aebc05 100644
+--- a/target/arm/tcg/macl/macl-rt.c
++++ b/target/arm/tcg/macl/macl-rt.c
+@@ -54,8 +54,12 @@ static void macl_stats_dump(void)
+ }
+ 
+ void macl_stats_exit(void);
++void macl_simd_hist_exit(void) __attribute__((weak));
+ void macl_stats_exit(void)
+ {
++    if (macl_simd_hist_exit) {
++        macl_simd_hist_exit();       /* a64-simd.c, QEMU_MACL_SIMDHIST (user mode skips atexit) */
++    }
+     if (macl_stats_on) {
+         macl_stats_dump();
+         macl_trace_summary();
+-- 
+2.56.1
+

@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:57:28 +0000
+Subject: [PATCH 117/225] tlb: RAM section cache for fills; bank range flushes
+ skip empty tables and clear each jump cache once; gshare skips banks without
+ TTBR0 globals
+
+tlb_set_page_full_1 resolved every fill (and every 16K sibling prefill)
+through address_space_translate_for_iotlb plus memory_region_get_ram_ptr /
+get_ram_addr.  A per-vCPU cache of the last RAM section (keyed by the
+FlatView, dropped by every all-mmu_idx flush, which tcg_commit issues after
+each map change) turns that into a range compare.
+
+tlb_banks_flush_range_locked cleared each inactive bank's jump cache once per
+mmu_idx in the map (up to 5x), including the shared kernel cache once per
+bank (8 banks x 5 idx x 512 entries per page for a TTBR1 VA).  Now each bank
+cache is cleared once and the shared kernel cache once per call, over the
+widest leaf any bank tracks; tables with nothing filled since their last full
+flush are skipped, and the victim scan only runs when the victim TLB was used.
+
+tlb_bank_share_global scanned every bank on every TTBR0-half miss although
+TTBR0 globals are tracked per table (user_global).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 125 ++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 112 insertions(+), 13 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 9dc12cb..a5f5c59 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -526,6 +526,7 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+ {
+     TLBBanks *B = tlb_banks(cpu);
+     vaddr mask = bits >= 64 ? -1 : MAKE_64BIT_MASK(0, bits);
++    int ksb = 0;
+ 
+     if (!B || !(idxmap & BANK_MASK)) {
+         return;
+@@ -540,13 +541,21 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+             TLBSTAT(tlbstat_bskip);
+             continue;
+         }
++        int jsb = TARGET_PAGE_BITS;
+         for (int k = 0; k < BANK_NIDX; k++) {
+             CPUTLBDesc *d = &b->d[k];
+             CPUTLBDescFast *f = &b->f[k];
+             vaddr a = a0, l = l0;
++            bool vt;
+             if (!((idxmap >> k) & 1)) {
+                 continue;
+             }
++            jsb = MAX(jsb, d->small_bits);
++            /* Nothing filled since this table's last full flush: nothing to drop. */
++            vt = d->vindex != 0;
++            if (d->n_used_entries == 0 && !vt && d->large_page_addr == (vaddr)-1) {
++                continue;
++            }
+             if (d->small_bits > TARGET_PAGE_BITS) {
+                 vaddr end = a + l;
+                 a &= -((vaddr)1 << d->small_bits);
+@@ -564,23 +573,51 @@ static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
+                 if (tlb_flush_entry_mask_locked(&f->table[idx], page, mask)) {
+                     d->n_used_entries--;
+                 }
+-                for (int v = 0; v < CPU_VTLB_SIZE; v++) {
++                for (int v = 0; vt && v < CPU_VTLB_SIZE; v++) {
+                     tlb_flush_entry_mask_locked(&d->vtable[v], page, mask);
+                 }
+             }
+-            if (!b->jc_stale && b->jc) {
+-                for (vaddr off = 0; off <= l; off += TARGET_PAGE_SIZE) {
+-                    vaddr pg = a + off - TARGET_PAGE_SIZE;
+-                    CPUJumpCache *bjc = tb_jmp_cache_for(b->jc, pg);
+-                    unsigned i0 = tb_jmp_cache_page_index(bjc, pg);
+-
+-                    for (int j = 0; j < tb_jmp_cache_page_size(bjc); j++) {
+-                        qatomic_set(&bjc->array[i0 + j].tb, NULL);
+-                    }
++        }
++        /*
++         * Bank jump caches: once per bank, not once per mmu_idx.  Pages of
++         * the TTBR1 half live in the per-vCPU kernel cache that every bank
++         * shares: clear those once, over the widest leaf any bank tracks.
++         */
++        if (!b->jc_stale && b->jc) {
++            vaddr a = a0 & -((vaddr)1 << jsb);
++            vaddr end = (a0 + l0 + ((vaddr)1 << jsb) - 1) & -((vaddr)1 << jsb);
++            for (vaddr pg = a - TARGET_PAGE_SIZE; pg != end; pg += TARGET_PAGE_SIZE) {
++                CPUJumpCache *bjc = tb_jmp_cache_for(b->jc, pg);
++                unsigned i0;
++
++                if (bjc != b->jc) {
++                    ksb = MAX(ksb, jsb);
++                    continue;
++                }
++                i0 = tb_jmp_cache_page_index(bjc, pg);
++                for (int j = 0; j < tb_jmp_cache_page_size(bjc); j++) {
++                    qatomic_set(&bjc->array[i0 + j].tb, NULL);
+                 }
+             }
+         }
+     }
++    if (ksb) {
++        CPUJumpCache *kjc = cpu->tb_jmp_cache->kjc;
++        vaddr a = addr & -((vaddr)1 << ksb);
++        vaddr end = (addr + len + ((vaddr)1 << ksb) - 1) & -((vaddr)1 << ksb);
++        for (vaddr pg = a - TARGET_PAGE_SIZE; pg != end; pg += TARGET_PAGE_SIZE) {
++            CPUJumpCache *bjc = tb_jmp_cache_for(cpu->tb_jmp_cache, pg);
++            unsigned i0;
++
++            if (bjc != kjc) {
++                continue;
++            }
++            i0 = tb_jmp_cache_page_index(bjc, pg);
++            for (int j = 0; j < tb_jmp_cache_page_size(bjc); j++) {
++                qatomic_set(&bjc->array[i0 + j].tb, NULL);
++            }
++        }
++    }
+ }
+ 
+ /* Called by tcg_flush_jmp_cache: returns true if it handled the flush. */
+@@ -989,6 +1026,7 @@ static void tlb_run_all_cpus_synced(CPUState *src, run_on_cpu_func fn,
+     tlb_sync_ticket_unref(t);
+ }
+ 
++static void tlb_ramcache_clear(CPUState *cpu);
+ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ {
+     MMUIdxMap asked = data.host_int;
+@@ -1018,6 +1056,9 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ 
+     tcg_flush_jmp_cache(cpu);
+ 
++    if (asked == ALL_MMUIDX_BITS) {
++        tlb_ramcache_clear(cpu);
++    }
+     if (to_clean == ALL_MMUIDX_BITS) {
+         qatomic_set(&cpu->neg.tlb.c.full_flush_count,
+                     cpu->neg.tlb.c.full_flush_count + 1);
+@@ -1925,6 +1966,29 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+     }
+ }
+ 
++/*
++ * MACL tlb2: per-vCPU cache of the last RAM section a fill translated to.
++ * address_space_translate_for_iotlb + memory_region_get_ram_ptr/addr cost
++ * more than the page walk; RAM is a handful of big sections.  The cache is
++ * keyed by the address space's FlatView and dropped by every full TLB
++ * flush (tcg_commit flushes after each memory map change), so a cached
++ * section pointer never outlives the TLB entries that already hold it.
++ */
++typedef struct TLBRamCache {
++    FlatView *fv;
++    int asidx;
++    hwaddr start, end, delta;   /* paddr in [start, end): xlat = paddr + delta */
++    MemoryRegionSection *section;
++    uintptr_t host;             /* host pointer of mr offset 0 */
++    ram_addr_t ram;             /* ram_addr of mr offset 0 */
++} QEMU_ALIGNED(64) TLBRamCache;
++static TLBRamCache tlb_ramcache[256];
++
++static void tlb_ramcache_clear(CPUState *cpu)
++{
++    tlb_ramcache[cpu->cpu_index & 255].fv = NULL;
++}
++
+ static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
+                                 vaddr addr, CPUTLBEntryFull *full)
+ {
+@@ -1958,9 +2022,40 @@ static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
+ 
+     prot = full->prot;
+     asidx = cpu_asidx_from_attrs(cpu, full->attrs);
+-    section = address_space_translate_for_iotlb(cpu, asidx, paddr_page,
+-                                                &xlat, &sz, full->attrs, &prot);
+-    assert(sz >= TARGET_PAGE_SIZE);
++    {
++        TLBRamCache *rc = &tlb_ramcache[cpu->cpu_index & 255];
++        FlatView *fv = address_space_to_flatview(cpu_get_address_space(cpu, asidx));
++
++        if (rc->fv == fv && rc->asidx == asidx &&
++            paddr_page >= rc->start && paddr_page < rc->end) {
++            section = rc->section;
++            xlat = paddr_page + rc->delta;
++            read_flags = full->tlb_fill_flags;
++            if (full->lg_page_size < TARGET_PAGE_BITS) {
++                read_flags |= TLB_INVALID_MASK;
++            }
++            is_ram = true;
++            addend = rc->host + xlat;
++            write_flags = read_flags;
++            iotlb = rc->ram + xlat;
++            goto ram_flags;
++        }
++        section = address_space_translate_for_iotlb(cpu, asidx, paddr_page,
++                                                    &xlat, &sz, full->attrs, &prot);
++        assert(sz >= TARGET_PAGE_SIZE);
++        if (memory_region_is_ram(section->mr) && !memory_region_is_romd(section->mr) &&
++            int128_gethi(section->size) == 0 && prot == full->prot) {
++            rc->fv = NULL;
++            rc->asidx = asidx;
++            rc->start = section->offset_within_address_space;
++            rc->end = rc->start + int128_getlo(section->size);
++            rc->delta = section->offset_within_region - rc->start;
++            rc->section = section;
++            rc->host = (uintptr_t)memory_region_get_ram_ptr(section->mr);
++            rc->ram = memory_region_get_ram_addr(section->mr);
++            rc->fv = fv;
++        }
++    }
+ 
+     tlb_debug("vaddr=%016" VADDR_PRIx " paddr=0x" HWADDR_FMT_plx
+               " prot=%x idx=%d\n",
+@@ -1986,6 +2081,7 @@ static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
+     write_flags = read_flags;
+     if (is_ram) {
+         iotlb = memory_region_get_ram_addr(section->mr) + xlat;
++    ram_flags:
+         assert(!(iotlb & ~TARGET_PAGE_MASK));
+         /*
+          * Computing is_clean is expensive; avoid all that unless
+@@ -2254,6 +2350,9 @@ static bool tlb_bank_share_global(CPUState *cpu, size_t mmu_idx,
+         if (i == B->cur || b->asid < 0 || b->tlb_stale || !f->table) {
+             continue;
+         }
++        if (!extract64(page, 55, 1) && !b->d[mmu_idx].user_global) {
++            continue;
++        }
+         idx = (page >> TARGET_PAGE_BITS) & (f->mask >> CPU_TLB_ENTRY_BITS);
+         if (tlb_read_idx(&f->table[idx], access_type) == page &&
+             b->d[mmu_idx].fulltlb[idx].global) {
+-- 
+2.56.1
+

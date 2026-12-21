@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:36:36 +0000
+Subject: [PATCH 004/225] import:
+ 0003-target-arm-QEMU_FAST_RET-inline-jump-cache-probe-after-RET.patch
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ include/tcg/tcg-op-common.h    |  1 +
+ target/arm/tcg/translate-a64.c | 80 ++++++++++++++++++++++++++++++++++
+ target/arm/tcg/translate.h     |  2 +
+ tcg/tcg-op.c                   |  5 +++
+ 4 files changed, 88 insertions(+)
+
+diff --git a/include/tcg/tcg-op-common.h b/include/tcg/tcg-op-common.h
+index f80a895..85df5dc 100644
+--- a/include/tcg/tcg-op-common.h
++++ b/include/tcg/tcg-op-common.h
+@@ -99,6 +99,7 @@ void tcg_gen_goto_tb(unsigned idx);
+  * this op is equivalent to calling tcg_gen_exit_tb() with 0 as the argument.
+  */
+ void tcg_gen_lookup_and_goto_ptr(void);
++void tcg_gen_goto_ptr(TCGv_ptr ptr);
+ 
+ void tcg_gen_plugin_cb(unsigned from);
+ QEMU_ARG_NONNULL
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index cfd3666..a792460 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -29,6 +29,7 @@
+ #include "qemu/log.h"
+ #include "semihosting/semihost.h"
+ #include "cpregs.h"
++#include "../../../accel/tcg/tb-hash.h"
+ 
+ static TCGv_i64 cpu_X[32];
+ static TCGv_i64 cpu_gcspr[4];
+@@ -1940,6 +1941,7 @@ static bool trans_RET(DisasContext *s, arg_r *a)
+         gen_a64_set_pc(s, target);
+     }
+     s->base.is_jmp = DISAS_JUMP;
++    s->fast_ret = !s->gcs_en;
+     return true;
+ }
+ 
+@@ -2066,6 +2068,7 @@ static bool trans_RETA(DisasContext *s, arg_reta *a)
+     } else {
+         gen_a64_set_pc(s, dst);
+     }
++    s->fast_ret = !s->gcs_en;
+     s->base.is_jmp = DISAS_JUMP;
+     return true;
+ }
+@@ -11276,6 +11279,82 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+     }
+ }
+ 
++
++/*
++ * tcg-speed prototype (QEMU_FAST_RET=1): after a RET, probe the per-vCPU
++ * tb_jmp_cache inline and jump straight to the cached translation when
++ * its pc/flags/cs_base/cflags match what this TB's state implies, instead
++ * of calling helper_lookup_tb_ptr.  Misses fall back to the helper.
++ */
++static int fast_ret_mode = -1;
++static void gen_fast_ret_probe(DisasContext *dc)
++{
++    TranslationBlock *cur = dc->base.tb;
++    uint32_t cflags = tb_cflags(cur);
++    uint64_t want_cs_base;
++    TCGLabel *miss;
++    TCGv_ptr jc, ent, tb;
++    TCGv_i64 h, t, pc;
++    TCGv_i32 t32;
++    TCGv_ptr host;
++
++    if (fast_ret_mode < 0) {
++        const char *e = getenv("QEMU_FAST_RET");
++        fast_ret_mode = e && *e == '1';
++    }
++    if (!fast_ret_mode || !dc->fast_ret ||
++        (cflags & (CF_NO_GOTO_PTR | CF_SINGLE_STEP | CF_MEMI_ONLY |
++                   CF_COUNT_MASK | CF_BP_PAGE)) ||
++        EX_TBFLAG_ANY((CPUARMTBFlags){ .flags = cur->flags }, SS_ACTIVE) ||
++        tcg_ctx->plugin_insn) {
++        return;
++    }
++    want_cs_base = FIELD_DP64(cur->cs_base, TBFLAG_A64, BTYPE, 0);
++
++    miss = gen_new_label();
++    pc = tcg_temp_new_i64();
++    tcg_gen_mov_i64(pc, cpu_pc);
++    h = tcg_temp_new_i64();
++    t = tcg_temp_new_i64();
++#ifdef CONFIG_USER_ONLY
++    tcg_gen_shri_i64(t, pc, TB_JMP_CACHE_BITS);
++    tcg_gen_xor_i64(h, pc, t);
++    tcg_gen_andi_i64(h, h, TB_JMP_CACHE_SIZE - 1);
++#else
++    tcg_gen_shri_i64(t, pc, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
++    tcg_gen_xor_i64(t, pc, t);
++    tcg_gen_shri_i64(h, t, TARGET_PAGE_BITS - TB_JMP_PAGE_BITS);
++    tcg_gen_andi_i64(h, h, TB_JMP_PAGE_MASK);
++    tcg_gen_andi_i64(t, t, TB_JMP_ADDR_MASK);
++    tcg_gen_or_i64(h, h, t);
++#endif
++    tcg_gen_shli_i64(h, h, 4);
++    jc = tcg_temp_new_ptr();
++    tcg_gen_ld_ptr(jc, tcg_env,
++                   offsetof(CPUState, tb_jmp_cache) - offsetof(ARMCPU, env));
++    ent = tcg_temp_new_ptr();
++    tcg_gen_trunc_i64_ptr(ent, h);
++    tcg_gen_add_ptr(ent, ent, jc);
++    tb = tcg_temp_new_ptr();
++    tcg_gen_ld_ptr(tb, ent, offsetof(CPUJumpCache, array[0].tb));
++    tcg_gen_brcondi_ptr(TCG_COND_EQ, tb, 0, miss);
++    tcg_gen_ld_i64(t, ent, offsetof(CPUJumpCache, array[0].pc));
++    tcg_gen_brcond_i64(TCG_COND_NE, t, pc, miss);
++    tcg_gen_ld_i64(t, tb, offsetof(TranslationBlock, cs_base));
++    tcg_gen_brcondi_i64(TCG_COND_NE, t, want_cs_base, miss);
++    t32 = tcg_temp_new_i32();
++    tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, flags));
++    tcg_gen_brcondi_i32(TCG_COND_NE, t32, cur->flags, miss);
++    tcg_gen_ld_i32(t32, tb, offsetof(TranslationBlock, cflags));
++    tcg_gen_brcondi_i32(TCG_COND_NE, t32, cflags, miss);
++    tcg_gen_st8_i32(tcg_constant_i32(1), tcg_env,
++                    offsetof(CPUState, neg.can_do_io) - offsetof(ARMCPU, env));
++    host = tcg_temp_new_ptr();
++    tcg_gen_ld_ptr(host, tb, offsetof(TranslationBlock, tc.ptr));
++    tcg_gen_goto_ptr(host);
++    gen_set_label(miss);
++}
++
+ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+@@ -11314,6 +11393,7 @@ static void aarch64_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
+             gen_a64_update_pc(dc, 4);
+             /* fall through */
+         case DISAS_JUMP:
++            gen_fast_ret_probe(dc);
+             tcg_gen_lookup_and_goto_ptr();
+             break;
+         case DISAS_NORETURN:
+diff --git a/target/arm/tcg/translate.h b/target/arm/tcg/translate.h
+index 57e45ea..74bb1d9 100644
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -37,6 +37,8 @@ typedef struct DisasDelayException {
+ } DisasDelayException;
+ 
+ typedef struct DisasContext {
++    /* tcg-speed: this TB ends in RET; try an inline jump-cache probe */
++    bool fast_ret;
+     DisasContextBase base;
+     const ARMISARegisters *isar;
+     DisasDelayException *delay_excp_list;
+diff --git a/tcg/tcg-op.c b/tcg/tcg-op.c
+index fced381..d37e96f 100644
+--- a/tcg/tcg-op.c
++++ b/tcg/tcg-op.c
+@@ -1838,6 +1838,11 @@ void tcg_gen_goto_tb(unsigned idx)
+     tcg_gen_op1i(INDEX_op_goto_tb, 0, idx);
+ }
+ 
++void tcg_gen_goto_ptr(TCGv_ptr ptr)
++{
++    tcg_gen_op1i(INDEX_op_goto_ptr, TCG_TYPE_PTR, tcgv_ptr_arg(ptr));
++}
++
+ void tcg_gen_lookup_and_goto_ptr(void)
+ {
+     TCGv_ptr ptr;
+-- 
+2.56.1
+

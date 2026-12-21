@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:35:57 +0000
+Subject: [PATCH 029/225] macl core: fix PAC data-instruction routing mask
+ (reported by the core-regs track)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 95cdc09..8fbe23a 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -366,7 +366,7 @@ static bool tr_insn(MaclCtx *c)
+         return (c->insn & 0xbe000000) == 0x0c000000 ? macl_tr_simd_ldst(c) : macl_tr_ldst(c);
+     }
+     if ((op0 & 0x7) == 0x5) {
+-        return (c->insn & 0xfffe0000) == 0xdac10000 ? macl_tr_pac(c) : macl_tr_int(c);
++        return (c->insn & 0xffff0000) == 0xdac10000 ? macl_tr_pac(c) : macl_tr_int(c);
+     }
+     if ((op0 & 0x7) == 0x7) {
+         return (c->insn & 0x5f000000) == 0x1e000000 || (c->insn & 0x5f000000) == 0x1f000000
+-- 
+2.56.1
+

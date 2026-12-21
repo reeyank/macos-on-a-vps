@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:24:07 +0000
+Subject: [PATCH 022/225] macl int: sign-extend the CSSC min/max immediate as a
+ 64-bit value
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index 1da9305..1d46814 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -781,7 +781,7 @@ static bool tr_minmax_imm(MaclCtx *c)
+     uint32_t insn = c->insn;
+     int sf = extract32(insn, 31, 1), op = extract32(insn, 18, 4);
+     int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
+-    int64_t imm = (op & 1) ? extract32(insn, 10, 8) : sextract32(insn, 10, 8);
++    int64_t imm = (op & 1) ? (int64_t)extract32(insn, 10, 8) : (int64_t)sextract32(insn, 10, 8);
+ 
+     if (extract32(insn, 29, 2) || op > 3 || !dc_isar_feature(aa64_cssc, &c->dc)) {
+         return false;
+-- 
+2.56.1
+

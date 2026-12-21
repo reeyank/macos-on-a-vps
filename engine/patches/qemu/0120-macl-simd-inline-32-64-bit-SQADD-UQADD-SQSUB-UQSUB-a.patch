@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:23:09 +0000
+Subject: [PATCH 120/225] macl simd: inline 32/64-bit SQADD/UQADD/SQSUB/UQSUB
+ and 2-4 register TBL/TBX
+
+Saturating wide lanes: overflow from the sign of (a^r)&(b^r) / (a^b)&(a^r) (signed) or the
+carry/borrow out of the top bit (unsigned), QC from the same mask as the 8/16-bit forms.
+Multi-register TBL/TBX: per table, (idx - 16k) +us 0x70 keeps bit 7 clear exactly for in-range
+bytes, so pshufb gives the table byte or zero; TBX keeps Vd where idx >= len.  Both were helper
+calls; checked against TCG with bench/satw.c and bench/tblx.c (edge-heavy, QC included).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 140 +++++++++++++++++++++++++++++----
+ 1 file changed, 123 insertions(+), 17 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 20d6ae8..485f96d 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -59,6 +59,7 @@ static __thread bool sc_touched;
+ static void x_vmov_imm128(MaclCtx *c, int xmm, uint64_t lo, uint64_t hi);
+ static uint64_t simd_pack8(const uint8_t *m, int off);
+ static int sc_dst(MaclCtx *c, int g);
++static void x_vpsub_bhsq(MaclCtx *c, int esz, int d, int a, int b);
+ static int sc_get(MaclCtx *c, int g);
+ static void sc_put(MaclCtx *c, int g, int xd, bool q);
+ typedef struct SimdRunCache {
+@@ -1904,7 +1905,6 @@ static bool simd_tbl(MaclCtx *c)
+     int q = f_q(c), rd = f_rd(c), rn = f_rn(c), rm = f_rm(c);
+     int len = (extract32(c->insn, 13, 2) + 1) * 16;
+     int tbx = extract32(c->insn, 12, 1);
+-    uint32_t data, desc;
+ 
+     if (len == 16) {
+         int xn = sc_get(c, rn);
+@@ -1933,17 +1933,50 @@ static bool simd_tbl(MaclCtx *c)
+         sc_put(c, rd, xd, q);
+         return true;
+     }
+-    data = (len << 6) | (tbx << 5) | rn;
+-    desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++    {
++        /*
++         * 2-4 table registers: for table k, idx - 16k saturating-added to 0x70 keeps bit 7 clear
++         * (and the low nibble) exactly for in-range bytes, so pshufb yields the table byte there
++         * and zero elsewhere; OR the tables together.  TBX keeps Vd where idx >= len.
++         */
++        int nt = len / 16, xt[4], xm, xold = -1, xd;
+ 
+-    macl_slow_begin_lite(c);
+-    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
+-    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rm));
+-    x_mov_rr(c, 1, HR_RDX, HR_ENV);
+-    x_mov_ri(c, HR_RCX, desc);
+-    x_call_abs(c, HELPER(simd_tblx));
+-    macl_slow_end_lite(c, -1);
+-    return true;
++        for (int k = 0; k < nt; k++) {
++            xt[k] = sc_get(c, (rn + k) % 32);
++        }
++        xm = sc_get(c, rm);
++        if (tbx) {
++            xold = sc_get(c, rd);
++        }
++        xd = sc_dst(c, rd);
++        x_vmov_imm128(c, SC_S2, 0x7070707070707070ULL, 0x7070707070707070ULL);
++        for (int k = 0; k < nt; k++) {
++            if (k == 0) {
++                x_vpaddus_b(c, 0, SC_S0, xm, SC_S2);
++                x_vpshufb(c, SC_S1, xt[0], SC_S0);
++                continue;
++            }
++            x_vmov_imm128(c, SC_S0, 0x0101010101010101ULL * (16 * k),
++                          0x0101010101010101ULL * (16 * k));
++            x_vpsub_bhsq(c, 0, SC_S0, xm, SC_S0);
++            x_vpaddus_b(c, 0, SC_S0, SC_S0, SC_S2);
++            x_vpshufb(c, SC_S0, xt[k], SC_S0);
++            x_vpor(c, SC_S1, SC_S1, SC_S0);
++        }
++        if (tbx) {
++            x_vmov_imm128(c, SC_S0, 0x0101010101010101ULL * (len - 1),
++                          0x0101010101010101ULL * (len - 1));
++            x_vpsubus_b(c, 0, SC_S0, xm, SC_S0);         /* zero iff idx < len */
++            x_vpxor(c, SC_S2, SC_S2, SC_S2);
++            x_vpcmpeqb(c, SC_S0, SC_S0, SC_S2);
++            x_vpandn(c, SC_S0, SC_S0, xold);
++            x_vpor(c, xd, SC_S1, SC_S0);
++        } else {
++            x_vmov_xx(c, xd, SC_S1);
++        }
++        sc_put(c, rd, xd, q);
++        return true;
++    }
+ }
+ 
+ static bool simd_luti(MaclCtx *c, int id)
+@@ -2431,6 +2464,81 @@ static void inline_qaddsub(MaclCtx *c, int op, int esz, int q, int rd, int rn, i
+     sc_put(c, rd, xd, q);
+ }
+ 
++/*
++ * SQADD/UQADD/SQSUB/UQSUB on 32- and 64-bit lanes (x86 has no saturating dword/qword add).
++ * Signed: r = a +/- b; overflow lanes have the sign of (a ^ r) & (b ^ r) (add) or (a ^ b) & (a ^ r)
++ * (sub); the saturated value is (r >> lane-1) ^ MIN.  Unsigned: the carry/borrow out of the top
++ * bit selects all-ones / zero.  The overflow mask goes to QC as in inline_qaddsub.  a and b are
++ * dead once the mask exists, so xd (which may alias them) is written only after that.
++ */
++static void inline_qaddsub_wide(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm)
++{
++    int xn = sc_get(c, rn);
++    int xm = (rm == rn) ? xn : sc_get(c, rm);
++    int xd = sc_dst(c, rd);
++    bool sub = op >= 2;
++
++    if (sub) {
++        x_vpsub_bhsq(c, esz, SC_S0, xn, xm);
++    } else {
++        x_vpadd_bhsq(c, esz, SC_S0, xn, xm);
++    }
++    switch (op) {
++    case 0: case 2:                                     /* sqadd, sqsub */
++        x_vpxor(c, SC_S1, xn, SC_S0);
++        x_vpxor(c, SC_S2, sub ? xn : xm, sub ? xm : SC_S0);
++        x_vpand(c, SC_S1, SC_S1, SC_S2);
++        break;
++    case 1:                                             /* uqadd: (a & b) | ((a | b) & ~r) */
++        x_vpand(c, SC_S1, xn, xm);
++        x_vpor(c, SC_S2, xn, xm);
++        x_vpandn(c, SC_S2, SC_S0, SC_S2);
++        x_vpor(c, SC_S1, SC_S1, SC_S2);
++        break;
++    default:                                            /* uqsub: (~a & b) | (~(a ^ b) & r) */
++        x_vpandn(c, SC_S1, xn, xm);
++        x_vpxor(c, SC_S2, xn, xm);
++        x_vpandn(c, SC_S2, SC_S2, SC_S0);
++        x_vpor(c, SC_S1, SC_S1, SC_S2);
++        break;
++    }
++    /* S1: lane sign bit = saturated -> full-lane mask */
++    if (esz == 2) {
++        x_vpsrad_i(c, SC_S1, SC_S1, 31);
++    } else {
++        x_vpxor(c, SC_S2, SC_S2, SC_S2);
++        x_vpcmpgt_bhs(c, 3, SC_S1, SC_S2, SC_S1);
++    }
++    e_qc_or(c, SC_S1, SC_S2, q);
++    switch (op) {
++    case 0: case 2:
++        if (esz == 2) {
++            x_vpsrad_i(c, xd, SC_S0, 31);
++        } else {
++            x_vpxor(c, SC_S2, SC_S2, SC_S2);
++            x_vpcmpgt_bhs(c, 3, xd, SC_S2, SC_S0);
++        }
++        x_vpcmpeqd(c, SC_S2, SC_S2, SC_S2);
++        if (esz == 2) {
++            x_vpslld_i(c, SC_S2, SC_S2, 31);
++        } else {
++            x_vpsllq_i(c, SC_S2, SC_S2, 63);
++        }
++        x_vpxor(c, xd, xd, SC_S2);                      /* saturated value */
++        x_vpxor(c, xd, xd, SC_S0);
++        x_vpand(c, xd, xd, SC_S1);
++        x_vpxor(c, xd, xd, SC_S0);                      /* r ^ ((r ^ sat) & mask) */
++        break;
++    case 1:
++        x_vpor(c, xd, SC_S0, SC_S1);
++        break;
++    default:
++        x_vpandn(c, xd, SC_S1, SC_S0);
++        break;
++    }
++    sc_put(c, rd, xd, q);
++}
++
+ /* SQDMULH / SQRDMULH on 16-bit lanes: a*b -> xd (b may be SC_S1) */
+ static void e_sqdmulh_h(MaclCtx *c, int xd, int a, int b, bool round, int q)
+ {
+@@ -3450,10 +3558,6 @@ static void macl_h_vop3(void *vd, void *vn, void *vm, uint32_t desc)
+ static bool simd_3same_v(MaclCtx *c, int id)
+ {
+     static void *const h_addp[4] = { HELPER(gvec_addp_b), HELPER(gvec_addp_h), HELPER(gvec_addp_s), HELPER(gvec_addp_d) };
+-    static void *const h_sqadd[4] = { HELPER(gvec_sqadd_b), HELPER(gvec_sqadd_h), HELPER(gvec_sqadd_s), HELPER(gvec_sqadd_d) };
+-    static void *const h_uqadd[4] = { HELPER(gvec_uqadd_b), HELPER(gvec_uqadd_h), HELPER(gvec_uqadd_s), HELPER(gvec_uqadd_d) };
+-    static void *const h_sqsub[4] = { HELPER(gvec_sqsub_b), HELPER(gvec_sqsub_h), HELPER(gvec_sqsub_s), HELPER(gvec_sqsub_d) };
+-    static void *const h_uqsub[4] = { HELPER(gvec_uqsub_b), HELPER(gvec_uqsub_h), HELPER(gvec_uqsub_s), HELPER(gvec_uqsub_d) };
+     static void *const h_suqadd[4] = { HELPER(gvec_suqadd_b), HELPER(gvec_suqadd_h), HELPER(gvec_suqadd_s), HELPER(gvec_suqadd_d) };
+     static void *const h_usqadd[4] = { HELPER(gvec_usqadd_b), HELPER(gvec_usqadd_h), HELPER(gvec_usqadd_s), HELPER(gvec_usqadd_d) };
+     static void *const h_sqshl[4] = { HELPER(neon_sqshl_b), HELPER(neon_sqshl_h), HELPER(neon_sqshl_s), HELPER(neon_sqshl_d) };
+@@ -3567,8 +3671,10 @@ static bool simd_3same_v(MaclCtx *c, int id)
+                 inline_qaddsub(c, id - SID_SQADD_v, esz, q, rd, rn, rm);
+                 return true;
+             }
+-            gv_qc3(c, id == SID_SQADD_v ? h_sqadd[esz] : id == SID_UQADD_v ? h_uqadd[esz] :
+-                      id == SID_SQSUB_v ? h_sqsub[esz] : h_uqsub[esz], rd, rn, rm, q);
++            if (esz == 3 && !q) {
++                return false;
++            }
++            inline_qaddsub_wide(c, id - SID_SQADD_v, esz, q, rd, rn, rm);
+             return true;
+         case SID_SUQADD_v: gv_qc3(c, h_suqadd[esz], rd, rd, extract32(c->insn, 5, 5), q); return true;
+         case SID_USQADD_v: gv_qc3(c, h_usqadd[esz], rd, rd, extract32(c->insn, 5, 5), q); return true;
+-- 
+2.56.1
+

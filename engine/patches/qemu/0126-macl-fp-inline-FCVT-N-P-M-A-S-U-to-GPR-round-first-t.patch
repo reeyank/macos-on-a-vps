@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:09:47 +0000
+Subject: [PATCH 126/225] macl fp: inline FCVT{N,P,M,A}{S,U} to GPR (round
+ first, then the exact-truncation path); +-0 converts inline
+
+lroundf/floorf-to-int style code (fcvtas/fcvtms w/x, s/d) took the set_rmode
+helper pair on every conversion.  The rounded value is integral, so the
+existing FCVTZ* range guard applies to it and Inexact is rounded != input.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 118 +++++++++++++++++++++++------------
+ 1 file changed, 79 insertions(+), 39 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 69c3391..b97a158 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -1670,19 +1670,26 @@ static void fcvt_rd_result(MaclCtx *c, int sf, int rd)
+ }
+ 
+ /*
+- * Guarded SSE fast path for FCVTZS/FCVTZU (s and d, shift 0, register destination).
++ * Guarded SSE fast path for FCVT{Z,N,P,M,A}{S,U} (s and d, shift 0, register destination).
+  * Guard: FPCR RN/FZ/FIZ=0, AH static 0, unsigned conversions exclude negative inputs, and the
+  * exponent field is in [1, maxE] so the truncated value fits the destination range without
+- * saturation (no IOC) and the input is normal (no IDC/subnormal/tininess).  cvttsd2si gives the
+- * exact truncation; Inexact is set when the fractional bits of the input are non-zero (|x| < 1
+- * nonzero, or low mantissa bits below the binary point set, tested with a variable left shift).
++ * saturation (no IOC) and the input is normal (no IDC/subnormal/tininess); +-0 converts to 0.
++ * Other rounding modes round first (emit_round_vs0: exact, no flags) and convert the integral
++ * value.  cvttsd2si gives the exact truncation; Inexact is set when the fractional bits of the
++ * input are non-zero (|x| < 1 nonzero, or low mantissa bits below the binary point set, tested
++ * with a variable left shift), or for the rounded forms when the rounded value differs.
+  */
+-static bool fp_fcvt_int_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sgn)
++static bool fp_fcvt_int_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sgn, int rmode)
+ {
+-    int w = sz == FS_D, pp = w ? 3 : 2, fl = fs_fl(sz);
++    static const int8_t round_mode[] = {
++        [FPROUNDING_TIEEVEN] = 0, [FPROUNDING_NEGINF] = 1, [FPROUNDING_POSINF] = 2,
++        [FPROUNDING_ZERO] = 3, [FPROUNDING_TIEAWAY] = 4,
++    };
++    int w = sz == FS_D, pp = w ? 3 : 2, upp = w ? 1 : 0, fl = fs_fl(sz);
+     int bias = w ? 1023 : 127, fracbits = w ? 52 : 23, shiftbase = w ? 12 : 9;
+-    int maxE;
+-    int j[6], nj = 0, j_ex1, j_ix1, j_ix2, j_done;
++    bool rounded = rmode != FPROUNDING_ZERO;
++    int maxE, src;
++    int j[6], nj = 0, j_ex1 = -1, j_ix1 = -1, j_ix2 = -1, j_done, j_zero;
+ 
+     int xn;
+ 
+@@ -1698,12 +1705,20 @@ static bool fp_fcvt_int_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sg
+     macl_slow_prep_lite(c);
+     x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+-    x_vmovq_rx(c, w, HR_RAX, xn);
++    src = xn;
++    if (rounded) {
++        emit_round_vs0(c, sz, round_mode[rmode], xn);
++        src = VS0;
++    }
++    x_vmovq_rx(c, w, HR_RAX, src);
+     if (!sgn) {
+         x_test_rr(c, w, HR_RAX, HR_RAX);
+         j[nj++] = x_jcc(c, XC_S);           /* negative unsigned conversion: saturation path */
+     }
+     x_mov_rr(c, w, HR_RDX, HR_RAX);
++    x_alu_rr(c, XA_ADD, w, HR_RDX, HR_RDX);
++    j_zero = x_jcc(c, XC_E);                /* +-0 */
++    x_mov_rr(c, w, HR_RDX, HR_RAX);
+     if (w) {
+         x_shift_ri(c, XS_SHR, 1, HR_RDX, 52);
+         x_alu_ri(c, XA_AND, 0, HR_RDX, 0x7ff);
+@@ -1713,35 +1728,60 @@ static bool fp_fcvt_int_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sg
+     }
+     x_alu_ri(c, XA_SUB, 0, HR_RDX, 1);
+     x_alu_ri(c, XA_CMP, 0, HR_RDX, maxE - 1);
+-    j[nj++] = x_jcc(c, XC_A);               /* zero/subnormal/NaN/Inf/out of range */
+-    x_alu_ri(c, XA_ADD, 0, HR_RDX, 1);      /* edx = biased exponent */
+-    x_vex_rr(c, pp, 1, 1, 0, 0x2c, HR_RCX, 0, xn);   /* cvttsd2si/cvttss2si rcx, xmm0 */
+-    x_alu_ri(c, XA_CMP, 0, HR_RDX, bias);
+-    j_ix1 = x_jcc(c, XC_B);                 /* |x| < 1 and nonzero: inexact */
+-    x_alu_ri(c, XA_SUB, 0, HR_RDX, bias);   /* e = E - bias */
+-    x_alu_ri(c, XA_CMP, 0, HR_RDX, fracbits);
+-    j_ex1 = x_jcc(c, XC_AE);                /* e >= fracbits: integer */
+-    x_alu_ri(c, XA_ADD, 0, HR_RDX, shiftbase);
+-    x_vex_rr(c, 1, 2, w, 0, 0xf7, HR_RDX, HR_RDX, HR_RAX);  /* shlx rdx, rax, rdx */
+-    x_test_rr(c, w, HR_RDX, HR_RDX);
+-    j_ix2 = x_jcc(c, XC_NE);                /* fractional bits set: inexact */
+-    x_patch_here(c, j_ex1);
+-    x_mov_rr(c, 1, HR_RAX, HR_RCX);
+-    j_done = x_jmp(c);
+-    x_patch_here(c, j_ix1);
+-    x_patch_here(c, j_ix2);
+-    emit_set_inexact(c, fl);
+-    x_mov_rr(c, 1, HR_RAX, HR_RCX);
+-    int j_ix_done = x_jmp(c);
+-    for (int i = 0; i < nj; i++) {
+-        x_patch_here(c, j[i]);
++    j[nj++] = x_jcc(c, XC_A);               /* subnormal/NaN/Inf/out of range */
++    x_vex_rr(c, pp, 1, 1, 0, 0x2c, HR_RCX, 0, src);  /* cvttsd2si/cvttss2si rcx, src */
++    if (!rounded) {
++        x_alu_ri(c, XA_ADD, 0, HR_RDX, 1);      /* edx = biased exponent */
++        x_alu_ri(c, XA_CMP, 0, HR_RDX, bias);
++        j_ix1 = x_jcc(c, XC_B);                 /* |x| < 1 and nonzero: inexact */
++        x_alu_ri(c, XA_SUB, 0, HR_RDX, bias);   /* e = E - bias */
++        x_alu_ri(c, XA_CMP, 0, HR_RDX, fracbits);
++        j_ex1 = x_jcc(c, XC_AE);                /* e >= fracbits: integer */
++        x_alu_ri(c, XA_ADD, 0, HR_RDX, shiftbase);
++        x_vex_rr(c, 1, 2, w, 0, 0xf7, HR_RDX, HR_RDX, HR_RAX);  /* shlx rdx, rax, rdx */
++        x_test_rr(c, w, HR_RDX, HR_RDX);
++        j_ix2 = x_jcc(c, XC_NE);                /* fractional bits set: inexact */
++        x_patch_here(c, j_ex1);
++        x_mov_rr(c, 1, HR_RAX, HR_RCX);
++        j_done = x_jmp(c);
++        x_patch_here(c, j_zero);
++        x_alu_rr(c, XA_XOR, 0, HR_RAX, HR_RAX); /* +-0 -> 0, exact */
++        int j_zdone = x_jmp(c);
++        x_patch_here(c, j_ix1);
++        x_patch_here(c, j_ix2);
++        emit_set_inexact(c, fl);
++        x_mov_rr(c, 1, HR_RAX, HR_RCX);
++        int j_ix_done = x_jmp(c);
++        for (int i = 0; i < nj; i++) {
++            x_patch_here(c, j[i]);
++        }
++        macl_slow_save_lite(c);
++        vc_xsave(c);
++        emit_fcvt_rd_body(c, sf, sz, rn, rd, rmode, sgn, false, 0);
++        vc_xrestore(c);
++        x_patch_here(c, j_done);
++        x_patch_here(c, j_zdone);
++        x_patch_here(c, j_ix_done);
++    } else {
++        int j_conv = x_jmp(c);
++        x_patch_here(c, j_zero);
++        x_alu_rr(c, XA_XOR, 0, HR_RCX, HR_RCX); /* rounded to +-0 -> 0 */
++        x_patch_here(c, j_conv);
++        x_vex_rr(c, upp, 1, 0, 0, 0x2e, VS0, 0, xn);    /* vucomis: rounded == input? */
++        int j_exact = x_jcc(c, XC_E);
++        emit_set_inexact(c, fl);
++        x_patch_here(c, j_exact);
++        x_mov_rr(c, 1, HR_RAX, HR_RCX);
++        j_done = x_jmp(c);
++        for (int i = 0; i < nj; i++) {
++            x_patch_here(c, j[i]);
++        }
++        macl_slow_save_lite(c);
++        vc_xsave(c);
++        emit_fcvt_rd_body(c, sf, sz, rn, rd, rmode, sgn, false, 0);
++        vc_xrestore(c);
++        x_patch_here(c, j_done);
+     }
+-    macl_slow_save_lite(c);
+-    vc_xsave(c);
+-    emit_fcvt_rd_body(c, sf, sz, rn, rd, FPROUNDING_ZERO, sgn, false, 0);
+-    vc_xrestore(c);
+-    x_patch_here(c, j_done);
+-    x_patch_here(c, j_ix_done);
+     macl_vc_keep();
+     fcvt_rd_result(c, sf, rd);
+     return true;
+@@ -1749,8 +1789,8 @@ static bool fp_fcvt_int_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sg
+ 
+ static bool tr_fcvt_rd(MaclCtx *c, int sf, int sz, int rn, int rd, int rmode, bool sgn, bool to_v, int shift)
+ {
+-    if (rmode == FPROUNDING_ZERO && shift == 0 && !to_v && (sz == FS_S || sz == FS_D) &&
+-        fp_fcvt_int_fast(c, sf, sz, rn, rd, sgn)) {
++    if (shift == 0 && !to_v && (sz == FS_S || sz == FS_D) &&
++        fp_fcvt_int_fast(c, sf, sz, rn, rd, sgn, rmode)) {
+         return true;
+     }
+     macl_slow_begin_lite(c);
+-- 
+2.56.1
+

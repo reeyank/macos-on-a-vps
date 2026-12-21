@@ -1,0 +1,1023 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:21:01 +0000
+Subject: [PATCH 045/225] macl fp: scalar FP forms via TCG's softfloat helpers
+ + inline fmov/abs/neg/fcsel/fmovi
+
+Every scalar FP pattern of the 0x1e/0x1f group is decoded and emitted: the arithmetic, fma,
+min/max, compare, frint, conversion and bfcvt forms call the same softfloat helper as
+translate-a64.c (same fp_status flavour, FPCR.AH selection, rounding-mode override and
+FPCR.NEP merging), and fmov/abs/neg/fcsel/fmovi are inline bit operations. Only exactness
+here; SSE fast paths come next.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 989 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 988 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 70b3474..0067c1f 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -1,10 +1,997 @@
+ /*
+- * MACL engine: scalar floating point (seam: fp). Empty in the skeleton; see spec/13-seam-fp.md.
++ * MACL engine: scalar floating point (seam: fp).
+  * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Every scalar FP form of the 0x1e/0x1f scalar group (fmov all directions, fadd/fsub/fmul/fdiv,
++ * fmadd family, fabs/fneg/fsqrt, fmin/fmax/fminnm/fmaxnm, fcmp/fcmpe/fccmp/fccmpe, fcsel,
++ * fcvt between sizes, scvtf/ucvtf, fcvtzs/fcvtzu and the rounding-mode variants, frint*,
++ * bfcvt, the fixed-point and FEAT_FPRCVT forms, fjcvtzs), with results and FPSR/FPCR-dependent
++ * behaviour identical to TCG: each form mirrors translate-a64.c instruction by instruction and
++ * calls the very same softfloat helper (fp_status flavour, rounding-mode override, FPCR.AH
++ * alternate-handling selection, FPCR.NEP merging and the register high-bit clearing).
++ * Pure bit moves (fmov/abs/neg/fcsel/fmovi) are emitted inline; arithmetic takes the helper
++ * (see fp_fast_* for the guarded SSE/AVX fast paths around it).
+  */
+ #include "macl.h"
++#include "helper.h"
++#include "helper-a64.h"
++
++#define MOFF_FPCR   ((int32_t)offsetof(CPUARMState, vfp.fpcr))
++#define MOFF_FPST(fl) ((int32_t)offsetof(CPUARMState, vfp.fp_status[fl]))
++
++enum { FS_S, FS_D, FS_H };
++
++/* ------------------------------------------------------------- encoders */
++
++static void x_vld(MaclCtx *c, int xmm, int base, int32_t disp)
++{ x_vex_rm(c, 2, 1, 0, 0, 0x6f, xmm, 0, base, disp); }
++static void x_vst(MaclCtx *c, int xmm, int base, int32_t disp)
++{ x_vex_rm(c, 2, 1, 0, 0, 0x7f, xmm, 0, base, disp); }
++static void x_vzero(MaclCtx *c, int xmm)
++{ x_vex_rr(c, 1, 1, 0, 0, 0xef, xmm, xmm, xmm); }
++static void x_btr(MaclCtx *c, int w, int r, int bit)
++{ x_opc(c, 0xba | X_0F, w, 6, 0, r); x_e8(c, 0xc0 | (6 << 3) | (r & 7)); x_e8(c, bit); }
++
++/* -------------------------------------------------------- helpers tables */
++
++static const void *const h_add[3] = {
++    (const void *)HELPER(vfp_adds), (const void *)HELPER(vfp_addd), (const void *)HELPER(vfp_addh),
++};
++static const void *const h_sub[3] = {
++    (const void *)HELPER(vfp_subs), (const void *)HELPER(vfp_subd), (const void *)HELPER(vfp_subh),
++};
++static const void *const h_mul[3] = {
++    (const void *)HELPER(vfp_muls), (const void *)HELPER(vfp_muld), (const void *)HELPER(vfp_mulh),
++};
++static const void *const h_div[3] = {
++    (const void *)HELPER(vfp_divs), (const void *)HELPER(vfp_divd), (const void *)HELPER(vfp_divh),
++};
++static const void *const h_max[3] = {
++    (const void *)HELPER(vfp_maxs), (const void *)HELPER(vfp_maxd), (const void *)HELPER(vfp_maxh),
++};
++static const void *const h_min[3] = {
++    (const void *)HELPER(vfp_mins), (const void *)HELPER(vfp_mind), (const void *)HELPER(vfp_minh),
++};
++static const void *const h_max_ah[3] = {
++    (const void *)HELPER(vfp_ah_maxs), (const void *)HELPER(vfp_ah_maxd), (const void *)HELPER(vfp_ah_maxh),
++};
++static const void *const h_min_ah[3] = {
++    (const void *)HELPER(vfp_ah_mins), (const void *)HELPER(vfp_ah_mind), (const void *)HELPER(vfp_ah_minh),
++};
++static const void *const h_maxnm[3] = {
++    (const void *)HELPER(vfp_maxnums), (const void *)HELPER(vfp_maxnumd), (const void *)HELPER(vfp_maxnumh),
++};
++static const void *const h_minnm[3] = {
++    (const void *)HELPER(vfp_minnums), (const void *)HELPER(vfp_minnumd), (const void *)HELPER(vfp_minnumh),
++};
++static const void *const h_sqrt[3] = {
++    (const void *)HELPER(vfp_sqrts), (const void *)HELPER(vfp_sqrtd), (const void *)HELPER(vfp_sqrth),
++};
++static const void *const h_rint[3] = {
++    (const void *)HELPER(rints), (const void *)HELPER(rintd), (const void *)HELPER(rinth),
++};
++static const void *const h_rintx[3] = {
++    (const void *)HELPER(rints_exact), (const void *)HELPER(rintd_exact), (const void *)HELPER(rinth_exact),
++};
++static const void *const h_frint32[3] = {
++    (const void *)HELPER(frint32_s), (const void *)HELPER(frint32_d), NULL,
++};
++static const void *const h_frint64[3] = {
++    (const void *)HELPER(frint64_s), (const void *)HELPER(frint64_d), NULL,
++};
++static const void *const h_cvtf[2][3] = {
++    { (const void *)HELPER(vfp_uqtos), (const void *)HELPER(vfp_uqtod), (const void *)HELPER(vfp_uqtoh) },
++    { (const void *)HELPER(vfp_sqtos), (const void *)HELPER(vfp_sqtod), (const void *)HELPER(vfp_sqtoh) },
++};
++static const void *const h_muladd[3] = {
++    (const void *)HELPER(vfp_muladds), (const void *)HELPER(vfp_muladdd), (const void *)HELPER(advsimd_muladdh),
++};
++
++/* --------------------------------------------------------------- decoding */
++
++static int raw_esz(uint32_t insn) { return (insn >> 22) & 3; }
++static int hsd_of_raw(int raw)
++{
++    switch (raw) {
++    case 0: return FS_S;
++    case 1: return FS_D;
++    case 3: return FS_H;
++    default: return -1;
++    }
++}
++static int fs_bytes(int sz) { return sz == FS_D ? 8 : sz == FS_S ? 4 : 2; }
++static bool fp16_ok(MaclCtx *c, int sz)
++{
++    return sz != FS_H || dc_isar_feature(aa64_fp16, &c->dc);
++}
++static int fs_fl(int sz) { return sz == FS_H ? FPST_A64_F16 : FPST_A64; }
++
++/* ------------------------------------------------------- V register access */
++
++/* low element of V[v], zero-extended into r (64-bit register) */
++static void v_ld(MaclCtx *c, int sz, int v, int r)
++{
++    int32_t o = MOFF_V(v);
++    switch (sz) {
++    case FS_D: x_ld(c, 1, r, HR_ENV, o); break;
++    case FS_S: x_ld(c, 0, r, HR_ENV, o); break;
++    default:   x_ldzx16(c, r, HR_ENV, o); break;
++    }
++}
++
++/* zero [from, to) of V[rd]; uses RCX and XMM0 as scratch, clobbers EFLAGS */
++static void v_zero(MaclCtx *c, int rd, int from, int to)
++{
++    int32_t base = MOFF_V(rd);
++    int o = from;
++    x_mov_ri(c, HR_RCX, 0);
++    while ((o & 1) && o < to) { x_st8(c, HR_RCX, HR_ENV, base + o); o++; }
++    while ((o & 3) && o + 1 < to) { x_st16(c, HR_RCX, HR_ENV, base + o); o += 2; }
++    if ((o & 3) && o < to) { x_st8(c, HR_RCX, HR_ENV, base + o); o++; }
++    if ((o & 7) && o + 3 < to) { x_st(c, 0, HR_RCX, HR_ENV, base + o); o += 4; }
++    if (o < to && ((o & 15) == 0)) {
++        x_vzero(c, 0);
++        for (; o + 16 <= to; o += 16) {
++            x_vst(c, 0, HR_ENV, base + o);
++        }
++    }
++    for (; o + 8 <= to; o += 8) {
++        x_st(c, 1, HR_RCX, HR_ENV, base + o);
++    }
++    if (o + 4 <= to) { x_st(c, 0, HR_RCX, HR_ENV, base + o); o += 4; }
++    if (o + 2 <= to) { x_st16(c, HR_RCX, HR_ENV, base + o); o += 2; }
++    if (o < to) { x_st8(c, HR_RCX, HR_ENV, base + o); }
++}
++
++static void v_store_low(MaclCtx *c, int rd, int w, int r)
++{
++    int32_t o = MOFF_V(rd);
++    if (w == 8) x_st(c, 1, r, HR_ENV, o);
++    else if (w == 4) x_st(c, 0, r, HR_ENV, o);
++    else x_st16(c, r, HR_ENV, o);
++}
++
++/*
++ * TCG write_fp_{d,s,h}reg(_merging)(rd, mreg, res): res (register) holds the result in its low w
++ * bytes.  mreg < 0: non-merging (clear everything above the element); otherwise honour FPCR.NEP:
++ * merge the rest of the register from mreg and clear bits 128..VL.
++ */
++static void fp_put(MaclCtx *c, int rd, int mreg, int w, int res)
++{
++    if (mreg >= 0 && c->dc.fpcr_nep) {
++        if (mreg != rd) {
++            x_vld(c, 0, HR_ENV, MOFF_V(mreg));
++            x_vst(c, 0, HR_ENV, MOFF_V(rd));
++        }
++        v_zero(c, rd, 16, c->dc.vl);
++        v_store_low(c, rd, w, res);
++    } else {
++        v_store_low(c, rd, w, res);
++        v_zero(c, rd, w, c->dc.vl);
++    }
++}
++
++/* TCG do_fcvt_f destination: whole register cleared unless NEP, then the low element written */
++static void fp_put_elem(MaclCtx *c, int rd, int w, int res)
++{
++    if (!c->dc.fpcr_nep) {
++        v_zero(c, rd, 0, c->dc.vl);
++    }
++    v_store_low(c, rd, w, res);
++}
++
++/* ------------------------------------------------------ helper arg setup */
++
++static void arg_fpst(MaclCtx *c, int reg, int fl)
++{
++    x_lea(c, 1, reg, HR_ENV, MOFF_FPST(fl));
++}
++static void arg_ahp(MaclCtx *c, int reg)
++{
++    x_ld(c, 0, reg, HR_ENV, MOFF_FPCR);
++    x_shift_ri(c, XS_SHR, 0, reg, 26);
++    x_alu_ri(c, XA_AND, 0, reg, 1);
++}
++
++/* ------------------------------------------------------------ sign ops */
++
++static uint64_t f_sign(int sz)
++{
++    return sz == FS_D ? 0x8000000000000000ULL : sz == FS_S ? 0x80000000ULL : 0x8000ULL;
++}
++static uint64_t f_inf(int sz)
++{
++    return sz == FS_D ? 0x7ff0000000000000ULL : sz == FS_S ? 0x7f800000ULL : 0x7c00ULL;
++}
++
++/* r = abs(r), r must be RAX (scratch RCX, RDX) */
++static void fp_abs_rax(MaclCtx *c, int sz)
++{
++    int w = sz == FS_D;
++    uint64_t sign = f_sign(sz);
++    if (!c->dc.fpcr_ah) {
++        x_mov_ri(c, HR_RCX, ~sign);
++        x_alu_rr(c, XA_AND, w, HR_RAX, HR_RCX);
++        return;
++    }
++    x_mov_rr(c, w, HR_RDX, HR_RAX);
++    x_btr(c, w, HR_RAX, w ? 63 : sz == FS_S ? 31 : 15);
++    x_mov_ri(c, HR_RCX, f_inf(sz));
++    x_alu_rr(c, XA_CMP, w, HR_RAX, HR_RCX);
++    int j = x_jcc(c, XC_A);
++    int j2 = x_jmp(c);
++    x_patch_here(c, j);
++    x_mov_rr(c, w, HR_RAX, HR_RDX);
++    x_patch_here(c, j2);
++}
++
++/* r = -r, r must be RAX (scratch RCX, RDX) */
++static void fp_neg_rax(MaclCtx *c, int sz)
++{
++    int w = sz == FS_D;
++    uint64_t sign = f_sign(sz);
++    if (!c->dc.fpcr_ah) {
++        x_mov_ri(c, HR_RCX, sign);
++        x_alu_rr(c, XA_XOR, w, HR_RAX, HR_RCX);
++        return;
++    }
++    x_mov_rr(c, w, HR_RDX, HR_RAX);
++    x_btr(c, w, HR_RAX, w ? 63 : sz == FS_S ? 31 : 15);
++    x_mov_ri(c, HR_RCX, f_inf(sz));
++    x_alu_rr(c, XA_CMP, w, HR_RAX, HR_RCX);
++    int j = x_jcc(c, XC_A);
++    x_mov_ri(c, HR_RCX, sign);
++    x_alu_rr(c, XA_XOR, w, HR_RAX, HR_RCX);
++    int j2 = x_jmp(c);
++    x_patch_here(c, j);
++    x_mov_rr(c, w, HR_RAX, HR_RDX);
++    x_patch_here(c, j2);
++}
++
++/* -------------------------------------------------------- compare helper */
++
++/* helper call + env NZCV update; macl_slow_begin must already have run */
++static void emit_fcmp_body(MaclCtx *c, int sz, int rn, int rm, bool with_zero, bool signal)
++{
++    const void *fn;
++    if (sz == FS_D) {
++        fn = signal ? (const void *)HELPER(vfp_cmped_a64) : (const void *)HELPER(vfp_cmpd_a64);
++    } else if (sz == FS_S) {
++        fn = signal ? (const void *)HELPER(vfp_cmpes_a64) : (const void *)HELPER(vfp_cmps_a64);
++    } else {
++        fn = signal ? (const void *)HELPER(vfp_cmpeh_a64) : (const void *)HELPER(vfp_cmph_a64);
++    }
++    v_ld(c, sz, rn, HR_RDI);
++    if (with_zero) {
++        x_mov_ri(c, HR_RSI, 0);
++    } else {
++        v_ld(c, sz, rm, HR_RSI);
++    }
++    arg_fpst(c, HR_RDX, fs_fl(sz));
++    x_call_abs(c, fn);
++    /* flags in eax: N=b31 Z=b30 C=b29 V=b28; env: NF=b31 ZF=(Z==0) CF=b29 VF=b31 */
++    x_mov_rr(c, 0, HR_RDX, HR_RAX);
++    x_mov_rr(c, 0, HR_RCX, HR_RDX);
++    x_alu_ri(c, XA_AND, 0, HR_RCX, (int32_t)0x80000000u);
++    x_st(c, 0, HR_RCX, HR_ENV, MOFF_NF);
++    x_mov_rr(c, 0, HR_RCX, HR_RDX);
++    x_shift_ri(c, XS_SHR, 0, HR_RCX, 30);
++    x_alu_ri(c, XA_AND, 0, HR_RCX, 1);
++    x_alu_ri(c, XA_XOR, 0, HR_RCX, 1);
++    x_st(c, 0, HR_RCX, HR_ENV, MOFF_ZF);
++    x_mov_rr(c, 0, HR_RCX, HR_RDX);
++    x_shift_ri(c, XS_SHR, 0, HR_RCX, 29);
++    x_alu_ri(c, XA_AND, 0, HR_RCX, 1);
++    x_st(c, 0, HR_RCX, HR_ENV, MOFF_CF);
++    x_mov_rr(c, 0, HR_RCX, HR_RDX);
++    x_shift_ri(c, XS_SHL, 0, HR_RCX, 3);
++    x_alu_ri(c, XA_AND, 0, HR_RCX, (int32_t)0x80000000u);
++    x_st(c, 0, HR_RCX, HR_ENV, MOFF_VF);
++    macl_slow_end(c, -1);
++}
++
++static void emit_fcmp_call(MaclCtx *c, int sz, int rn, int rm, bool with_zero, bool signal)
++{
++    macl_slow_begin(c);
++    emit_fcmp_body(c, sz, rn, rm, with_zero, signal);
++}
++
++static void set_nzcv_imm(MaclCtx *c, int nzcv)
++{
++    int n = (nzcv >> 3) & 1, z = (nzcv >> 2) & 1, cy = (nzcv >> 1) & 1, v = nzcv & 1;
++    x_st_i(c, 0, HR_ENV, MOFF_NF, (int32_t)((uint32_t)n << 31));
++    x_st_i(c, 0, HR_ENV, MOFF_ZF, z ? 0 : 1);
++    x_st_i(c, 0, HR_ENV, MOFF_CF, cy);
++    x_st_i(c, 0, HR_ENV, MOFF_VF, (int32_t)((uint32_t)v << 31));
++}
++
++/* ---------------------------------------------------------- scalar 3 same */
++
++static bool tr_fp3same(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sz = hsd_of_raw(raw_esz(insn));
++    int rn = (insn >> 5) & 31, rd = insn & 31, rm = (insn >> 16) & 31;
++    int op = (insn >> 10) & 0x3f;
++    const void *fn;
++    bool neg = false;
++
++    if ((insn & 0xff000000) != 0x1e000000) {
++        return false;
++    }
++    if (sz < 0 || !fp16_ok(c, sz)) {
++        return false;
++    }
++    switch (op) {
++    case 0x0a: fn = h_add[sz]; break;
++    case 0x0e: fn = h_sub[sz]; break;
++    case 0x06: fn = h_div[sz]; break;
++    case 0x02: fn = h_mul[sz]; break;
++    case 0x22: fn = h_mul[sz]; neg = true; break;
++    case 0x12: fn = c->dc.fpcr_ah ? h_max_ah[sz] : h_max[sz]; break;
++    case 0x16: fn = c->dc.fpcr_ah ? h_min_ah[sz] : h_min[sz]; break;
++    case 0x1a: fn = h_maxnm[sz]; break;
++    case 0x1e: fn = h_minnm[sz]; break;
++    default: return false;
++    }
++    macl_slow_begin(c);
++    v_ld(c, sz, rn, HR_RDI);
++    v_ld(c, sz, rm, HR_RSI);
++    arg_fpst(c, HR_RDX, fs_fl(sz));
++    x_call_abs(c, fn);
++    if (neg) {
++        fp_neg_rax(c, sz);
++    }
++    fp_put(c, rd, rn, fs_bytes(sz), HR_RAX);
++    macl_slow_end(c, -1);
++    return true;
++}
++
++/* ----------------------------------------------------------- 3 source fma */
++
++static bool tr_fmadd(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sz = hsd_of_raw(raw_esz(insn));
++    int rn = (insn >> 5) & 31, rd = insn & 31, rm = (insn >> 16) & 31, ra = (insn >> 10) & 31;
++    int b21 = (insn >> 21) & 1, b15 = (insn >> 15) & 1;
++    bool neg_a = b21, neg_n = b21 ^ b15;
++
++    if ((insn & 0xff000000) != 0x1f000000) {
++        return false;
++    }
++    if (sz < 0 || !fp16_ok(c, sz)) {
++        return false;
++    }
++    macl_slow_begin(c);
++    v_ld(c, sz, rn, HR_RDI);
++    if (neg_n) {
++        /* negate RDI: move to RAX, flip there, move back */
++        x_mov_rr(c, sz == FS_D, HR_RAX, HR_RDI);
++        fp_neg_rax(c, sz);
++        x_mov_rr(c, sz == FS_D, HR_RDI, HR_RAX);
++    }
++    v_ld(c, sz, rm, HR_RSI);
++    v_ld(c, sz, ra, HR_RDX);
++    if (neg_a) {
++        x_mov_rr(c, sz == FS_D, HR_RAX, HR_RDX);
++        fp_neg_rax(c, sz);
++        x_mov_rr(c, sz == FS_D, HR_RDX, HR_RAX);
++    }
++    arg_fpst(c, HR_RCX, fs_fl(sz));
++    x_call_abs(c, h_muladd[sz]);
++    fp_put(c, rd, ra, fs_bytes(sz), HR_RAX);
++    macl_slow_end(c, -1);
++    return true;
++}
++
++/* ---------------------------------------------------------------- fcsel */
++
++static bool tr_fcsel(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sz = hsd_of_raw(raw_esz(insn));
++    int rn = (insn >> 5) & 31, rd = insn & 31, rm = (insn >> 16) & 31, cond = (insn >> 12) & 15;
++    int cc;
++
++    if ((insn & 0xff000000) != 0x1e000000 || ((insn >> 10) & 3) != 3) {
++        return false;
++    }
++    if (sz < 0 || !fp16_ok(c, sz)) {
++        return false;
++    }
++    cc = macl_cond(c, cond);
++    if (cc == XC_ALWAYS) {
++        v_ld(c, sz, rn, HR_RAX);
++    } else if (cc == XC_NEVER) {
++        v_ld(c, sz, rm, HR_RAX);
++    } else {
++        v_ld(c, sz, rm, HR_RAX);
++        v_ld(c, sz, rn, HR_RDX);
++        x_cmov(c, cc, 1, HR_RAX, HR_RDX);
++    }
++    fp_put(c, rd, -1, 8, HR_RAX);
++    return true;
++}
++
++/* ------------------------------------------------------- compare / ccmp */
++
++static bool tr_fcmp(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sz = hsd_of_raw(raw_esz(insn));
++    int rn = (insn >> 5) & 31, rm = (insn >> 16) & 31;
++    bool e = (insn >> 4) & 1, z = (insn >> 3) & 1;
++
++    if ((insn & 0xff000000) != 0x1e000000 || (insn & 0xfc00) != 0x2000 || (insn & 7) != 0) {
++        return false;
++    }
++    if (sz < 0 || !fp16_ok(c, sz)) {
++        return false;
++    }
++    emit_fcmp_call(c, sz, rn, rm, z, e);
++    return true;
++}
++
++static bool tr_fccmp(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sz = hsd_of_raw(raw_esz(insn));
++    int rn = (insn >> 5) & 31, rm = (insn >> 16) & 31, cond = (insn >> 12) & 15;
++    bool e = (insn >> 4) & 1;
++    int nzcv = insn & 15;
++    int xcc;
++
++    if ((insn & 0xff000000) != 0x1e000000 || ((insn >> 10) & 3) != 1) {
++        return false;
++    }
++    if (sz < 0 || !fp16_ok(c, sz)) {
++        return false;
++    }
++    if (cond >= 14) {
++        emit_fcmp_call(c, sz, rn, rm, false, e);
++        return true;
++    }
++    xcc = macl_cond(c, cond);
++    if (xcc == XC_ALWAYS) {
++        emit_fcmp_call(c, sz, rn, rm, false, e);
++        return true;
++    }
++    if (xcc == XC_NEVER) {
++        set_nzcv_imm(c, nzcv);
++        c->st.fl_state = MFL_ENV;
++        return true;
++    }
++    {
++        int j, j2;
++        /* slow_begin before the branch: its register stores must run on both paths; it keeps
++         * host EFLAGS intact, so xcc is still valid when the branch is emitted. */
++        macl_slow_begin(c);
++        j = x_jcc(c, xcc ^ 1);      /* condition false: take the immediate NZCV */
++        emit_fcmp_body(c, sz, rn, rm, false, e);
++        j2 = x_jmp(c);
++        x_patch_here(c, j);
++        set_nzcv_imm(c, nzcv);
++        x_patch_here(c, j2);
++        c->st.fl_state = MFL_ENV;
++    }
++    return true;
++}
++
++/* ----------------------------------------------------- fmov immediate */
++
++static bool tr_fmovi(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sz = hsd_of_raw(raw_esz(insn));
++    int rd = insn & 31;
++    uint8_t imm8 = (insn >> 13) & 0xff;
++    uint64_t imm;
++
++    if ((insn & 0xff000000) != 0x1e000000 || (insn & 0x1c00) != 0x1000 || (insn & 0x3e0) != 0) {
++        return false;
++    }
++    if (sz < 0 || !fp16_ok(c, sz)) {
++        return false;
++    }
++    imm = vfp_expand_imm(sz == FS_D ? MO_64 : sz == FS_S ? MO_32 : MO_16, imm8);
++    x_mov_ri(c, HR_RAX, imm);
++    x_st(c, 1, HR_RAX, HR_ENV, MOFF_V(rd));
++    v_zero(c, rd, 8, c->dc.vl);
++    return true;
++}
++
++/* ---------------------------------------------------- 1-source forms */
++
++static void call_un1_rm(MaclCtx *c, const void *fn, int sz, int rn, int fl, int rmode)
++{
++    macl_slow_begin(c);
++    if (rmode >= 0) {
++        x_alu_ri(c, XA_SUB, 1, HR_RSP, 16);
++        x_mov_ri(c, HR_RDI, (uint64_t)arm_rmode_to_sf(rmode));
++        arg_fpst(c, HR_RSI, fl);
++        x_call_abs(c, (const void *)HELPER(set_rmode));
++        x_st(c, 0, HR_RAX, HR_RSP, 0);
++        v_ld(c, sz, rn, HR_RDI);
++        arg_fpst(c, HR_RSI, fl);
++        x_call_abs(c, fn);
++        x_st(c, 1, HR_RAX, HR_RSP, 8);
++        x_ld(c, 0, HR_RDI, HR_RSP, 0);
++        arg_fpst(c, HR_RSI, fl);
++        x_call_abs(c, (const void *)HELPER(set_rmode));
++        x_ld(c, 1, HR_RAX, HR_RSP, 8);
++        x_alu_ri(c, XA_ADD, 1, HR_RSP, 16);
++    } else {
++        v_ld(c, sz, rn, HR_RDI);
++        arg_fpst(c, HR_RSI, fl);
++        x_call_abs(c, fn);
++    }
++}
++
++static bool tr_fp1(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int op6 = (insn >> 15) & 0x3f;
++    int raw = raw_esz(insn);
++    int sz = hsd_of_raw(raw);
++    int rn = (insn >> 5) & 31, rd = insn & 31;
++    const void *fn = NULL;
++    int rmode = -1;
++    int fl;
++
++    if ((insn & 0xff000000) != 0x1e000000 || (insn & 0x7c00) != 0x4000 || sz < 0) {
++        return false;
++    }
++
++    switch (op6) {
++    case 0x00:  /* FMOV_s (scalar, register) */
++        if (sz < 0 || !fp16_ok(c, sz)) {
++            return false;
++        }
++        v_ld(c, sz, rn, HR_RAX);
++        fp_put(c, rd, -1, fs_bytes(sz), HR_RAX);
++        return true;
++    case 0x01:  /* FABS_s */
++    case 0x02:  /* FNEG_s */
++        if (sz < 0 || !fp16_ok(c, sz)) {
++            return false;
++        }
++        v_ld(c, sz, rn, HR_RAX);
++        if (op6 == 0x01) {
++            fp_abs_rax(c, sz);
++        } else {
++            fp_neg_rax(c, sz);
++        }
++        /* do_fp1_scalar_int merging: h writes 4 bytes (write_fp_sreg_merging) */
++        fp_put(c, rd, rd, sz == FS_H ? 4 : fs_bytes(sz), HR_RAX);
++        return true;
++    case 0x03:  /* FSQRT_s */
++        if (sz < 0 || !fp16_ok(c, sz)) {
++            return false;
++        }
++        fn = h_sqrt[sz];
++        break;
++    case 0x08: fn = h_rint[sz]; rmode = FPROUNDING_TIEEVEN; break;
++    case 0x09: fn = h_rint[sz]; rmode = FPROUNDING_POSINF; break;
++    case 0x0a: fn = h_rint[sz]; rmode = FPROUNDING_NEGINF; break;
++    case 0x0b: fn = h_rint[sz]; rmode = FPROUNDING_ZERO; break;
++    case 0x0c: fn = h_rint[sz]; rmode = FPROUNDING_TIEAWAY; break;
++    case 0x0e: fn = h_rintx[sz]; break;
++    case 0x0f: fn = h_rint[sz]; break;
++    case 0x06:  /* BFCVT_s (encoded with raw bits 01, single precision) */
++        if (raw != 1 || !dc_isar_feature(aa64_bf16, &c->dc)) {
++            return false;
++        }
++        fl = c->dc.fpcr_ah ? FPST_AH : FPST_A64;
++        macl_slow_begin(c);
++        v_ld(c, FS_S, rn, HR_RDI);
++        arg_fpst(c, HR_RSI, fl);
++        x_call_abs(c, (const void *)HELPER(bfcvt));
++        fp_put(c, rd, rd, 2, HR_RAX);
++        macl_slow_end(c, -1);
++        return true;
++    case 0x10: case 0x11: case 0x12: case 0x13:   /* FRINT32Z/X, FRINT64Z/X */
++        if (!dc_isar_feature(aa64_frint, &c->dc) || sz == FS_H) {
++            return false;
++        }
++        if (op6 == 0x10 || op6 == 0x12) {
++            rmode = FPROUNDING_ZERO;
++        }
++        fn = (op6 < 0x12) ? h_frint32[sz] : h_frint64[sz];
++        break;
++    case 0x05:  /* FCVT_s_ds (raw 00) / FCVT_s_dh (raw 11) */
++        if (raw == 0) {
++            macl_slow_begin(c);
++            v_ld(c, FS_S, rn, HR_RDI);
++            arg_fpst(c, HR_RSI, FPST_A64);
++            x_call_abs(c, (const void *)HELPER(vfp_fcvtds));
++            fp_put(c, rd, rd, 8, HR_RAX);
++            macl_slow_end(c, -1);
++            return true;
++        }
++        if (raw == 3 && fp16_ok(c, FS_H)) {
++            macl_slow_begin(c);
++            v_ld(c, FS_H, rn, HR_RDI);
++            arg_fpst(c, HR_RSI, FPST_A64_F16);
++            arg_ahp(c, HR_RDX);
++            x_call_abs(c, (const void *)HELPER(vfp_fcvt_f16_to_f64));
++            fp_put(c, rd, rd, 8, HR_RAX);
++            macl_slow_end(c, -1);
++            return true;
++        }
++        return false;
++    case 0x07:  /* FCVT_s_hs (raw 00) / FCVT_s_hd (raw 01) */
++        if (raw == 0) {
++            macl_slow_begin(c);
++            v_ld(c, FS_S, rn, HR_RDI);
++            arg_fpst(c, HR_RSI, FPST_A64);
++            arg_ahp(c, HR_RDX);
++            x_call_abs(c, (const void *)HELPER(vfp_fcvt_f32_to_f16));
++            fp_put(c, rd, rd, 2, HR_RAX);
++            macl_slow_end(c, -1);
++            return true;
++        }
++        if (raw == 1 && fp16_ok(c, FS_H)) {
++            macl_slow_begin(c);
++            v_ld(c, FS_D, rn, HR_RDI);
++            arg_fpst(c, HR_RSI, FPST_A64);
++            arg_ahp(c, HR_RDX);
++            x_call_abs(c, (const void *)HELPER(vfp_fcvt_f64_to_f16));
++            fp_put(c, rd, rd, 2, HR_RAX);
++            macl_slow_end(c, -1);
++            return true;
++        }
++        return false;
++    case 0x04:  /* FCVT_s_sd (raw 01) / FCVT_s_sh (raw 11) */
++        if (raw == 1) {
++            macl_slow_begin(c);
++            v_ld(c, FS_D, rn, HR_RDI);
++            arg_fpst(c, HR_RSI, FPST_A64);
++            x_call_abs(c, (const void *)HELPER(vfp_fcvtsd));
++            fp_put(c, rd, rd, 4, HR_RAX);
++            macl_slow_end(c, -1);
++            return true;
++        }
++        if (raw == 3 && fp16_ok(c, FS_H)) {
++            macl_slow_begin(c);
++            v_ld(c, FS_H, rn, HR_RDI);
++            arg_fpst(c, HR_RSI, FPST_A64_F16);
++            arg_ahp(c, HR_RDX);
++            x_call_abs(c, (const void *)HELPER(vfp_fcvt_f16_to_f32));
++            fp_put(c, rd, rd, 4, HR_RAX);
++            macl_slow_end(c, -1);
++            return true;
++        }
++        return false;
++    default:
++        return false;
++    }
++    if (sz < 0 || !fp16_ok(c, sz)) {
++        return false;
++    }
++    call_un1_rm(c, fn, sz, rn, fs_fl(sz), rmode);
++    fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
++    macl_slow_end(c, -1);
++    return true;
++}
++
++/* -------------------------------------------------------- conversions */
++
++static bool tr_cvtf_g(MaclCtx *c, int sf, int sz, int shift, int rn, int rd, bool sgn)
++{
++    if (sz < 0 || !fp16_ok(c, sz)) {
++        return false;
++    }
++    macl_slow_begin(c);
++    if (rn == 31) {
++        x_mov_ri(c, HR_RDI, 0);
++    } else if (sf) {
++        macl_arg_gpr(c, HR_RDI, rn);
++    } else if (sgn) {
++        x_ldsx32(c, HR_RDI, HR_ENV, MOFF_X(rn));
++    } else {
++        x_ld(c, 0, HR_RDI, HR_ENV, MOFF_X(rn));
++    }
++    x_mov_ri(c, HR_RSI, (uint32_t)shift);
++    arg_fpst(c, HR_RDX, fs_fl(sz));
++    x_call_abs(c, h_cvtf[sgn ? 1 : 0][sz]);
++    fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
++    macl_slow_end(c, -1);
++    return true;
++}
++
++static bool tr_cvtf_f(MaclCtx *c, int sf, int sz, int shift, int rn, int rd, bool sgn)
++{
++    if (!dc_isar_feature(aa64_fprcvt, &c->dc)) {
++        return false;
++    }
++    if (sz < 0 || !fp16_ok(c, sz)) {
++        return false;
++    }
++    macl_slow_begin(c);
++    if (sf) {
++        x_ld(c, 1, HR_RDI, HR_ENV, MOFF_V(rn));
++    } else if (sgn) {
++        x_ldsx32(c, HR_RDI, HR_ENV, MOFF_V(rn));
++    } else {
++        x_ld(c, 0, HR_RDI, HR_ENV, MOFF_V(rn));
++    }
++    x_mov_ri(c, HR_RSI, (uint32_t)shift);
++    arg_fpst(c, HR_RDX, fs_fl(sz));
++    x_call_abs(c, h_cvtf[sgn ? 1 : 0][sz]);
++    fp_put(c, rd, rd, fs_bytes(sz), HR_RAX);
++    macl_slow_end(c, -1);
++    return true;
++}
++
++/* FCVT* (scalar convert float to integer, with rounding-mode override) */
++static bool tr_fcvt_rd(MaclCtx *c, int sf, int sz, int rn, int rd, int rmode, bool sgn, bool to_v, int shift)
++{
++    int fl = fs_fl(sz);
++    const void *fn;
++    bool via_i32 = false;
++    bool dst64 = sf;
++
++    switch (sz) {
++    case FS_D:
++        fn = dst64 ? (sgn ? (const void *)HELPER(vfp_tosqd) : (const void *)HELPER(vfp_touqd))
++                   : (sgn ? (const void *)HELPER(vfp_tosld) : (const void *)HELPER(vfp_tould));
++        break;
++    case FS_S:
++        if (dst64) {
++            fn = sgn ? (const void *)HELPER(vfp_tosqs) : (const void *)HELPER(vfp_touqs);
++        } else {
++            fn = sgn ? (const void *)HELPER(vfp_tosls) : (const void *)HELPER(vfp_touls);
++            via_i32 = true;
++        }
++        break;
++    default:
++        if (dst64) {
++            fn = sgn ? (const void *)HELPER(vfp_tosqh) : (const void *)HELPER(vfp_touqh);
++        } else {
++            fn = sgn ? (const void *)HELPER(vfp_toslh) : (const void *)HELPER(vfp_toulh);
++            via_i32 = true;
++        }
++        break;
++    }
++
++    macl_slow_begin(c);
++    x_alu_ri(c, XA_SUB, 1, HR_RSP, 16);
++    x_mov_ri(c, HR_RDI, (uint64_t)arm_rmode_to_sf(rmode));
++    arg_fpst(c, HR_RSI, fl);
++    x_call_abs(c, (const void *)HELPER(set_rmode));
++    x_st(c, 0, HR_RAX, HR_RSP, 0);
++    v_ld(c, sz, rn, HR_RDI);
++    x_mov_ri(c, HR_RSI, (uint32_t)shift);
++    arg_fpst(c, HR_RDX, fl);
++    x_call_abs(c, fn);
++    if (via_i32) {
++        x_mov_rr(c, 0, HR_RAX, HR_RAX);
++    }
++    x_st(c, 1, HR_RAX, HR_RSP, 8);
++    x_ld(c, 0, HR_RDI, HR_RSP, 0);
++    arg_fpst(c, HR_RSI, fl);
++    x_call_abs(c, (const void *)HELPER(set_rmode));
++    x_ld(c, 1, HR_RAX, HR_RSP, 8);
++    x_alu_ri(c, XA_ADD, 1, HR_RSP, 16);
++    if (to_v) {
++        fp_put_elem(c, rd, dst64 ? 8 : 4, HR_RAX);
++    }
++    macl_slow_end(c, -1);
++    if (!to_v && rd != 31) {
++        int hd = macl_wx(c, rd);
++        x_mov_rr(c, sf ? 1 : 0, hd, HR_RAX);
++    }
++    return true;
++}
++
++static bool tr_fjcvtzs(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int rn = (insn >> 5) & 31, rd = insn & 31;
++
++    if (!dc_isar_feature(aa64_jscvt, &c->dc)) {
++        return false;
++    }
++    macl_slow_begin(c);
++    v_ld(c, FS_D, rn, HR_RDI);
++    arg_fpst(c, HR_RSI, FPST_A64);
++    x_call_abs(c, (const void *)HELPER(fjcvtzs));
++    x_mov_rr(c, 1, HR_RCX, HR_RAX);
++    x_shift_ri(c, XS_SHR, 1, HR_RCX, 32);
++    x_st(c, 0, HR_RCX, HR_ENV, MOFF_ZF);
++    x_st_i(c, 0, HR_ENV, MOFF_NF, 0);
++    x_st_i(c, 0, HR_ENV, MOFF_CF, 0);
++    x_st_i(c, 0, HR_ENV, MOFF_VF, 0);
++    macl_slow_end(c, -1);
++    if (rd != 31) {
++        int hd = macl_wx(c, rd);
++        x_mov_rr(c, 0, hd, HR_RAX);
++    }
++    c->st.fl_state = MFL_ENV;
++    return true;
++}
++
++static bool tr_fmov_from_v(MaclCtx *c, int rn, int rd, int bits, bool upper)
++{
++    int hd;
++    if (rd == 31) {
++        return true;
++    }
++    hd = macl_wx(c, rd);
++    if (bits == 64) {
++        x_ld(c, 1, hd, HR_ENV, MOFF_V(rn) + (upper ? 8 : 0));
++    } else if (bits == 32) {
++        x_ld(c, 0, hd, HR_ENV, MOFF_V(rn));
++    } else {
++        x_ldzx16(c, hd, HR_ENV, MOFF_V(rn));
++    }
++    return true;
++}
++
++static bool tr_fmov_to_v(MaclCtx *c, int rn, int rd, int bits, bool upper)
++{
++    int hr;
++    if (rn == 31) {
++        x_mov_ri(c, HR_RCX, 0);
++        hr = HR_RCX;
++    } else {
++        hr = macl_rx(c, rn);
++    }
++    if (bits == 64) {
++        x_st(c, 1, hr, HR_ENV, MOFF_V(rd) + (upper ? 8 : 0));
++    } else if (bits == 32) {
++        x_st(c, 0, hr, HR_ENV, MOFF_V(rd));
++    } else {
++        x_st16(c, hr, HR_ENV, MOFF_V(rd));
++    }
++    v_zero(c, rd, upper ? 16 : bits / 8, c->dc.vl);
++    return true;
++}
++
++static bool tr_cvt(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = (insn >> 31) & 1;
++    int raw = raw_esz(insn);
++    int sz = hsd_of_raw(raw);
++    int op6 = (insn >> 16) & 0x3f;
++    int rn = (insn >> 5) & 31, rd = insn & 31;
++
++    if (op6 < 0x20) {
++        int shift;
++        if (sf == 0 && !(insn & 0x8000)) {
++            return false;
++        }
++        shift = sf ? 64 - (int)((insn >> 10) & 0x3f) : 32 - (int)((insn >> 10) & 0x1f);
++        switch (op6) {
++        case 0x02: return tr_cvtf_g(c, sf, sz, shift, rn, rd, true);
++        case 0x03: return tr_cvtf_g(c, sf, sz, shift, rn, rd, false);
++        case 0x18: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_ZERO, true, false, shift) : false;
++        case 0x19: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_ZERO, false, false, shift) : false;
++        default: return false;
++        }
++    }
++    if ((insn & 0xfc00) != 0) {
++        return false;
++    }
++    switch (op6) {
++    case 0x22: return tr_cvtf_g(c, sf, sz, 0, rn, rd, true);
++    case 0x23: return tr_cvtf_g(c, sf, sz, 0, rn, rd, false);
++    case 0x20: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_TIEEVEN, true, false, 0) : false;
++    case 0x21: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_TIEEVEN, false, false, 0) : false;
++    case 0x28: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_POSINF, true, false, 0) : false;
++    case 0x29: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_POSINF, false, false, 0) : false;
++    case 0x30: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_NEGINF, true, false, 0) : false;
++    case 0x31: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_NEGINF, false, false, 0) : false;
++    case 0x38: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_ZERO, true, false, 0) : false;
++    case 0x39: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_ZERO, false, false, 0) : false;
++    case 0x24: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_TIEAWAY, true, false, 0) : false;
++    case 0x25: return sz >= 0 ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_TIEAWAY, false, false, 0) : false;
++    case 0x3c: return tr_cvtf_f(c, sf, sz, 0, rn, rd, true);
++    case 0x3d: return tr_cvtf_f(c, sf, sz, 0, rn, rd, false);
++    case 0x2a: return sz >= 0 && dc_isar_feature(aa64_fprcvt, &c->dc)
++                    ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_TIEEVEN, true, true, 0) : false;
++    case 0x2b: return sz >= 0 && dc_isar_feature(aa64_fprcvt, &c->dc)
++                    ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_TIEEVEN, false, true, 0) : false;
++    case 0x32: return sz >= 0 && dc_isar_feature(aa64_fprcvt, &c->dc)
++                    ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_POSINF, true, true, 0) : false;
++    case 0x33: return sz >= 0 && dc_isar_feature(aa64_fprcvt, &c->dc)
++                    ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_POSINF, false, true, 0) : false;
++    case 0x34: return sz >= 0 && dc_isar_feature(aa64_fprcvt, &c->dc)
++                    ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_NEGINF, true, true, 0) : false;
++    case 0x35: return sz >= 0 && dc_isar_feature(aa64_fprcvt, &c->dc)
++                    ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_NEGINF, false, true, 0) : false;
++    case 0x36: return sz >= 0 && dc_isar_feature(aa64_fprcvt, &c->dc)
++                    ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_ZERO, true, true, 0) : false;
++    case 0x37: return sz >= 0 && dc_isar_feature(aa64_fprcvt, &c->dc)
++                    ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_ZERO, false, true, 0) : false;
++    case 0x3a: return sz >= 0 && dc_isar_feature(aa64_fprcvt, &c->dc)
++                    ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_TIEAWAY, true, true, 0) : false;
++    case 0x3b: return sz >= 0 && dc_isar_feature(aa64_fprcvt, &c->dc)
++                    ? tr_fcvt_rd(c, sf, sz, rn, rd, FPROUNDING_TIEAWAY, false, true, 0) : false;
++    case 0x26:  /* FMOV_ws / FMOV_xd / FMOV_xh */
++        if ((sf == 0 && raw == 0) || (sf == 1 && raw == 1)) {
++            return tr_fmov_from_v(c, rn, rd, sf ? 64 : 32, false);
++        }
++        if (raw == 3) {
++            if (!dc_isar_feature(aa64_fp16, &c->dc)) {
++                return false;
++            }
++            return tr_fmov_from_v(c, rn, rd, 16, false);
++        }
++        return false;
++    case 0x27:  /* FMOV_sw / FMOV_dx / FMOV_hx */
++        if ((sf == 0 && raw == 0) || (sf == 1 && raw == 1)) {
++            return tr_fmov_to_v(c, rn, rd, sf ? 64 : 32, false);
++        }
++        if (raw == 3) {
++            if (!dc_isar_feature(aa64_fp16, &c->dc)) {
++                return false;
++            }
++            return tr_fmov_to_v(c, rn, rd, 16, false);
++        }
++        return false;
++    case 0x2e:
++        if (sf != 1 || raw != 2) {
++            return false;
++        }
++        return tr_fmov_from_v(c, rn, rd, 64, true);
++    case 0x2f:
++        if (sf != 1 || raw != 2) {
++            return false;
++        }
++        return tr_fmov_to_v(c, rn, rd, 64, true);
++    case 0x3e:
++        if (sf != 0 || raw != 1) {
++            return false;
++        }
++        return tr_fjcvtzs(c);
++    default:
++        return false;
++    }
++}
++
++/* --------------------------------------------------------------- driver */
+ 
+ bool macl_tr_fp(MaclCtx *c)
+ {
++    uint32_t insn = c->insn;
++    uint32_t op6 = (insn >> 16) & 0x3f;
++
++    if (c->dc.fp_excp_el != 0) {
++        return false;
++    }
++    if ((insn & 0x5f000000) == 0x1f000000) {
++        return tr_fmadd(c);
++    }
++    if ((insn & 0x5f000000) != 0x1e000000) {
++        return false;
++    }
++    if (op6 < 0x20) {
++        return tr_cvt(c);
++    }
++    switch ((insn >> 10) & 3) {
++    case 2:
++        return tr_fp3same(c);
++    case 3:
++        return tr_fcsel(c);
++    case 1:
++        return tr_fccmp(c);
++    default:
++        break;
++    }
++    if ((insn & 0xfc00) == 0) {
++        return tr_cvt(c);
++    }
++    if ((insn & 0x7c00) == 0x4000) {
++        return tr_fp1(c);
++    }
++    if ((insn & 0x1c00) == 0x1000) {
++        return tr_fmovi(c);
++    }
++    if ((insn & 0xfc00) == 0x2000) {
++        return tr_fcmp(c);
++    }
+     return false;
+ }
+-- 
+2.56.1
+

@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:36:35 +0000
+Subject: [PATCH 001/225] import: qemu-reims-vgpu-allow-old-kernel.patch
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ hw/display/reims-graphics-pci.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/reims-graphics-pci.c b/hw/display/reims-graphics-pci.c
+index 5fefe2f..2ffbb97 100644
+--- a/hw/display/reims-graphics-pci.c
++++ b/hw/display/reims-graphics-pci.c
+@@ -3082,7 +3082,8 @@ static bool reims_graphics_linux_floor(Error **errp)
+     if (uname(&uts) != 0) {
+         pstrcpy(uts.release, sizeof(uts.release), "unknown");
+     }
+-    if (!qemu_linux_release_meets_floor(uts.release)) {
++    if (!getenv("REIMS_ALLOW_OLD_KERNEL") &&
++        !qemu_linux_release_meets_floor(uts.release)) {
+         error_setg(errp, "%s: this host runs Linux %s, and the device needs "
+                    "Linux 7.2 or later: before 7.2 a udmabuf over large pages "
+                    "is malformed, and an AMD GPU is bound to the wrong pages "
+-- 
+2.56.1
+

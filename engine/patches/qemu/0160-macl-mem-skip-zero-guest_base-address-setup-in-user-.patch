@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:23:14 +0000
+Subject: [PATCH 160/225] macl/mem: skip zero guest_base address setup in user
+ mode
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 95 ++++++++++++++++++++++++++--------
+ 1 file changed, 73 insertions(+), 22 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index f3b3473..bbf3d26 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -740,7 +740,9 @@ static void user_addr_a(MaclCtx *c, MemOp mop, int type)
+         x_call_abs(c, macl_user_unaligned);
+         x_patch_here(c, j);
+     }
+-    x_mov_ri(c, HR_RCX, guest_base);
++    if (guest_base) {
++        x_mov_ri(c, HR_RCX, guest_base);
++    }
+ }
+ #define user_addr(c) user_addr_a(c, mop, MMU_DATA_LOAD)
+ 
+@@ -751,14 +753,20 @@ static void u_load(MaclCtx *c, int dst, int size, bool sign, bool ext64, int dis
+     static const int zx[] = { 0xb6 | X_0F, 0xb7 | X_0F, 0x8b, 0x8b };
+     static const int sx[] = { 0xbe | X_0F, 0xbf | X_0F, 0x63, 0x8b };
+ 
++    int op, w = 0;
+     if (sign && size < 3) {
+         if (size == 2 && !ext64) {
+-            x_rmx(c, 0x8b, 0, dst, HOSTMEM, disp);
++            op = 0x8b; w = 0;
+         } else {
+-            x_rmx(c, sx[size], ext64 || size == 2, dst, HOSTMEM, disp);
++            op = sx[size]; w = ext64 || size == 2;
+         }
+     } else {
+-        x_rmx(c, zx[size], size == 3, dst, HOSTMEM, disp);
++        op = zx[size]; w = size == 3;
++    }
++    if (guest_base) {
++        x_rmx(c, op, w, dst, HOSTMEM, disp);
++    } else {
++        x_rm(c, op, w, dst, HR_RAX, disp);
+     }
+ }
+ 
+@@ -766,10 +774,25 @@ static void u_store(MaclCtx *c, int src, int size, int disp)
+ {
+     static const int st[] = { 0x88 | X_B8, 0x89 | X_66, 0x89, 0x89 };
+     if (src < 0) {
+-        x_st_imm_rmx(c, size, HR_RCX, HR_RAX, 0, disp, 0);
++        if (!guest_base && size >= 2) {
++            x_st_i(c, size == 3, HR_RAX, disp, 0);
++        } else if (!guest_base && size == 0) {
++            x_st8_imm(c, HR_RAX, disp, 0);
++        } else {
++            if (guest_base) {
++                x_mov_ri(c, HR_RCX, guest_base);
++            } else {
++                x_mov_ri(c, HR_RCX, 0);
++            }
++            x_st_imm_rmx(c, size, HR_RCX, HR_RAX, 0, disp, 0);
++        }
+         return;
+     }
+-    x_rmx(c, st[size], size == 3, src, HOSTMEM, disp);
++    if (guest_base) {
++        x_rmx(c, st[size], size == 3, src, HOSTMEM, disp);
++    } else {
++        x_rm(c, st[size], size == 3, src, HR_RAX, disp);
++    }
+ }
+ 
+ void macl_mem_ld(MaclCtx *c, int rt, MemOp mop, int memidx, bool ext64)
+@@ -800,8 +823,13 @@ void macl_mem_ldp(MaclCtx *c, int rt, int rt2, MemOp mop, int memidx, bool sign)
+     }
+     macl_flags_clobber(c);
+     user_addr(c);
++    if (guest_base) { x_leax(c, 1, HR_RCX, HR_RAX, HR_RCX, 0, 0); }
+     if (size == MO_64) {
+-        x_rmx(c, 0x8b, 1, HR_RDX, HOSTMEM, 0);
++        if (guest_base) {
++            x_rmx(c, 0x8b, 1, HR_RDX, HR_RCX, HR_RAX, 0, 0);
++        } else {
++            x_ld(c, 1, HR_RDX, HR_RAX, 0);
++        }
+         if (rt2 >= 0) {
+             r2 = macl_wx(c, rt2);
+             x_mov_rr(c, 1, r2, HR_RDX);
+@@ -816,11 +844,22 @@ void macl_mem_ldp(MaclCtx *c, int rt, int rt2, MemOp mop, int memidx, bool sign)
+             }
+         }
+     } else {
+-        x_rmx(c, 0x8b, 1, HR_RDX, HOSTMEM, 0);
++        if (guest_base) {
++            x_rmx(c, 0x8b, 1, HR_RDX, HR_RCX, HR_RAX, 0, 0);
++        } else {
++            x_ld(c, 1, HR_RDX, HR_RAX, 0);
++        }
+         if (rt2 >= 0) {
+-            x_rmx(c, 0x8b, 1, macl_wx(c, rt2), HOSTMEM, 8);
++            int r2h = macl_wx(c, rt2);
++            if (guest_base) {
++                x_rmx(c, 0x8b, 1, r2h, HR_RCX, HR_RAX, 0, 8);
++            } else {
++                x_ld(c, 1, r2h, HR_RAX, 8);
++            }
++        } else if (guest_base) {
++            x_rmx(c, 0x8b, 1, HR_RCX, HR_RCX, HR_RAX, 0, 8);
+         } else {
+-            x_rmx(c, 0x8b, 1, HR_RCX, HOSTMEM, 8);      /* access for the fault; result discarded */
++            x_ld(c, 1, HR_RCX, HR_RAX, 8);
+         }
+         if (rt >= 0) {
+             x_mov_rr(c, 1, macl_wx(c, rt), HR_RDX);
+@@ -841,7 +880,9 @@ void macl_mem_stp(MaclCtx *c, int s1, int s2, MemOp mop, int memidx)
+             u_store(c, -1, MO_64, 0);
+             return;
+         }
+-        x_leax(c, 1, HR_RAX, HR_RAX, HR_RCX, 0, 0);
++        if (guest_base) {
++            x_leax(c, 1, HR_RAX, HR_RAX, HR_RCX, 0, 0);
++        }
+         if (s2 < 0) {
+             x_mov_ri(c, HR_RDX, 0);
+         } else {
+@@ -863,20 +904,24 @@ void macl_mem_ldv(MaclCtx *c, int xmm, MemOp mop, int memidx)
+ {
+     int size = mop & MO_SIZE;
+ 
++    int hb = HR_RAX;
+     macl_flags_clobber(c);
+     user_addr(c);
++    if (guest_base) {
++        x_leax(c, 1, HR_RCX, HR_RAX, HR_RCX, 0, 0);
++        hb = HR_RCX;
++    }
+     if (size < MO_32) {
+-        x_rmx(c, size ? 0xb7 | X_0F : 0xb6 | X_0F, 0, HR_RDX, HOSTMEM, 0);
++        x_rm(c, size ? 0xb7 | X_0F : 0xb6 | X_0F, 0, HR_RDX, hb, 0);
+         v_movd_x_r(c, xmm, HR_RDX);
+         return;
+     }
+-    x_leax(c, 1, HR_RCX, HR_RAX, HR_RCX, 0, 0);
+     if (size == MO_32) {
+-        x_vex_rm(c, 1, 1, 0, 0, 0x6e, xmm, 0, HR_RCX, 0);
++        x_vex_rm(c, 1, 1, 0, 0, 0x6e, xmm, 0, hb, 0);
+     } else if (size == MO_64) {
+-        x_vex_rm(c, 2, 1, 0, 0, 0x7e, xmm, 0, HR_RCX, 0);
++        x_vex_rm(c, 2, 1, 0, 0, 0x7e, xmm, 0, hb, 0);
+     } else {
+-        x_vex_rm(c, 2, 1, 0, 0, 0x6f, xmm, 0, HR_RCX, 0);
++        x_vex_rm(c, 2, 1, 0, 0, 0x6f, xmm, 0, hb, 0);
+     }
+ }
+ 
+@@ -884,6 +929,7 @@ void macl_mem_stv(MaclCtx *c, int xmm, MemOp mop, int memidx)
+ {
+     int size = mop & MO_SIZE;
+ 
++    int hb = HR_RAX;
+     macl_flags_clobber(c);
+     user_addr_a(c, mop, MMU_DATA_STORE);
+     if (size < MO_32) {
+@@ -891,19 +937,22 @@ void macl_mem_stv(MaclCtx *c, int xmm, MemOp mop, int memidx)
+         u_store(c, HR_RDX, size, 0);
+         return;
+     }
+-    x_leax(c, 1, HR_RCX, HR_RAX, HR_RCX, 0, 0);
++    if (guest_base) {
++        x_leax(c, 1, HR_RCX, HR_RAX, HR_RCX, 0, 0);
++        hb = HR_RCX;
++    }
+     if (size == MO_32) {
+-        x_vex_rm(c, 1, 1, 0, 0, 0x7e, xmm, 0, HR_RCX, 0);
++        x_vex_rm(c, 1, 1, 0, 0, 0x7e, xmm, 0, hb, 0);
+     } else if (size == MO_64) {
+-        x_vex_rm(c, 1, 1, 0, 0, 0xd6, xmm, 0, HR_RCX, 0);
++        x_vex_rm(c, 1, 1, 0, 0, 0xd6, xmm, 0, hb, 0);
+     } else {
+         /* TCG lowers a 16-byte vector store to two 8-byte qemu_st; the low qword is committed
+          * before the high one faults (as on a page-crossing guard access), so do the same.
+          * One vmovdqu would lose the low qword.  RDX is scratch here. */
+         v_movq_r_x(c, HR_RDX, xmm);
+-        x_st(c, 1, HR_RDX, HR_RCX, 0);
++        x_st(c, 1, HR_RDX, hb, 0);
+         v_pextrq1(c, HR_RDX, xmm);
+-        x_st(c, 1, HR_RDX, HR_RCX, 8);
++        x_st(c, 1, HR_RDX, hb, 8);
+     }
+ }
+ 
+@@ -911,7 +960,9 @@ void macl_mem_host(MaclCtx *c, MemOp mop, int memidx)
+ {
+     macl_flags_clobber(c);
+     user_addr_a(c, mop, MMU_DATA_STORE);
+-    x_leax(c, 1, HR_RAX, HR_RAX, HR_RCX, 0, 0);
++    if (guest_base) {
++        x_leax(c, 1, HR_RAX, HR_RAX, HR_RCX, 0, 0);
++    }
+ }
+ 
+ #endif /* CONFIG_USER_ONLY */
+-- 
+2.56.1
+

@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:17:39 +0000
+Subject: [PATCH 014/225] macl core: accept TBs entered with BTYPE != 0 when
+ the landing pad is valid, clearing BTYPE as TCG does
+
+Reported by the difftest track: every block reached by BR/BLR was declined as a regime.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c | 20 +++++++++++++++++++-
+ target/arm/tcg/macl/macl.h      |  1 +
+ target/arm/tcg/translate-a64.c  |  6 ++++++
+ 3 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index a4ab473..225e74e 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -480,7 +480,7 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+     macl_a64_init_dc(dc, cpu);
+     /* Regimes the tier does not model yet run on TCG. See spec/00-architecture.md "decline". */
+     if (dc->ss_active || dc->pstate_il || dc->pstate_uinj || dc->be_data != MO_LE ||
+-        dc->btype != 0 || dc->mte_active[0] || dc->mte_active[1] || dc->pstate_sm || dc->pstate_za ||
++        dc->mte_active[0] || dc->mte_active[1] || dc->pstate_sm || dc->pstate_za ||
+         dc->align_mem || dc->nv || dc->gcs_en || dc->fgt_active || cpu->neg.plugin_mem_cbs) {
+         if (getenv("QEMU_MACL_DEBUG")) {
+             fprintf(stderr, "macl regime decline pc=%" PRIx64 " ss=%d il=%d uinj=%d be=%d bt=%d mte=%d/%d sm=%d za=%d "
+@@ -553,6 +553,21 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+             c->insn = ldl_le_p(c->code + n * 4);
+             c->pinned = 0;
+             c->fl_live_after = live_after[n];
++            if (n == 0 && dc->btype != 0) {
++                /*
++                 * BTI: entered with PSTATE.BTYPE != 0.  A bad landing pad goes to TCG, which
++                 * raises the exception.  Otherwise BTYPE is cleared once the first instruction
++                 * is done: before it when it is a control transfer (those cannot fault and
++                 * BR/BLR set their own BTYPE afterwards), after it otherwise.
++                 */
++                if (!macl_a64_btype_ok(c->insn, dc->bt, dc->btype)) {
++                    macl_stats_decline(0);
++                    return MACL_DECLINE;
++                }
++                if (macl_flags_effect(c->insn) & MFE_END) {
++                    x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 0);
++                }
++            }
+             if (!tr_insn(c)) {
+                 c->st = save;
+                 c->p = p0;
+@@ -567,6 +582,9 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+             tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 0] = c->pc;
+             tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 1] = 0;
+             tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 2] = 0;
++            if (n == 0 && dc->btype != 0 && !c->ended) {
++                x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 0);
++            }
+             tcg_ctx->gen_insn_end_off[n] = c->p - c->buf;
+             if (c->ended) {
+                 n++;
+diff --git a/target/arm/tcg/macl/macl.h b/target/arm/tcg/macl/macl.h
+index 4372bc1..1efc6c0 100644
+--- a/target/arm/tcg/macl/macl.h
++++ b/target/arm/tcg/macl/macl.h
+@@ -126,5 +126,6 @@ extern const void *tcg_macl_tb_ret_addr;    /* exported from the x86 TCG backend
+ extern __thread uint64_t *translator_exec_counter;
+ 
+ void macl_a64_init_dc(DisasContext *dc, CPUState *cpu);  /* translate-a64.c */
++bool macl_a64_btype_ok(uint32_t insn, bool bt, int btype);
+ 
+ #endif
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index e8458c4..7815018 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -11194,6 +11194,12 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
+     dc->base.max_insns = MIN(dc->base.max_insns, bound);
+ }
+ 
++bool macl_a64_btype_ok(uint32_t insn, bool bt, int btype);
++bool macl_a64_btype_ok(uint32_t insn, bool bt, int btype)
++{
++    return btype_destination_ok(insn, bt, btype);
++}
++
+ /* MACL: decode TB flags into a DisasContext without emitting TCG ops. */
+ void macl_a64_init_dc(DisasContext *dc, CPUState *cpu);
+ void macl_a64_init_dc(DisasContext *dc, CPUState *cpu)
+-- 
+2.56.1
+

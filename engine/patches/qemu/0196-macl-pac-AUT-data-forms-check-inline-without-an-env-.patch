@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:22:49 +0000
+Subject: [PATCH 196/225] macl/pac: AUT* data forms check inline without an env
+ sync
+
+AUTIA..AUTDB under QEMU_PAUTH_FAST did macl_slow_begin (every dirty guest
+register to env, NZCV materialised) before the bits [55:47] identity check.
+Check first (rorx; add; test: 3 host insns) and only on the failing path
+store the dirty registers, set pc, call the helper (FPAC or corrupted
+pointer exactly as before) and reload the caller-saved cache registers, so
+both paths leave the register cache in the same state with Xd dirty.
+Verified against TCG with fixed PAC keys (QEMU_RAND_SEED) on max and
+neoverse-n2 (FEAT_FPAC: SIGILL) and neoverse-v1 (corrupted pointer).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-pac.c | 65 +++++++++++++++++++++--------------
+ 1 file changed, 40 insertions(+), 25 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-pac.c b/target/arm/tcg/macl/a64-pac.c
+index acd8a78..5e82684 100644
+--- a/target/arm/tcg/macl/a64-pac.c
++++ b/target/arm/tcg/macl/a64-pac.c
+@@ -47,6 +47,42 @@ static void load_src_env(MaclCtx *c, int hr, int rn, bool z, bool sp)
+     }
+ }
+ 
++/*
++ * gen_pauth_auth under pauth_fast: Xd is unchanged when its bits [55:47] are all equal, otherwise
++ * Xd = fn(env, Xd, modifier).  The check needs no env sync; only the (rare) helper path stores the
++ * dirty guest registers, sets pc and reloads the caller-saved cache registers, leaving the register
++ * cache exactly as on the fast path (Xd dirty).  The helper may raise FPAC: env is then exact.
++ */
++static void aut_inline(MaclCtx *c, int rd, int rn, bool z, const void *fn)
++{
++    int h, fast;
++
++    macl_flags_clobber(c);
++    h = macl_rwx(c, rd);
++    x_rorx_imm(c, 1, HR_RAX, h, 47);                /* bits [55:47] -> [8:0] */
++    x_alu_ri(c, XA_ADD, 0, HR_RAX, 1);
++    x_test_ri(c, 0, HR_RAX, 0x1fe);                 /* 0 or 0x1ff, plus 1: bits [8:1] clear */
++    fast = x_jcc(c, XC_E);
++    for (int g = 0; g < 32; g++) {
++        if (c->st.dirty & (1u << g)) {
++            x_st(c, 1, c->st.g2h[g], HR_ENV, MOFF_X(g));
++        }
++    }
++    set_pc(c, c->pc);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_ld(c, 1, HR_RSI, HR_ENV, MOFF_X(rd));        /* x = old Xd */
++    load_src_env(c, HR_RDX, rn, z, true);          /* y = Xn (31 = SP) or 0 */
++    x_call_abs(c, fn);
++    for (int r = 0; r < 16; r++) {
++        if (((1 << r) & ((1 << HR_RSI) | (1 << HR_RDI) | (1 << HR_R8) | (1 << HR_R9) | (1 << HR_R10) |
++                         (1 << HR_R11))) && c->st.h2g[r] >= 0 && r != h) {
++            x_ld(c, 1, r, HR_ENV, MOFF_X(c->st.h2g[r]));
++        }
++    }
++    x_mov_rr(c, 1, h, HR_RAX);
++    x_patch_here(c, fast);
++}
++
+ bool macl_tr_pac(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -94,7 +130,6 @@ bool macl_tr_pac(MaclCtx *c)
+     if ((insn & 0xffff0000) == 0xdac10000) {           /* PACIA..AUTDB */
+         int rd = extract32(insn, 0, 5), rn = extract32(insn, 5, 5);
+         int op = extract32(insn, 10, 3), z = extract32(insn, 13, 1);
+-        int hsrc;
+ 
+         if (!dc_isar_feature(aa64_pauth, &c->dc)) {
+             return false;
+@@ -117,30 +152,10 @@ bool macl_tr_pac(MaclCtx *c)
+             return true;
+         }
+         /* AUTIA..AUTDB: identity if old Xd bits [55:47] are all equal, else the real helper */
+-        macl_slow_begin(c);
+-        set_pc(c, c->pc);
+-        x_ld(c, 1, HR_RAX, HR_ENV, MOFF_X(rd));
+-        {
+-            int slow, done;
+-            x_mov_rr(c, 1, HR_RDX, HR_RAX);
+-            x_shift_ri(c, XS_SHL, 1, HR_RDX, 8);
+-            x_shift_ri(c, XS_SAR, 1, HR_RDX, 55);
+-            x_alu_ri(c, XA_ADD, 1, HR_RDX, 1);
+-            x_alu_ri(c, XA_CMP, 1, HR_RDX, 1);
+-            slow = x_jcc(c, XC_A);
+-            done = x_jmp(c);
+-            x_patch_here(c, slow);
+-            x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-            x_ld(c, 1, HR_RSI, HR_ENV, MOFF_X(rd));   /* x = old Xd */
+-            load_src_env(c, HR_RDX, rn, z, true);     /* y = Xn (31 = SP) or 0 */
+-            x_call_abs(c, op == 4 ? (const void *)HELPER(autia)
+-                        : op == 5 ? (const void *)HELPER(autib)
+-                        : op == 6 ? (const void *)HELPER(autda)
+-                        : (const void *)HELPER(autdb));
+-            x_patch_here(c, done);
+-            macl_slow_end(c, -1);
+-            x_mov_rr(c, 1, macl_wx(c, rd), HR_RAX);
+-        }
++        aut_inline(c, rd, rn, z, op == 4 ? (const void *)HELPER(autia)
++                                 : op == 5 ? (const void *)HELPER(autib)
++                                 : op == 6 ? (const void *)HELPER(autda)
++                                 : (const void *)HELPER(autdb));
+         return true;
+     }
+     return false;
+-- 
+2.56.1
+

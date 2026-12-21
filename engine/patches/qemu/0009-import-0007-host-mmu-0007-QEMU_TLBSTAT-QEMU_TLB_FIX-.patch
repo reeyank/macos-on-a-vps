@@ -1,0 +1,1333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:36:37 +0000
+Subject: [PATCH 009/225] import:
+ 0007-host-mmu-0007-QEMU_TLBSTAT-QEMU_TLB_FIX-16K-granule-a.patch
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c             | 432 +++++++++++++++++++++-
+ accel/tcg/translate-all.c      |   5 +
+ accel/tcg/translate-all.c.orig | 637 +++++++++++++++++++++++++++++++++
+ include/hw/core/cpu.h          |   3 +
+ target/arm/helper.c            |  27 ++
+ 5 files changed, 1091 insertions(+), 13 deletions(-)
+ create mode 100644 accel/tcg/translate-all.c.orig
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index dc83f3b..8d01dc8 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -277,22 +277,309 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+     }
+ }
+ 
++
++/* host-mmu: TLB statistics, QEMU_TLBSTAT=<seconds> */
++uint64_t tlbstat_fill[16], tlbstat_fullflush[16], tlbstat_lpflush, tlbstat_rangeflush,
++         tlbstat_pageflush, tlbstat_victim, tlbstat_synced, tlbstat_asid, tlbstat_resetdirty;
++extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale;
++static void *tlbstat_thread(void *arg)
++{
++    int secs = (intptr_t)arg;
++    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0;
++    for (;;) {
++        char buf[1024]; int n = 0;
++        sleep(secs);
++        n += snprintf(buf + n, sizeof(buf) - n, "tlbstat/%ds fill", secs);
++        for (int i = 0; i < 16; i++) {
++            uint64_t v = qatomic_read(&tlbstat_fill[i]);
++            if (v - pf[i]) n += snprintf(buf + n, sizeof(buf) - n, " %d:%lu", i, (unsigned long)(v - pf[i]));
++            pf[i] = v;
++        }
++        n += snprintf(buf + n, sizeof(buf) - n, " | fullflush");
++        for (int i = 0; i < 16; i++) {
++            uint64_t v = qatomic_read(&tlbstat_fullflush[i]);
++            if (v - pff[i]) n += snprintf(buf + n, sizeof(buf) - n, " %d:%lu", i, (unsigned long)(v - pff[i]));
++            pff[i] = v;
++        }
++#define D(x, p) ({ uint64_t _v = qatomic_read(&x); uint64_t _d = _v - p; p = _v; (unsigned long)_d; })
++        n += snprintf(buf + n, sizeof(buf) - n,
++                      " | lp %lu range %lu page %lu victim %lu synced %lu asid %lu rdirty %lu bank sw %lu hit %lu stale %lu\n",
++                      D(tlbstat_lpflush, plp), D(tlbstat_rangeflush, prf), D(tlbstat_pageflush, ppg),
++                      D(tlbstat_victim, pv), D(tlbstat_synced, ps), D(tlbstat_asid, pa), D(tlbstat_resetdirty, prd),
++                      D(tlbstat_bswitch, pbs), D(tlbstat_bhit, pbh), D(tlbstat_bstale, pbst));
++        fputs(buf, stderr);
++    }
++    return NULL;
++}
++static void tlbstat_start(void)
++{
++    static bool started;
++    const char *e = getenv("QEMU_TLBSTAT");
++    if (!started && e && atoi(e) > 0) {
++        QemuThread t;
++        started = true;
++        qemu_thread_create(&t, "tlbstat", tlbstat_thread, (void *)(intptr_t)atoi(e), QEMU_THREAD_DETACHED);
++    }
++}
++#define TLBSTAT(x) qatomic_inc(&(x))
++
++/* host-mmu QEMU_TLB_FIX: granule-aware flushes for 16K guests, sane range heuristic */
++static int tlbfix = -1;
++static inline bool tlb_fix(void)
++{
++    if (unlikely(tlbfix < 0)) {
++        const char *e = getenv("QEMU_TLB_FIX");
++        tlbfix = e ? atoi(e) : 0;
++    }
++    return tlbfix;
++}
++#define TLBFIX_SMALL_MAX 16 /* leaves up to 64K are tracked precisely */
++
+ static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast)
+ {
+     desc->n_used_entries = 0;
+     desc->large_page_addr = -1;
+     desc->large_page_mask = -1;
++    desc->small_bits = 0;
+     desc->vindex = 0;
+     memset(fast->table, -1, sizeof_tlb(fast));
+     memset(desc->vtable, -1, sizeof(desc->vtable));
+ }
+ 
++
++static bool tlb_flush_entry_mask_locked(CPUTLBEntry *tlb_entry, vaddr page, vaddr mask);
++/*
++ * host-mmu QEMU_ASID_BANKS=<n>: ASID-tagged softmmu TLB.  Instead of flushing
++ * the EL1&0 TLBs (and the jump cache) on every ASID change, keep up to n sets
++ * of {EL1&0 tlb tables, jump cache} per vCPU, keyed by ASID, and swap them in
++ * O(1).  Inactive banks receive every page/range invalidation; full flushes
++ * and dirty resets mark them stale (flushed lazily when switched back in).
++ */
++#define BANK_NIDX 5            /* ARMMMUIdx E10_0, E10_0_GCS, E10_1, E10_1_PAN, E10_1_GCS */
++#define BANK_MASK ((1u << BANK_NIDX) - 1)
++#define BANK_MAX 32
++typedef struct TLBBank {
++    int asid;                   /* -1: unused */
++    bool tlb_stale, jc_stale;
++    uint64_t lru;
++    CPUTLBDesc d[BANK_NIDX];
++    CPUTLBDescFast f[BANK_NIDX];
++    CPUJumpCache *jc;
++} TLBBank;
++typedef struct TLBBanks {
++    int n, cur;
++    uint64_t tick;
++    TLBBank b[BANK_MAX];
++} TLBBanks;
++static TLBBanks *tlbbanks[256];
++static int asid_banks = -1;
++uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale;
++
++int tlb_asid_banks(void)
++{
++    if (unlikely(asid_banks < 0)) {
++        const char *e = getenv("QEMU_ASID_BANKS");
++        asid_banks = e ? MIN(atoi(e), BANK_MAX) : 0;
++        if (asid_banks == 1) {
++            asid_banks = 0;
++        }
++    }
++    return asid_banks;
++}
++
++static inline TLBBanks *tlb_banks(CPUState *cpu)
++{
++    return cpu->cpu_index < 256 ? tlbbanks[cpu->cpu_index] : NULL;
++}
++
++/* Full flush of banked mmu_idx on the live tables: inactive banks go stale. */
++static void tlb_banks_mark_stale_locked(CPUState *cpu, int mmu_idx)
++{
++    TLBBanks *B = tlb_banks(cpu);
++    if (B && mmu_idx < BANK_NIDX) {
++        for (int i = 0; i < B->n; i++) {
++            if (i != B->cur && B->b[i].asid >= 0) {
++                B->b[i].tlb_stale = true;
++                B->b[i].jc_stale = true;
++            }
++        }
++    }
++}
++
++static void tlb_banks_flush_range_locked(CPUState *cpu, MMUIdxMap idxmap,
++                                         vaddr addr, vaddr len, unsigned bits)
++{
++    TLBBanks *B = tlb_banks(cpu);
++    vaddr mask = bits >= 64 ? -1 : MAKE_64BIT_MASK(0, bits);
++
++    if (!B || !(idxmap & BANK_MASK)) {
++        return;
++    }
++    for (int i = 0; i < B->n; i++) {
++        TLBBank *b = &B->b[i];
++        vaddr a0 = addr, l0 = len;
++        if (i == B->cur || b->asid < 0 || b->tlb_stale) {
++            continue;
++        }
++        for (int k = 0; k < BANK_NIDX; k++) {
++            CPUTLBDesc *d = &b->d[k];
++            CPUTLBDescFast *f = &b->f[k];
++            vaddr a = a0, l = l0;
++            if (!((idxmap >> k) & 1)) {
++                continue;
++            }
++            if (d->small_bits > TARGET_PAGE_BITS) {
++                vaddr end = a + l;
++                a &= -((vaddr)1 << d->small_bits);
++                end = (end + ((vaddr)1 << d->small_bits) - 1) & -((vaddr)1 << d->small_bits);
++                l = end - a;
++            }
++            if ((l >> TARGET_PAGE_BITS) > (f->mask >> CPU_TLB_ENTRY_BITS) ||
++                ((a + l - 1) & d->large_page_mask) == d->large_page_addr) {
++                b->tlb_stale = b->jc_stale = true;
++                break;
++            }
++            for (vaddr off = 0; off < l; off += TARGET_PAGE_SIZE) {
++                vaddr page = a + off;
++                uintptr_t idx = (page >> TARGET_PAGE_BITS) & (f->mask >> CPU_TLB_ENTRY_BITS);
++                if (tlb_flush_entry_mask_locked(&f->table[idx], page, mask)) {
++                    d->n_used_entries--;
++                }
++                for (int v = 0; v < CPU_VTLB_SIZE; v++) {
++                    if (tlb_flush_entry_mask_locked(&d->vtable[v], page, mask)) {
++                        d->n_used_entries--;
++                    }
++                }
++            }
++            if (!b->jc_stale && b->jc) {
++                for (vaddr off = 0; off <= l; off += TARGET_PAGE_SIZE) {
++                    unsigned i0 = tb_jmp_cache_hash_page(a + off - TARGET_PAGE_SIZE);
++                    for (int j = 0; j < TB_JMP_PAGE_SIZE; j++) {
++                        qatomic_set(&b->jc->array[i0 + j].tb, NULL);
++                    }
++                }
++            }
++        }
++    }
++}
++
++/* Called by tcg_flush_jmp_cache: returns true if it handled the flush. */
++bool tlb_banks_flush_jmp_cache(CPUState *cpu)
++{
++    TLBBanks *B = tlb_banks(cpu);
++    CPUJumpCache *jc;
++    if (!B) {
++        return false;
++    }
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    for (int i = 0; i < B->n; i++) {
++        if (i != B->cur && B->b[i].asid >= 0) {
++            B->b[i].jc_stale = true;
++        }
++    }
++    jc = cpu->tb_jmp_cache;
++    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
++        qatomic_set(&jc->array[i].tb, NULL);
++    }
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++    return true;
++}
++
++static void tlb_mmu_flush_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast);
++static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now);
++static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now);
++
++/* Switch the live EL1&0 tables to those tagged with @asid. */
++void tlb_bank_switch(CPUState *cpu, int asid)
++{
++    TLBBanks *B = tlb_banks(cpu);
++    TLBBank *c, *nb = NULL;
++    int64_t now = get_clock_realtime();
++
++    assert_cpu_is_self(cpu);
++    if (!B) {
++        B = g_new0(TLBBanks, 1);
++        B->n = tlb_asid_banks();
++        for (int i = 0; i < B->n; i++) {
++            B->b[i].asid = -1;
++        }
++        B->b[0].asid = -2;      /* whatever the live tables hold now */
++        B->cur = 0;
++        qemu_spin_lock(&cpu->neg.tlb.c.lock);
++        tlbbanks[cpu->cpu_index] = B;
++        qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++    }
++    qatomic_inc(&tlbstat_bswitch);
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    c = &B->b[B->cur];
++    memcpy(c->d, cpu->neg.tlb.d, sizeof(c->d));
++    for (int k = 0; k < BANK_NIDX; k++) {
++        c->f[k] = *cpu_tlb_fast(cpu, k);
++    }
++    c->jc = cpu->tb_jmp_cache;
++    c->lru = ++B->tick;
++
++    for (int i = 0; i < B->n; i++) {
++        if (B->b[i].asid == asid) {
++            nb = &B->b[i];
++            qatomic_inc(&tlbstat_bhit);
++            break;
++        }
++    }
++    if (!nb) {
++        for (int i = 0; i < B->n; i++) {
++            TLBBank *b = &B->b[i];
++            if (i == B->cur) {
++                continue;
++            }
++            if (!nb || b->asid == -1 || (nb->asid != -1 && b->lru < nb->lru)) {
++                nb = b;
++            }
++            if (b->asid == -1) {
++                break;
++            }
++        }
++        if (!nb->jc) {
++            for (int k = 0; k < BANK_NIDX; k++) {
++                tlb_mmu_init(&nb->d[k], &nb->f[k], now);
++            }
++            nb->jc = g_new0(CPUJumpCache, 1);
++        }
++        nb->asid = asid;
++        nb->tlb_stale = nb->jc_stale = true;
++    }
++    memcpy(cpu->neg.tlb.d, nb->d, sizeof(nb->d));
++    for (int k = 0; k < BANK_NIDX; k++) {
++        *cpu_tlb_fast(cpu, k) = nb->f[k];
++    }
++    cpu->tb_jmp_cache = nb->jc;
++    B->cur = nb - B->b;
++    if (nb->tlb_stale) {
++        qatomic_inc(&tlbstat_bstale);
++        for (int k = 0; k < BANK_NIDX; k++) {
++            tlb_mmu_resize_locked(&cpu->neg.tlb.d[k], cpu_tlb_fast(cpu, k), now);
++            tlb_mmu_flush_locked(&cpu->neg.tlb.d[k], cpu_tlb_fast(cpu, k));
++        }
++        nb->tlb_stale = false;
++    }
++    if (nb->jc_stale) {
++        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
++            qatomic_set(&nb->jc->array[i].tb, NULL);
++        }
++        nb->jc_stale = false;
++    }
++    cpu->neg.tlb.c.dirty |= BANK_MASK;
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++}
++
+ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+                                         int64_t now)
+ {
+     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+     CPUTLBDescFast *fast = cpu_tlb_fast(cpu, mmu_idx);
+ 
++    TLBSTAT(tlbstat_fullflush[mmu_idx & 15]);
++    tlb_banks_mark_stale_locked(cpu, mmu_idx);
+     tlb_mmu_resize_locked(desc, fast, now);
+     tlb_mmu_flush_locked(desc, fast);
+ }
+@@ -325,6 +612,7 @@ void tlb_init(CPUState *cpu)
+     int i;
+ 
+     qemu_spin_init(&cpu->neg.tlb.c.lock);
++    tlbstat_start();
+ 
+     /* All tlbs are initialized flushed. */
+     cpu->neg.tlb.c.dirty = 0;
+@@ -379,6 +667,9 @@ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ 
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+ 
++    if (asked & BANK_MASK) {
++        tlb_banks_mark_stale_locked(cpu, 0);
++    }
+     all_dirty = cpu->neg.tlb.c.dirty;
+     to_clean = asked & all_dirty;
+     all_dirty &= ~to_clean;
+@@ -428,7 +719,7 @@ void tlb_flush_by_mmuidx_all_cpus_synced(CPUState *src_cpu, MMUIdxMap idxmap)
+     tlb_debug("mmu_idx: 0x%"PRIx16"\n", idxmap);
+ 
+     flush_all_helper(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+-    async_safe_run_on_cpu(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
++    TLBSTAT(tlbstat_synced); async_safe_run_on_cpu(src_cpu, fn, RUN_ON_CPU_HOST_INT(idxmap));
+ }
+ 
+ void tlb_flush_all_cpus_synced(CPUState *src_cpu)
+@@ -506,16 +797,23 @@ static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+     vaddr lp_mask = cpu->neg.tlb.d[midx].large_page_mask;
+ 
+     /* Check if we need to flush due to large pages.  */
++    TLBSTAT(tlbstat_pageflush);
+     if ((page & lp_mask) == lp_addr) {
+-        tlb_debug("forcing full flush midx %d (%016"
+-                  VADDR_PRIx "/%016" VADDR_PRIx ")\n",
+-                  midx, lp_addr, lp_mask);
++        TLBSTAT(tlbstat_lpflush);
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+     } else {
+-        if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
+-            tlb_n_used_entries_dec(cpu, midx);
++        int sb = cpu->neg.tlb.d[midx].small_bits;
++        vaddr base = page, end = page + TARGET_PAGE_SIZE;
++        if (sb > TARGET_PAGE_BITS) {
++            base = page & -((vaddr)1 << sb);
++            end = base + ((vaddr)1 << sb);
++        }
++        for (page = base; page < end; page += TARGET_PAGE_SIZE) {
++            if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
++                tlb_n_used_entries_dec(cpu, midx);
++            }
++            tlb_flush_vtlb_page_locked(cpu, midx, page);
+         }
+-        tlb_flush_vtlb_page_locked(cpu, midx, page);
+     }
+ }
+ 
+@@ -538,20 +836,30 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+ 
+     tlb_debug("page addr: %016" VADDR_PRIx " mmu_map:0x%x\n", addr, idxmap);
+ 
++    int sb = 0;
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         if ((idxmap >> mmu_idx) & 1) {
++            sb = MAX(sb, cpu->neg.tlb.d[mmu_idx].small_bits);
+             tlb_flush_page_locked(cpu, mmu_idx, addr);
+         }
+     }
++    tlb_banks_flush_range_locked(cpu, idxmap, addr, TARGET_PAGE_SIZE, 64);
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ 
+     /*
+      * Discard jump cache entries for any tb which might potentially
+      * overlap the flushed page, which includes the previous.
+      */
+-    tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
+-    tb_jmp_cache_clear_page(cpu, addr);
++    if (sb > TARGET_PAGE_BITS) {
++        vaddr base = addr & -((vaddr)1 << sb);
++        for (vaddr a = base - TARGET_PAGE_SIZE; a != base + ((vaddr)1 << sb); a += TARGET_PAGE_SIZE) {
++            tb_jmp_cache_clear_page(cpu, a);
++        }
++    } else {
++        tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
++        tb_jmp_cache_clear_page(cpu, addr);
++    }
+ }
+ 
+ /**
+@@ -631,7 +939,7 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+     if (idxmap < TARGET_PAGE_SIZE) {
+         flush_all_helper(src_cpu, tlb_flush_page_by_mmuidx_async_1,
+                          RUN_ON_CPU_TARGET_PTR(addr | idxmap));
+-        async_safe_run_on_cpu(src_cpu, tlb_flush_page_by_mmuidx_async_1,
++        TLBSTAT(tlbstat_synced); async_safe_run_on_cpu(src_cpu, tlb_flush_page_by_mmuidx_async_1,
+                               RUN_ON_CPU_TARGET_PTR(addr | idxmap));
+     } else {
+         CPUState *dst_cpu;
+@@ -651,7 +959,7 @@ void tlb_flush_page_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+         d = g_new(TLBFlushPageByMMUIdxData, 1);
+         d->addr = addr;
+         d->idxmap = idxmap;
+-        async_safe_run_on_cpu(src_cpu, tlb_flush_page_by_mmuidx_async_2,
++        TLBSTAT(tlbstat_synced); async_safe_run_on_cpu(src_cpu, tlb_flush_page_by_mmuidx_async_2,
+                               RUN_ON_CPU_HOST_PTR(d));
+     }
+ }
+@@ -679,7 +987,20 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+      * If @len is larger than the tlb size, then it will take longer to
+      * test all of the entries in the TLB than it will to flush it all.
+      */
+-    if (mask < f->mask || len > f->mask) {
++    TLBSTAT(tlbstat_pageflush);
++    if (tlb_fix()) {
++        int sb = d->small_bits;
++        if (sb > TARGET_PAGE_BITS) {
++            vaddr end = addr + len;
++            addr &= -((vaddr)1 << sb);
++            end = (end + ((vaddr)1 << sb) - 1) & -((vaddr)1 << sb);
++            len = end - addr;
++        }
++    }
++    if (mask < f->mask ||
++        (tlb_fix() ? (len >> TARGET_PAGE_BITS) > (f->mask >> CPU_TLB_ENTRY_BITS)
++                   : len > f->mask)) {
++        TLBSTAT(tlbstat_rangeflush);
+         tlb_debug("forcing full flush midx %d ("
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx "+%016" VADDR_PRIx ")\n",
+                   midx, addr, mask, len);
+@@ -693,6 +1014,7 @@ static void tlb_flush_range_locked(CPUState *cpu, int midx,
+      * we only need to test the end of the range.
+      */
+     if (((addr + len - 1) & d->large_page_mask) == d->large_page_addr) {
++        TLBSTAT(tlbstat_lpflush);
+         tlb_debug("forcing full flush midx %d ("
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx ")\n",
+                   midx, d->large_page_addr, d->large_page_mask);
+@@ -728,13 +1050,22 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+     tlb_debug("range: %016" VADDR_PRIx "/%u+%016" VADDR_PRIx " mmu_map:0x%x\n",
+               d.addr, d.bits, d.len, d.idxmap);
+ 
++    int sb = 0;
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         if ((d.idxmap >> mmu_idx) & 1) {
++            sb = MAX(sb, cpu->neg.tlb.d[mmu_idx].small_bits);
+             tlb_flush_range_locked(cpu, mmu_idx, d.addr, d.len, d.bits);
+         }
+     }
++    tlb_banks_flush_range_locked(cpu, d.idxmap, d.addr, d.len, d.bits);
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++    if (sb > TARGET_PAGE_BITS) {
++        vaddr end = d.addr + d.len;
++        d.addr &= -((vaddr)1 << sb);
++        end = (end + ((vaddr)1 << sb) - 1) & -((vaddr)1 << sb);
++        d.len = end - d.addr;
++    }
+ 
+     /*
+      * If the length is larger than the jump cache size, then it will take
+@@ -840,7 +1171,7 @@ void tlb_flush_range_by_mmuidx_all_cpus_synced(CPUState *src_cpu,
+     }
+ 
+     p = g_memdup(&d, sizeof(d));
+-    async_safe_run_on_cpu(src_cpu, tlb_flush_range_by_mmuidx_async_1,
++    TLBSTAT(tlbstat_synced); async_safe_run_on_cpu(src_cpu, tlb_flush_range_by_mmuidx_async_1,
+                           RUN_ON_CPU_HOST_PTR(p));
+ }
+ 
+@@ -937,6 +1268,17 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
+                                          start, length);
+         }
+     }
++    {
++        TLBBanks *B = tlb_banks(cpu);
++        if (B) {
++            for (int b = 0; b < B->n; b++) {
++                if (b != B->cur && B->b[b].asid >= 0) {
++                    B->b[b].tlb_stale = true;
++                }
++            }
++        }
++    }
++    TLBSTAT(tlbstat_resetdirty);
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ }
+ 
+@@ -1022,8 +1364,65 @@ static inline void tlb_set_compare(CPUTLBEntryFull *full, CPUTLBEntry *ent,
+  * Called from TCG-generated code, which is under an RCU read-side
+  * critical section.
+  */
++static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
++                                vaddr addr, CPUTLBEntryFull *full);
++
++/* host-mmu: grow a TLB that fills up between flushes (QEMU only resizes on flush). */
++#define TLBFIX_GROW_MAX_BITS 16
++static void tlb_grow_work(CPUState *cpu, run_on_cpu_data d)
++{
++    int mmu_idx = d.host_int;
++    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
++
++    qemu_spin_lock(&cpu->neg.tlb.c.lock);
++    desc->window_max_entries = tlb_n_entries(cpu_tlb_fast(cpu, mmu_idx));
++    tlb_mmu_resize_locked(desc, cpu_tlb_fast(cpu, mmu_idx), get_clock_realtime());
++    tlb_mmu_flush_locked(desc, cpu_tlb_fast(cpu, mmu_idx));
++    desc->grow_pending = false;
++    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++}
++
+ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+                        vaddr addr, CPUTLBEntryFull *full)
++{
++    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
++    CPUTLBEntryFull orig;
++    int lg = full->lg_page_size;
++
++    if (!tlb_fix()) {
++        tlb_set_page_full_1(cpu, mmu_idx, addr, full);
++        return;
++    }
++    orig = *full;
++    tlb_set_page_full_1(cpu, mmu_idx, addr, full);
++
++    if (!desc->grow_pending) {
++        size_t n = tlb_n_entries(cpu_tlb_fast(cpu, mmu_idx));
++        if (n < (1u << TLBFIX_GROW_MAX_BITS) && desc->n_used_entries * 10 >= n * 7) {
++            desc->grow_pending = true;
++            async_run_on_cpu(cpu, tlb_grow_work, RUN_ON_CPU_HOST_INT(mmu_idx));
++        }
++    }
++
++    /* Prefill the other TARGET_PAGEs of a small (16K/64K) leaf into empty slots. */
++    if (lg > TARGET_PAGE_BITS && lg <= TLBFIX_SMALL_MAX && (tlbfix & 2)) {
++        vaddr leaf = (vaddr)1 << lg;
++        vaddr vbase = addr & -leaf, me = addr & TARGET_PAGE_MASK;
++        hwaddr pbase = orig.phys_addr & -(hwaddr)leaf;
++        for (vaddr v = vbase; v < vbase + leaf; v += TARGET_PAGE_SIZE) {
++            CPUTLBEntry *te = tlb_entry(cpu, mmu_idx, v);
++            if (v == me || !tlb_entry_is_empty(te)) {
++                continue;
++            }
++            CPUTLBEntryFull f = orig;
++            f.phys_addr = pbase + (v - vbase);
++            tlb_set_page_full_1(cpu, mmu_idx, v, &f);
++        }
++    }
++}
++
++static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
++                                vaddr addr, CPUTLBEntryFull *full)
+ {
+     CPUTLB *tlb = &cpu->neg.tlb;
+     CPUTLBDesc *desc = &tlb->d[mmu_idx];
+@@ -1037,9 +1436,15 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+     bool is_ram, is_romd;
+ 
+     assert_cpu_is_self(cpu);
++    TLBSTAT(tlbstat_fill[mmu_idx & 15]);
+ 
+     if (full->lg_page_size <= TARGET_PAGE_BITS) {
+         sz = TARGET_PAGE_SIZE;
++    } else if (full->lg_page_size <= TLBFIX_SMALL_MAX && tlb_fix()) {
++        sz = TARGET_PAGE_SIZE;
++        if (full->lg_page_size > desc->small_bits) {
++            desc->small_bits = full->lg_page_size;
++        }
+     } else {
+         sz = (hwaddr)1 << full->lg_page_size;
+         tlb_add_large_page(cpu, mmu_idx, addr, sz);
+@@ -1315,6 +1720,7 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+         uint64_t cmp = tlb_read_idx(vtlb, access_type);
+ 
+         if (cmp == page) {
++            TLBSTAT(tlbstat_victim);
+             /* Found entry in victim tlb, swap tlb and iotlb.  */
+             CPUTLBEntry tmptlb, *tlb = &cpu_tlb_fast(cpu, mmu_idx)->table[index];
+ 
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index ea82579..ecb88de 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -622,10 +622,15 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
+  * Called by generic code at e.g. cpu reset after cpu creation,
+  * therefore we must be prepared to allocate the jump cache.
+  */
++bool tlb_banks_flush_jmp_cache(CPUState *cpu);
+ void tcg_flush_jmp_cache(CPUState *cpu)
+ {
+     CPUJumpCache *jc = cpu->tb_jmp_cache;
+ 
++    if (jc && tlb_banks_flush_jmp_cache(cpu)) {
++        return;
++    }
++
+     /* During early initialization, the cache may not yet be allocated. */
+     if (unlikely(jc == NULL)) {
+         return;
+diff --git a/accel/tcg/translate-all.c.orig b/accel/tcg/translate-all.c.orig
+new file mode 100644
+index 0000000..ea82579
+--- /dev/null
++++ b/accel/tcg/translate-all.c.orig
+@@ -0,0 +1,637 @@
++/*
++ *  Host code generation
++ *
++ *  Copyright (c) 2003 Fabrice Bellard
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "qemu/osdep.h"
++
++#include "trace.h"
++#include "disas/disas.h"
++#include "tcg/tcg.h"
++#include "exec/mmap-lock.h"
++#include "tb-internal.h"
++#include "exec/tb-flush.h"
++#include "qemu/cacheinfo.h"
++#include "qemu/target-info.h"
++#include "exec/log.h"
++#include "exec/icount.h"
++#include "accel/tcg/cpu-loop.h"
++#include "accel/tcg/cpu-ops.h"
++#include "tb-jmp-cache.h"
++#include "tb-hash.h"
++#include "tb-context.h"
++#include "internal-common.h"
++#include "tcg/perf.h"
++#include "tcg/insn-start-words.h"
++
++TBContext tb_ctx;
++
++/*
++ * Encode VAL as a signed leb128 sequence at P.
++ * Return P incremented past the encoded value.
++ */
++static uint8_t *encode_sleb128(uint8_t *p, int64_t val)
++{
++    int more, byte;
++
++    do {
++        byte = val & 0x7f;
++        val >>= 7;
++        more = !((val == 0 && (byte & 0x40) == 0)
++                 || (val == -1 && (byte & 0x40) != 0));
++        if (more) {
++            byte |= 0x80;
++        }
++        *p++ = byte;
++    } while (more);
++
++    return p;
++}
++
++/*
++ * Decode a signed leb128 sequence at *PP; increment *PP past the
++ * decoded value.  Return the decoded value.
++ */
++static int64_t decode_sleb128(const uint8_t **pp)
++{
++    const uint8_t *p = *pp;
++    int64_t val = 0;
++    int byte, shift = 0;
++
++    do {
++        byte = *p++;
++        val |= (int64_t)(byte & 0x7f) << shift;
++        shift += 7;
++    } while (byte & 0x80);
++    if (shift < 64 && (byte & 0x40)) {
++        val |= -(int64_t)1 << shift;
++    }
++
++    *pp = p;
++    return val;
++}
++
++/* Encode the data collected about the instructions while compiling TB.
++   Place the data at BLOCK, and return the number of bytes consumed.
++
++   The logical table consists of INSN_START_WORDS uint64_t's,
++   which come from the target's insn_start data, followed by a uintptr_t
++   which comes from the host pc of the end of the code implementing the insn.
++
++   Each line of the table is encoded as sleb128 deltas from the previous
++   line.  The seed for the first line is { tb->pc, 0..., tb->tc.ptr }.
++   That is, the first column is seeded with the guest pc, the last column
++   with the host pc, and the middle columns with zeros.  */
++
++static int encode_search(TranslationBlock *tb, uint8_t *block)
++{
++    uint8_t *highwater = tcg_ctx->code_gen_highwater;
++    uint64_t *insn_data = tcg_ctx->gen_insn_data;
++    uint16_t *insn_end_off = tcg_ctx->gen_insn_end_off;
++    uint8_t *p = block;
++    int i, j, n;
++
++    for (i = 0, n = tb->icount; i < n; ++i) {
++        uint64_t prev, curr;
++
++        for (j = 0; j < INSN_START_WORDS; ++j) {
++            if (i == 0) {
++                prev = (!(tb_cflags(tb) & CF_PCREL) && j == 0 ? tb->pc : 0);
++            } else {
++                prev = insn_data[(i - 1) * INSN_START_WORDS + j];
++            }
++            curr = insn_data[i * INSN_START_WORDS + j];
++            p = encode_sleb128(p, curr - prev);
++        }
++        prev = (i == 0 ? 0 : insn_end_off[i - 1]);
++        curr = insn_end_off[i];
++        p = encode_sleb128(p, curr - prev);
++
++        /* Test for (pending) buffer overflow.  The assumption is that any
++           one row beginning below the high water mark cannot overrun
++           the buffer completely.  Thus we can test for overflow after
++           encoding a row without having to check during encoding.  */
++        if (unlikely(p > highwater)) {
++            return -1;
++        }
++    }
++
++    return p - block;
++}
++
++static int cpu_unwind_data_from_tb(TranslationBlock *tb, uintptr_t host_pc,
++                                   uint64_t *data)
++{
++    uintptr_t iter_pc = (uintptr_t)tb->tc.ptr;
++    const uint8_t *p = tb->tc.ptr + tb->tc.size;
++    int i, j, num_insns = tb->icount;
++
++    host_pc -= GETPC_ADJ;
++
++    if (host_pc < iter_pc) {
++        return -1;
++    }
++
++    memset(data, 0, sizeof(uint64_t) * INSN_START_WORDS);
++    if (!(tb_cflags(tb) & CF_PCREL)) {
++        data[0] = tb->pc;
++    }
++
++    /*
++     * Reconstruct the stored insn data while looking for the point
++     * at which the end of the insn exceeds host_pc.
++     */
++    for (i = 0; i < num_insns; ++i) {
++        for (j = 0; j < INSN_START_WORDS; ++j) {
++            data[j] += decode_sleb128(&p);
++        }
++        iter_pc += decode_sleb128(&p);
++        if (iter_pc > host_pc) {
++            return num_insns - i;
++        }
++    }
++    return -1;
++}
++
++/*
++ * The cpu state corresponding to 'host_pc' is restored in
++ * preparation for exiting the TB.
++ */
++void cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
++                               uintptr_t host_pc)
++{
++    uint64_t data[INSN_START_WORDS];
++    int insns_left = cpu_unwind_data_from_tb(tb, host_pc, data);
++
++    if (insns_left < 0) {
++        return;
++    }
++
++    if (tb_cflags(tb) & CF_USE_ICOUNT) {
++        assert(icount_enabled());
++        /*
++         * Reset the cycle counter to the start of the block and
++         * shift if to the number of actually executed instructions.
++         */
++        cpu->neg.icount_decr.u16.low += insns_left;
++    }
++
++    cpu->cc->tcg_ops->restore_state_to_opc(cpu, tb, data);
++}
++
++bool cpu_restore_state(CPUState *cpu, uintptr_t host_pc)
++{
++    /*
++     * The host_pc has to be in the rx region of the code buffer.
++     * If it is not we will not be able to resolve it here.
++     * The two cases where host_pc will not be correct are:
++     *
++     *  - fault during translation (instruction fetch)
++     *  - fault from helper (not using GETPC() macro)
++     *
++     * Either way we need return early as we can't resolve it here.
++     */
++    if (in_code_gen_buffer((const void *)(host_pc - tcg_splitwx_diff))) {
++        TranslationBlock *tb = tcg_tb_lookup(host_pc);
++        if (tb) {
++            cpu_restore_state_from_tb(cpu, tb, host_pc);
++            return true;
++        }
++    }
++    return false;
++}
++
++bool cpu_unwind_state_data(CPUState *cpu, uintptr_t host_pc, uint64_t *data)
++{
++    if (in_code_gen_buffer((const void *)(host_pc - tcg_splitwx_diff))) {
++        TranslationBlock *tb = tcg_tb_lookup(host_pc);
++        if (tb) {
++            return cpu_unwind_data_from_tb(tb, host_pc, data) >= 0;
++        }
++    }
++    return false;
++}
++
++void page_init(void)
++{
++    page_table_config_init();
++}
++
++/*
++ * Isolate the portion of code gen which can setjmp/longjmp.
++ * Return the size of the generated code, or negative on error.
++ */
++static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
++                           vaddr pc, void *host_pc,
++                           int *max_insns, int64_t *ti)
++{
++    int ret = sigsetjmp(tcg_ctx->jmp_trans, 0);
++    if (unlikely(ret != 0)) {
++        return ret;
++    }
++
++    tcg_func_start(tcg_ctx);
++
++    CPUState *cs = env_cpu(env);
++    tcg_ctx->cpu = cs;
++    cs->cc->tcg_ops->translate_code(cs, tb, max_insns, pc, host_pc);
++
++    assert(tb->size != 0);
++    tcg_ctx->cpu = NULL;
++    *max_insns = tb->icount;
++
++    return tcg_gen_code(tcg_ctx, tb, pc);
++}
++
++/* Called with mmap_lock held for user mode emulation.  */
++TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
++{
++    CPUArchState *env = cpu_env(cpu);
++    TranslationBlock *tb, *existing_tb;
++    tb_page_addr_t phys_pc, phys_p2;
++    tcg_insn_unit *gen_code_buf;
++    int gen_code_size, search_size, max_insns;
++    int64_t ti;
++    void *host_pc;
++
++    assert_memory_lock();
++    qemu_thread_jit_write();
++
++    phys_pc = get_page_addr_code_hostp(env, s.pc, &host_pc);
++
++    if (phys_pc == -1) {
++        /* Generate a one-shot TB with 1 insn in it */
++        s.cflags = (s.cflags & ~CF_COUNT_MASK) | 1;
++    }
++
++    max_insns = s.cflags & CF_COUNT_MASK;
++    if (max_insns == 0) {
++        max_insns = TCG_MAX_INSNS;
++    }
++    QEMU_BUILD_BUG_ON(CF_COUNT_MASK + 1 != TCG_MAX_INSNS);
++
++ buffer_overflow:
++    assert_no_pages_locked();
++    tb = tcg_tb_alloc(tcg_ctx);
++    if (unlikely(!tb)) {
++        /*
++         * Flush must be done.  Always exit the cpu loop so that the
++         * last_tb linkage within the inner cpu loop does not apply.
++         */
++        trace_tb_gen_code_buffer_overflow("tcg_tb_alloc");
++        queue_tb_flush(cpu);
++        mmap_unlock();
++        /* Make the execution loop process the flush as soon as possible.  */
++        cpu->exception_index = EXCP_INTERRUPT;
++        cpu_loop_exit(cpu);
++    }
++
++    gen_code_buf = tcg_ctx->code_gen_ptr;
++    tb->tc.ptr = tcg_splitwx_to_rx(gen_code_buf);
++    if (!(s.cflags & CF_PCREL)) {
++        tb->pc = s.pc;
++    }
++    tb->cs_base = s.cs_base;
++    tb->flags = s.flags;
++    tb->cflags = s.cflags;
++    tb_set_page_addr0(tb, phys_pc);
++    tb_set_page_addr1(tb, -1);
++    if (phys_pc != -1) {
++        tb_lock_page0(phys_pc);
++    }
++
++    tcg_ctx->gen_tb = tb;
++    tcg_ctx->guest_mo = cpu->cc->tcg_ops->guest_default_memory_order;
++
++ restart_translate:
++    trace_translate_block(tb, s.pc, tb->tc.ptr);
++
++    gen_code_size = setjmp_gen_code(env, tb, s.pc, host_pc, &max_insns, &ti);
++    if (unlikely(gen_code_size < 0)) {
++        switch (gen_code_size) {
++        case -1:
++            trace_tb_gen_code_buffer_overflow("setjmp_gen_code");
++            /*
++             * Overflow of code_gen_buffer, or the current slice of it.
++             *
++             * TODO: We don't need to re-do tcg_ops->translate_code, nor
++             * should we re-do the tcg optimization currently hidden
++             * inside tcg_gen_code.  All that should be required is to
++             * flush the TBs, allocate a new TB, re-initialize it per
++             * above, and re-do the actual code generation.
++             */
++            qemu_log_mask(CPU_LOG_TB_OP | CPU_LOG_TB_OP_OPT,
++                          "Restarting code generation for "
++                          "code_gen_buffer overflow\n");
++            tb_unlock_pages(tb);
++            tcg_ctx->gen_tb = NULL;
++            goto buffer_overflow;
++
++        case -2:
++            /*
++             * The code generated for the TranslationBlock is too large.
++             * The maximum size allowed by the unwind info is 64k.
++             * There may be stricter constraints from relocations
++             * in the tcg backend.
++             *
++             * Try again with half as many insns as we attempted this time.
++             * If a single insn overflows, there's a bug somewhere...
++             */
++            assert(max_insns > 1);
++            max_insns /= 2;
++            qemu_log_mask(CPU_LOG_TB_OP | CPU_LOG_TB_OP_OPT,
++                          "Restarting code generation with "
++                          "smaller translation block (max %d insns)\n",
++                          max_insns);
++
++            /*
++             * The half-sized TB may not cross pages.
++             * TODO: Fix all targets that cross pages except with
++             * the first insn, at which point this can't be reached.
++             */
++            phys_p2 = tb_page_addr1(tb);
++            if (unlikely(phys_p2 != -1)) {
++                tb_unlock_page1(phys_pc, phys_p2);
++                tb_set_page_addr1(tb, -1);
++            }
++            goto restart_translate;
++
++        case -3:
++            /*
++             * We had a page lock ordering problem.  In order to avoid
++             * deadlock we had to drop the lock on page0, which means
++             * that everything we translated so far is compromised.
++             * Restart with locks held on both pages.
++             */
++            qemu_log_mask(CPU_LOG_TB_OP | CPU_LOG_TB_OP_OPT,
++                          "Restarting code generation with re-locked pages");
++            goto restart_translate;
++
++        default:
++            g_assert_not_reached();
++        }
++    }
++    tcg_ctx->gen_tb = NULL;
++
++    search_size = encode_search(tb, (void *)gen_code_buf + gen_code_size);
++    if (unlikely(search_size < 0)) {
++        trace_tb_gen_code_buffer_overflow("encode_search");
++        tb_unlock_pages(tb);
++        goto buffer_overflow;
++    }
++    tb->tc.size = gen_code_size;
++
++    /*
++     * For CF_PCREL, attribute all executions of the generated code
++     * to its first mapping.
++     */
++    perf_report_code(s.pc, tb, tcg_splitwx_to_rx(gen_code_buf));
++
++    if (qemu_loglevel_mask(CPU_LOG_TB_OUT_ASM) &&
++        qemu_log_in_addr_range(s.pc)) {
++        FILE *logfile = qemu_log_trylock();
++        if (logfile) {
++            int code_size, data_size;
++            const tcg_target_ulong *rx_data_gen_ptr;
++            size_t chunk_start;
++            int insn = 0;
++
++            if (tcg_ctx->data_gen_ptr) {
++                rx_data_gen_ptr = tcg_splitwx_to_rx(tcg_ctx->data_gen_ptr);
++                code_size = (const void *)rx_data_gen_ptr - tb->tc.ptr;
++                data_size = gen_code_size - code_size;
++            } else {
++                rx_data_gen_ptr = 0;
++                code_size = gen_code_size;
++                data_size = 0;
++            }
++
++            /* Dump header and the first instruction */
++            fprintf(logfile, "OUT: [size=%d]\n", gen_code_size);
++            fprintf(logfile,
++                    "  -- guest addr 0x%016" PRIx64 " + tb prologue\n",
++                    tcg_ctx->gen_insn_data[insn * INSN_START_WORDS]);
++            chunk_start = tcg_ctx->gen_insn_end_off[insn];
++            disas(logfile, tb->tc.ptr, chunk_start);
++
++            /*
++             * Dump each instruction chunk, wrapping up empty chunks into
++             * the next instruction. The whole array is offset so the
++             * first entry is the beginning of the 2nd instruction.
++             */
++            while (insn < tb->icount) {
++                size_t chunk_end = tcg_ctx->gen_insn_end_off[insn];
++                if (chunk_end > chunk_start) {
++                    fprintf(logfile, "  -- guest addr 0x%016" PRIx64 "\n",
++                            tcg_ctx->gen_insn_data[insn * INSN_START_WORDS]);
++                    disas(logfile, tb->tc.ptr + chunk_start,
++                          chunk_end - chunk_start);
++                    chunk_start = chunk_end;
++                }
++                insn++;
++            }
++
++            if (chunk_start < code_size) {
++                fprintf(logfile, "  -- tb slow paths + alignment\n");
++                disas(logfile, tb->tc.ptr + chunk_start,
++                      code_size - chunk_start);
++            }
++
++            /* Finally dump any data we may have after the block */
++            if (data_size) {
++                int i;
++                fprintf(logfile, "  data: [size=%d]\n", data_size);
++                for (i = 0; i < data_size / sizeof(tcg_target_ulong); i++) {
++                    if (sizeof(tcg_target_ulong) == 8) {
++                        fprintf(logfile,
++                                "0x%08" PRIxPTR ":  .quad  0x%016" TCG_PRIlx "\n",
++                                (uintptr_t)&rx_data_gen_ptr[i], rx_data_gen_ptr[i]);
++                    } else if (sizeof(tcg_target_ulong) == 4) {
++                        fprintf(logfile,
++                                "0x%08" PRIxPTR ":  .long  0x%08" TCG_PRIlx "\n",
++                                (uintptr_t)&rx_data_gen_ptr[i], rx_data_gen_ptr[i]);
++                    } else {
++                        qemu_build_not_reached();
++                    }
++                }
++            }
++            fprintf(logfile, "\n");
++            qemu_log_unlock(logfile);
++        }
++    }
++
++    qatomic_set(&tcg_ctx->code_gen_ptr, (void *)
++        ROUND_UP((uintptr_t)gen_code_buf + gen_code_size + search_size,
++                 CODE_GEN_ALIGN));
++
++    /* init jump list */
++    qemu_spin_init(&tb->jmp_lock);
++    tb->jmp_list_head = (uintptr_t)NULL;
++    tb->jmp_list_next[0] = (uintptr_t)NULL;
++    tb->jmp_list_next[1] = (uintptr_t)NULL;
++    tb->jmp_dest[0] = (uintptr_t)NULL;
++    tb->jmp_dest[1] = (uintptr_t)NULL;
++
++    /* init original jump addresses which have been set during tcg_gen_code() */
++    if (tb->jmp_reset_offset[0] != TB_JMP_OFFSET_INVALID) {
++        tb_reset_jump(tb, 0);
++    }
++    if (tb->jmp_reset_offset[1] != TB_JMP_OFFSET_INVALID) {
++        tb_reset_jump(tb, 1);
++    }
++
++    /*
++     * Insert TB into the corresponding region tree before publishing it
++     * through QHT. Otherwise rewinding happened in the TB might fail to
++     * lookup itself using host PC.
++     */
++    tcg_tb_insert(tb);
++
++    /*
++     * If the TB is not associated with a physical RAM page then it must be
++     * a temporary one-insn TB.
++     *
++     * Such TBs must be added to region trees in order to make sure that
++     * restore_state_to_opc() - which on some architectures is not limited to
++     * rewinding, but also affects exception handling! - is called when such a
++     * TB causes an exception.
++     *
++     * At the same time, temporary one-insn TBs must be executed at most once,
++     * because subsequent reads from, e.g., I/O memory may return different
++     * values. So return early before attempting to link to other TBs or add
++     * to the QHT.
++     */
++    if (tb_page_addr0(tb) == -1) {
++        assert_no_pages_locked();
++        return tb;
++    }
++
++    /*
++     * No explicit memory barrier is required -- tb_link_page() makes the
++     * TB visible in a consistent state.
++     */
++    existing_tb = tb_link_page(tb);
++    assert_no_pages_locked();
++
++    /* if the TB already exists, discard what we just translated */
++    if (unlikely(existing_tb != tb)) {
++        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
++
++        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
++        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
++        tcg_tb_remove(tb);
++        return existing_tb;
++    }
++    return tb;
++}
++
++/* user-mode: call with mmap_lock held */
++void tb_check_watchpoint(CPUState *cpu, uintptr_t retaddr)
++{
++    TranslationBlock *tb;
++
++    assert_memory_lock();
++
++    tb = tcg_tb_lookup(retaddr);
++    if (tb) {
++        /* We can use retranslation to find the PC.  */
++        cpu_restore_state_from_tb(cpu, tb, retaddr);
++        tb_phys_invalidate(tb, -1);
++    } else {
++        /* The exception probably happened in a helper.  The CPU state should
++           have been saved before calling it. Fetch the PC from there.  */
++        CPUArchState *env = cpu_env(cpu);
++        TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
++        tb_page_addr_t addr = get_page_addr_code(env, s.pc);
++
++        if (addr != -1) {
++            tb_invalidate_phys_range(cpu, addr, addr);
++        }
++    }
++}
++
++#ifndef CONFIG_USER_ONLY
++/*
++ * In deterministic execution mode, instructions doing device I/Os
++ * must be at the end of the TB.
++ *
++ * Called by softmmu_template.h, with iothread mutex not held.
++ */
++void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
++{
++    TranslationBlock *tb;
++    const CPUClass *cc = cpu->cc;
++    uint32_t n;
++
++    tb = tcg_tb_lookup(retaddr);
++    if (!tb) {
++        cpu_abort(cpu, "cpu_io_recompile: could not find TB for pc=%p",
++                  (void *)retaddr);
++    }
++    cpu_restore_state_from_tb(cpu, tb, retaddr);
++
++    /*
++     * Some guests must re-execute the branch when re-executing a delay
++     * slot instruction.  When this is the case, adjust icount and N
++     * to account for the re-execution of the branch.
++     */
++    n = 1;
++    if (cc->tcg_ops->io_recompile_replay_branch &&
++        cc->tcg_ops->io_recompile_replay_branch(cpu, tb)) {
++        cpu->neg.icount_decr.u16.low++;
++        n = 2;
++    }
++
++    /*
++     * Exit the loop and potentially generate a new TB executing the
++     * just the I/O insns. We also limit instrumentation to memory
++     * operations only (which execute after completion) so we don't
++     * double instrument the instruction. Also don't let an IRQ sneak
++     * in before we execute it.
++     */
++    cpu->cflags_next_tb = curr_cflags(cpu) | CF_MEMI_ONLY | CF_NOIRQ | n;
++
++    if (qemu_loglevel_mask(CPU_LOG_EXEC)) {
++        vaddr pc = cpu->cc->get_pc(cpu);
++        if (qemu_log_in_addr_range(pc)) {
++            qemu_log("cpu_io_recompile: rewound execution of TB to %016"
++                     VADDR_PRIx "\n", pc);
++        }
++    }
++
++    cpu_loop_exit_noexc(cpu);
++}
++
++#endif /* CONFIG_USER_ONLY */
++
++/*
++ * Called by generic code at e.g. cpu reset after cpu creation,
++ * therefore we must be prepared to allocate the jump cache.
++ */
++void tcg_flush_jmp_cache(CPUState *cpu)
++{
++    CPUJumpCache *jc = cpu->tb_jmp_cache;
++
++    /* During early initialization, the cache may not yet be allocated. */
++    if (unlikely(jc == NULL)) {
++        return;
++    }
++
++    for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
++        qatomic_set(&jc->array[i].tb, NULL);
++    }
++}
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index 5b7c330..33ed229 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -293,6 +293,9 @@ typedef struct CPUTLBDesc {
+      */
+     vaddr large_page_addr;
+     vaddr large_page_mask;
++    /* host-mmu: largest "small" leaf (> TARGET_PAGE_SIZE, <= 64K) in the tlb, log2; 0 if none */
++    int small_bits;
++    bool grow_pending;
+     /* host time (in ns) at the beginning of the time window */
+     int64_t window_begin_ns;
+     /* maximum number of entries observed in the window */
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index f413b15..cb61f71 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -2975,13 +2975,40 @@ static void vmsa_tcr_el12_write(CPUARMState *env, const ARMCPRegInfo *ri,
+     raw_write(env, ri, value);
+ }
+ 
++int tlb_asid_banks(void);
++void tlb_bank_switch(CPUState *cpu, int asid);
++
+ static void vmsa_ttbr_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                             uint64_t value)
+ {
++    /*
++     * host-mmu: with ASID banks, an ASID change on the EL1&0 regime swaps in
++     * the TLB bank tagged with the new ASID instead of flushing.
++     */
++    if (tlb_asid_banks() && cpreg_field_type(ri) == MO_64 &&
++        (ri->fieldoffset == offsetof(CPUARMState, cp15.ttbr0_el[1]) ||
++         ri->fieldoffset == offsetof(CPUARMState, cp15.ttbr1_el[1])) &&
++        !(arm_hcr_el2_eff(env) & HCR_E2H) && !arm_is_el2_enabled(env)) {
++        bool a1 = env->cp15.tcr_el[1] & TTBCR_A1;
++        bool is_t1 = ri->fieldoffset == offsetof(CPUARMState, cp15.ttbr1_el[1]);
++        uint64_t old_asid = extract64(a1 ? env->cp15.ttbr1_el[1] : env->cp15.ttbr0_el[1], 48, 16);
++        raw_write(env, ri, value);
++        if (is_t1 == a1) {
++            uint64_t new_asid = extract64(value, 48, 16);
++            if (new_asid != old_asid) {
++                extern uint64_t tlbstat_asid;
++                qatomic_inc(&tlbstat_asid);
++                tlb_bank_switch(env_cpu(env), new_asid);
++            }
++        }
++        return;
++    }
+     /* If the ASID changes (with a 64-bit write), we must flush the TLB.  */
+     if (cpreg_field_type(ri) == MO_64 &&
+         extract64(raw_read(env, ri) ^ value, 48, 16) != 0) {
++        extern uint64_t tlbstat_asid;
+         ARMCPU *cpu = env_archcpu(env);
++        qatomic_inc(&tlbstat_asid);
+         tlb_flush(CPU(cpu));
+     }
+     raw_write(env, ri, value);
+-- 
+2.56.1
+

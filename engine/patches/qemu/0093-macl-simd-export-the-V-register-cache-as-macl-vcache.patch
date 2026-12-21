@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:53:59 +0000
+Subject: [PATCH 093/225] macl simd: export the V-register cache as
+ macl-vcache.h for the other vector seams
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c    | 73 +++++++++++++++++++++----------
+ target/arm/tcg/macl/macl-vcache.h | 45 +++++++++++++++++++
+ 2 files changed, 94 insertions(+), 24 deletions(-)
+ create mode 100644 target/arm/tcg/macl/macl-vcache.h
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 93383bf..1627660 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -7,6 +7,7 @@
+  * vec_full_reg_size() tail handling.
+  */
+ #include "macl.h"
++#include "macl-vcache.h"
+ #include "helper.h"
+ #include "helper-a64.h"
+ #include "tcg/tcg-gvec-desc.h"
+@@ -1589,26 +1590,60 @@ static bool simd_ldst_run(MaclCtx *c)
+     return simd_ldst_single(c, id, is_load, rm, rn, rt);
+ }
+ 
+-bool macl_tr_simd_ldst(MaclCtx *c)
+-{
+-    SimdRunCache saved = sc;
+-    bool ok;
++/* ---- shared V-register cache API (macl-vcache.h) ---- */
++static __thread SimdRunCache sc_saved;
+ 
+-    if (c->dc.fp_excp_el) {
+-        return false;
+-    }
++void macl_vc_begin(MaclCtx *c)
++{
++    sc_saved = sc;
+     sc_enter(c);
+     sc_touched = false;
+-    ok = simd_ldst_run(c);
++}
++
++void macl_vc_end(MaclCtx *c, bool ok)
++{
+     if (!ok) {
+-        sc = saved;
+-        return false;
++        sc = sc_saved;
++        return;
+     }
+     if (!sc_touched) {
+         sc_drop();
+     }
+     sc_leave(c);
+-    return true;
++}
++
++int macl_vc_get(MaclCtx *c, int v) { return sc_get(c, v); }
++int macl_vc_dst(MaclCtx *c, int v) { return sc_dst(c, v); }
++void macl_vc_put(MaclCtx *c, int v, int x, bool q) { sc_put(c, v, x, q); }
++void macl_vc_keep(void) { sc_touched = true; }
++
++void macl_vc_drop(void)
++{
++    sc_drop();
++    sc_touched = false;
++}
++
++void macl_vc_inval(int v)
++{
++    int x = sc.v2x[v];
++    if (x >= 0) {
++        sc.x2v[x] = -1;
++        sc.v2x[v] = -1;
++    }
++    sc.tail_zero &= ~(1u << v);
++}
++
++bool macl_tr_simd_ldst(MaclCtx *c)
++{
++    bool ok;
++
++    if (c->dc.fp_excp_el) {
++        return false;
++    }
++    macl_vc_begin(c);
++    ok = simd_ldst_run(c);
++    macl_vc_end(c, ok);
++    return ok;
+ }
+ 
+ /* ------------------------------------------------------------ copy, permute, immediate */
+@@ -5583,7 +5618,6 @@ static bool simd_tr(MaclCtx *c, int id)
+ bool macl_tr_simd(MaclCtx *c)
+ {
+     int id;
+-    SimdRunCache saved;
+     bool ok;
+ 
+     if (c->dc.fp_excp_el) {
+@@ -5593,17 +5627,8 @@ bool macl_tr_simd(MaclCtx *c)
+     if (id < 0 || id < SID_DUP_element_s) {
+         return false;
+     }
+-    saved = sc;
+-    sc_enter(c);
+-    sc_touched = false;
++    macl_vc_begin(c);
+     ok = simd_tr(c, id);
+-    if (!ok) {
+-        sc = saved;
+-        return false;
+-    }
+-    if (!sc_touched) {
+-        sc_drop();
+-    }
+-    sc_leave(c);
+-    return true;
++    macl_vc_end(c, ok);
++    return ok;
+ }
+diff --git a/target/arm/tcg/macl/macl-vcache.h b/target/arm/tcg/macl/macl-vcache.h
+new file mode 100644
+index 0000000..828cc43
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-vcache.h
+@@ -0,0 +1,45 @@
++/*
++ * MACL engine: AdvSIMD V-register cache shared by the vector seams (owner: simd seam, a64-simd.c).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Within a straight run of instructions in one TB, guest V registers live in host XMM0..XMM12.
++ * The cache is write-through: env->vfp.zregs is always architecturally current, so helpers, exits,
++ * faults and tier-2 side exits need nothing.  XMM13..XMM15 (MACL_VC_S0..S2) are free scratch for
++ * any participating emitter (macl_vc_put clobbers MACL_VC_S1 when q is false).
++ *
++ * Per instruction:
++ *     macl_vc_begin(c);                 before emitting anything
++ *     x = macl_vc_get(c, n);            XMM holding V[n] (loaded from env on a miss); read only
++ *     d = macl_vc_dst(c, d_reg);        XMM mapped to V[d] without loading; call every get first
++ *     ... compute into d (full 128 bits) ...
++ *     macl_vc_put(c, d_reg, d, q);      q=false zeroes bits 64..127; stores to env, clears SVE tail
++ *     macl_vc_end(c, ok);               ok=false (decline) restores the state from macl_vc_begin
++ *
++ * The cache survives into the next instruction only when the instruction called macl_vc_put or
++ * macl_vc_keep and did not call macl_vc_drop afterwards.  Rules:
++ *  - Emitted code that clobbers XMM0..XMM12 (any C helper call, macl_slow_begin*, fixed-XMM0 code)
++ *    or that writes env V registers other than through macl_vc_put: call macl_vc_drop() at
++ *    translation time once that code is emitted, and use no cached XMM after it in this insn.
++ *  - Writes to one V register outside macl_vc_put: macl_vc_inval(v).
++ *  - Runtime branches: both paths must leave the cache in the same mapping; otherwise drop.
++ *  - macl_mem_ldv/stv preserve YMM0..15, so a cached XMM may be the data register.
++ *  - Instructions from seams that do not call macl_vc_begin/end drop the cache, except
++ *    scalar-integer (a64-int.c) instructions, which never touch XMM registers.
++ */
++#ifndef MACL_VCACHE_H
++#define MACL_VCACHE_H
++
++#define MACL_VC_S0 13
++#define MACL_VC_S1 14
++#define MACL_VC_S2 15
++
++void macl_vc_begin(MaclCtx *c);
++void macl_vc_end(MaclCtx *c, bool ok);
++int macl_vc_get(MaclCtx *c, int v);
++int macl_vc_dst(MaclCtx *c, int v);
++void macl_vc_put(MaclCtx *c, int v, int x, bool q);
++void macl_vc_keep(void);
++void macl_vc_drop(void);
++void macl_vc_inval(int v);
++
++#endif
+-- 
+2.56.1
+

@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:32:48 +0000
+Subject: [PATCH 204/225] tlb: a bank taken over for a new ASID keeps its
+ global entries (QEMU_TLB_BANK_KEEP)
+
+When an ASID's bank was evicted (LRU) for a new address space, every
+table was emptied and the new process refilled the kernel working set page
+by page (from other banks or by walks).  A bank that is not stale has
+received every invalidation that can touch a global entry while inactive
+(the invariant tlb_bank_share_global already relies on), so only its
+non-global entries go, through the ng summary.  Stale or retired banks
+still start empty.  QEMU_TLB_BANK_KEEP=0 restores the old behaviour;
+tlbstat counts 'bkeep'.  16K Linux fork/exec/ctx/mixed, 2 runs:
+kernel-index fills 453k/272k -> 250k/82k, gshare 303k/176k -> 151k/34k
+(wall times within noise on this guest).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 66 ++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 55 insertions(+), 11 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 9c4e225..462a355 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -410,7 +410,7 @@ uint64_t tlbstat_fill[16], tlbstat_fullflush[16], tlbstat_lpflush, tlbstat_range
+ extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+ extern uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_nosync, tlbstat_syncwait;
+-extern uint64_t tlbstat_ngrange, tlbstat_rskip;
++extern uint64_t tlbstat_ngrange, tlbstat_rskip, tlbstat_bkeep;
+ /*
+  * Filled in by the arm page-table walker (strong definitions in target/arm/ptw.c); zero for
+  * other targets, so generic cputlb.c links into every softmmu target.
+@@ -475,7 +475,7 @@ static void tlb_fsrc_print(int secs);
+ static void *tlbstat_thread(void *arg)
+ {
+     int secs = (intptr_t)arg;
+-    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0, pns = 0, psw = 0, pbnd = 0, pngr = 0, prsk = 0;
++    uint64_t pf[16] = {0}, pff[16] = {0}, plp = 0, prf = 0, ppg = 0, pv = 0, ps = 0, pa = 0, prd = 0, pbs = 0, pbh = 0, pbst = 0, pbsk = 0, paf = 0, png = 0, pgs = 0, pns = 0, psw = 0, pbnd = 0, pngr = 0, prsk = 0, pbk = 0;
+     for (;;) {
+         char buf[1024]; int n = 0;
+         sleep(secs);
+@@ -494,13 +494,13 @@ static void *tlbstat_thread(void *arg)
+ #define D(x, p) ({ uint64_t _v = qatomic_read(&x); uint64_t _d = _v - p; p = _v; (unsigned long)_d; })
+         n += snprintf(buf + n, sizeof(buf) - n,
+                       " | lp %lu range %lu page %lu victim %lu synced %lu asid %lu rdirty %lu bank sw %lu hit %lu stale %lu"
+-                       " skip %lu notdirty %lu | asidflush %lu ngdrop %lu gshare %lu | nosync %lu wait %lu | ngrange %lu rskip %lu\n",
++                       " skip %lu notdirty %lu | asidflush %lu ngdrop %lu gshare %lu | nosync %lu wait %lu | ngrange %lu rskip %lu bkeep %lu\n",
+                       D(tlbstat_lpflush, plp), D(tlbstat_rangeflush, prf), D(tlbstat_pageflush, ppg),
+                       D(tlbstat_victim, pv), D(tlbstat_synced, ps), D(tlbstat_asid, pa), D(tlbstat_resetdirty, prd),
+                       D(tlbstat_bswitch, pbs), D(tlbstat_bhit, pbh), D(tlbstat_bstale, pbst),
+                       D(tlbstat_bskip, pbsk), D(tlbstat_bnotdirty, pbnd), D(tlbstat_asidflush, paf), D(tlbstat_ngdrop, png), D(tlbstat_gshare, pgs),
+                       D(tlbstat_nosync, pns), D(tlbstat_syncwait, psw),
+-                      D(tlbstat_ngrange, pngr), D(tlbstat_rskip, prsk));
++                      D(tlbstat_ngrange, pngr), D(tlbstat_rskip, prsk), D(tlbstat_bkeep, pbk));
+         fputs(buf, stderr);
+         tlbprof_print(secs);
+         tlb_fsrc_print(secs);
+@@ -643,7 +643,7 @@ static int asid_banks = -1;
+ uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+ uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_kjc_split;
+-uint64_t tlbstat_ngrange, tlbstat_rskip;
++uint64_t tlbstat_ngrange, tlbstat_rskip, tlbstat_bkeep;
+ 
+ int tlb_asid_banks(void)
+ {
+@@ -834,6 +834,8 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now);
+ static void tlb_mmu_init_bits(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now,
+                               int bits);
+ static int tlb_new_bits(void);
++static bool tlb_keep_globals(void);
++static int tlb_table_drop_nonglobal_locked(CPUTLBDesc *d, CPUTLBDescFast *f, int midx);
+ static bool tlb_reset_dirty_range_locked(CPUTLBEntryFull *full, CPUTLBEntry *ent,
+                                          uintptr_t start, uintptr_t length);
+ 
+@@ -913,8 +915,29 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+             }
+         }
+         uint64_t tn0 = tlbprof_t();
++        bool keep = !nb->tlb_stale && nb->asid >= 0 && tlb_keep_globals();
++
+         nb->asid = asid;
+-        nb->tlb_stale = nb->jc_stale = true;
++        nb->jc_stale = true;
++        /*
++         * A bank taken over for a new ASID keeps its global (kernel)
++         * entries: every invalidation that can touch a global entry reached
++         * it while it was inactive (it would be stale otherwise), exactly
++         * what tlb_bank_share_global relies on.  Only the old address
++         * space's non-global entries go, so a new process starts with a
++         * warm kernel TLB instead of refilling it page by page.
++         */
++        if (keep) {
++            for (int k = 0; k < BANK_NIDX; k++) {
++                tlb_table_drop_nonglobal_locked(&nb->d[k], &nb->f[k], k);
++            }
++            TLBSTAT(tlbstat_bkeep);
++            if (tlbprof_on) {
++                TLBPROF(cpu)->cyc_bsw_new += tlbprof_t() - tn0;
++            }
++            goto switch_in;
++        }
++        nb->tlb_stale = true;
+         /*
+          * A new address space starts with an empty TLB: give it the default
+          * size instead of clearing (and keeping) whatever size the evicted
+@@ -934,6 +957,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+             TLBPROF(cpu)->cyc_bsw_new += tlbprof_t() - tn0;
+         }
+     }
++switch_in:
+     memcpy(cpu->neg.tlb.d, nb->d, sizeof(nb->d));
+     for (int k = 0; k < BANK_NIDX; k++) {
+         *cpu_tlb_fast(cpu, k) = nb->f[k];
+@@ -1076,6 +1100,18 @@ static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
+  * 8 interleaved runs smp4, min/median ms: fork 203/245 -> 143/224, exec
+  * 552/730 -> 504/676, ctx 102/280 -> 81/225).
+  */
++/* QEMU_TLB_BANK_KEEP=0: a bank taken over for a new ASID starts empty (A/B knob). */
++static bool tlb_keep_globals(void)
++{
++    static int on = -1;
++
++    if (unlikely(on < 0)) {
++        const char *e = getenv("QEMU_TLB_BANK_KEEP");
++        on = e ? atoi(e) != 0 : 1;
++    }
++    return on;
++}
++
+ static int tlb_new_bits(void)
+ {
+     static int bits = -1;
+@@ -2268,11 +2304,12 @@ static vaddr tlb_entry_page(const CPUTLBEntry *te)
+     return a & TARGET_PAGE_MASK;
+ }
+ 
+-/* Returns 1 if a TTBR0-half entry went, 2 if a TTBR1-half one did. */
+-static int tlb_flush_nonglobal_locked(CPUState *cpu, int midx)
++/*
++ * Drop the non-global entries of one table (live or an inactive bank's).
++ * Returns 1 if a TTBR0-half entry went, 2 if a TTBR1-half one did.
++ */
++static int tlb_table_drop_nonglobal_locked(CPUTLBDesc *d, CPUTLBDescFast *f, int midx)
+ {
+-    CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
+-    CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
+     size_t n = tlb_n_entries(f), nw = tlb_wr_words(n);
+     uint64_t *bits = tlb_ng_bits(f);
+     int r = 0;
+@@ -2302,7 +2339,7 @@ static int tlb_flush_nonglobal_locked(CPUState *cpu, int midx)
+             if (!tlb_entry_is_empty(te)) {
+                 r |= extract64(tlb_entry_page(te), 55, 1) ? 2 : 1;
+                 memset(te, -1, sizeof(*te));
+-                tlb_n_used_entries_dec(cpu, midx);
++                d->n_used_entries--;
+                 TLBSTAT(tlbstat_ngdrop);
+             }
+         }
+@@ -2318,6 +2355,13 @@ static int tlb_flush_nonglobal_locked(CPUState *cpu, int midx)
+     return r;
+ }
+ 
++/* Returns 1 if a TTBR0-half entry went, 2 if a TTBR1-half one did. */
++static int tlb_flush_nonglobal_locked(CPUState *cpu, int midx)
++{
++    return tlb_table_drop_nonglobal_locked(&cpu->neg.tlb.d[midx],
++                                           cpu_tlb_fast(cpu, midx), midx);
++}
++
+ /* Clear the live jump cache: everything, or only TBs in the TTBR0 half. */
+ static void tlb_jmp_cache_clear_live(CPUState *cpu, bool user_only)
+ {
+-- 
+2.56.1
+

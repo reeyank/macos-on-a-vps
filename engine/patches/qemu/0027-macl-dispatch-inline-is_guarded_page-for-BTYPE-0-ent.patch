@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:27:33 +0000
+Subject: [PATCH 027/225] macl dispatch: inline is_guarded_page for BTYPE != 0
+ entries in system mode
+
+A TB entered with BTYPE != 0 whose first insn is not a landing pad called
+guarded_page_check (probe_access_full) on every entry: 40% of host time on the system-mode
+dispatch microbench, since non-BTI code reached by BLR is the common case.  Read the
+instruction TLB entry for the TB's page inline (fast table, reversed f[] index) and test
+CPUTLBEntryFull.extra.arm.guarded; only a guarded page or a TLB miss calls the helper, which
+raises the exception exactly as before.  System-mode dbench 1.39 s -> 0.61 s.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-dispatch.c | 38 ++++++++++++++++++++++++++++-
+ 1 file changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index a3f78af..11641fd 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -9,6 +9,9 @@
+ #include "../../../accel/tcg/tb-jmp-cache.h"
+ #include "../../../accel/tcg/tb-hash.h"
+ #include "qemu/atomic.h"
++#include "exec/tlb-flags.h"
++
++#define CPU_OFF(field) ((int32_t)offsetof(CPUState, field) - (int32_t)offsetof(ARMCPU, env))
+ 
+ static void set_pc(MaclCtx *c, uint64_t pc)
+ {
+@@ -38,11 +41,45 @@ void macl_dispatch_btype_entry(MaclCtx *c)
+     uint32_t insn0 = ldl_le_p(c->code);
+ 
+     if (!macl_a64_btype_ok(insn0, c->dc.bt, c->dc.btype)) {
++        int ok = -1, slow[2];
++#ifndef CONFIG_USER_ONLY
++        /*
++         * is_guarded_page() inline: when this page's instruction TLB entry is in the fast table,
++         * its CPUTLBEntryFull says whether the page is guarded; only a guarded page (or a TLB
++         * miss) needs the helper.  Nothing is cached in the TB: the answer is read each time.
++         */
++        int mi = c->dc.base.code_mmuidx;
++        uint64_t page = c->pc_first & TARGET_PAGE_MASK;
++
++        x_ld(c, 1, HR_RCX, HR_ENV, CPU_OFF(neg.tlb.f[mmuidx_to_fast_index(mi)].mask));
++        x_mov_ri(c, HR_RAX, (c->pc_first >> TARGET_PAGE_BITS) << CPU_TLB_ENTRY_BITS);
++        x_alu_rr(c, XA_AND, 1, HR_RAX, HR_RCX);
++        x_mov_rr(c, 1, HR_RCX, HR_RAX);
++        x_alu_rm(c, XA_ADD, 1, HR_RAX, HR_ENV, CPU_OFF(neg.tlb.f[mmuidx_to_fast_index(mi)].table));
++        x_ld(c, 1, HR_RDX, HR_RAX, offsetof(CPUTLBEntry, addr_code));
++        x_mov_ri(c, HR_RAX, (uint64_t)(TARGET_PAGE_MASK | TLB_INVALID_MASK));
++        x_alu_rr(c, XA_AND, 1, HR_RDX, HR_RAX);
++        x_mov_ri(c, HR_RAX, page);
++        x_alu_rr(c, XA_CMP, 1, HR_RDX, HR_RAX);
++        slow[0] = x_jcc(c, XC_NE);
++        x_shift_ri(c, XS_SHR, 1, HR_RCX, CPU_TLB_ENTRY_BITS);
++        x_rr(c, 0x69, 1, HR_RCX, HR_RCX);                       /* imul rcx, rcx, imm32 */
++        x_e32(c, sizeof(CPUTLBEntryFull));
++        x_alu_rm(c, XA_ADD, 1, HR_RCX, HR_ENV, CPU_OFF(neg.tlb.d[mi].fulltlb));
++        x_rm(c, 0x80, 0, XA_CMP, HR_RCX, offsetof(CPUTLBEntryFull, extra.arm.guarded));
++        x_e8(c, 0);                                             /* cmp byte [rcx+guarded], 0 */
++        ok = x_jcc(c, XC_E);
++        x_patch_here(c, slow[0]);
++#endif
++        (void)slow;
+         set_pc(c, c->pc_first);
+         macl_slow_begin(c);
+         x_mov_rr(c, 1, HR_RDI, HR_ENV);
+         x_call_abs(c, HELPER(guarded_page_check));
+         macl_slow_end(c, -1);
++        if (ok >= 0) {
++            x_patch_here(c, ok);
++        }
+     }
+ }
+ 
+@@ -57,7 +94,6 @@ void macl_dispatch_btype_reset(MaclCtx *c)
+ 
+ /* ------------------------------------------------- jump cache probe (cache 1) */
+ 
+-#define CPU_OFF(field) ((int32_t)offsetof(CPUState, field) - (int32_t)offsetof(ARMCPU, env))
+ #define TB_OFF(field)  ((int32_t)offsetof(TranslationBlock, field))
+ #define JC_ENT_SIZE    ((int)sizeof(((CPUJumpCache *)0)->array[0]))
+ 
+-- 
+2.56.1
+

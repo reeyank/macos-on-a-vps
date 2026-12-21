@@ -1,0 +1,49 @@
+# class ldst: integer and FP/SIMD loads and stores, all addressing modes, exclusives, acquire/release,
+# LSE atomics, PAC loads. Base registers point into a 128 KB arena; some land at its edges and fault.
+# Integer, unsigned scaled offset (opc 00 store, 01 load, 10 load signed 64, 11 load signed 32)
+ST_uimm      | size:2 111 0 01 00 imm:12 rn:5 rt:5                    | rn=base rt=r weight=3 imm=0-1023
+LD_uimm      | size:2 111 0 01 01 imm:12 rn:5 rt:5                    | rn=base rt=w weight=4 imm=0-1023
+LDS_uimm     | size:2 111 0 01 1 o:1 imm:12 rn:5 rt:5                 | rn=base rt=w weight=2 imm=0-1023 | reject: size == 3 or (size == 2 and o == 1)
+# Unscaled, post-index, pre-index, unprivileged (bits 11:10 = 00, 01, 11, 10)
+ST_imm9      | size:2 111 0 00 00 0 imm:9 m:2 rn:5 rt:5               | rn=base rt=r weight=3 | reject: m in (1, 3) and rn == rt and rn != 31
+LD_imm9      | size:2 111 0 00 01 0 imm:9 m:2 rn:5 rt:5               | rn=base rt=w weight=3 | reject: m in (1, 3) and rn == rt and rn != 31
+LDS_imm9     | size:2 111 0 00 1 o:1 0 imm:9 m:2 rn:5 rt:5            | rn=base rt=w weight=2 | reject: size == 3 or (size == 2 and o == 1) or (m in (1, 3) and rn == rt and rn != 31)
+# Register offset (option 010 uxtw, 011 lsl/uxtx, 110 sxtw, 111 sxtx)
+ST_reg       | size:2 111 0 00 00 1 rm:5 option:3 S:1 10 rn:5 rt:5    | rn=base rm=idx rt=r weight=2 option=2,3,6,7
+LD_reg       | size:2 111 0 00 01 1 rm:5 option:3 S:1 10 rn:5 rt:5    | rn=base rm=idx rt=w weight=2 option=2,3,6,7 | reject: rt == rm
+LDS_reg      | size:2 111 0 00 1 o:1 1 rm:5 option:3 S:1 10 rn:5 rt:5 | rn=base rm=idx rt=w option=2,3,6,7 | reject: size == 3 or (size == 2 and o == 1) or rt == rm
+PRFM         | 11 111 0 01 10 imm:12 rn:5 rt:5                        | rn=base imm=0-1023
+PRFM_reg     | 11 111 0 00 10 1 rm:5 option:3 S:1 10 rn:5 rt:5        | rn=base rm=idx option=2,3,6,7
+LD_lit       | opc:2 011 0 00 imm:19 rt:5                             | imm=lit19 rt=w opc=0-2
+PRFM_lit     | 11 011 0 00 imm:19 rt:5                                | imm=lit19
+# Pairs (mode 001 post, 010 offset, 011 pre, 000 no-allocate). opc 00 = 32-bit, 10 = 64-bit, 01 L=1 = LDPSW
+STP          | opc:2 101 0 mode:3 0 imm:7 rt2:5 rn:5 rt:5             | mode=0-3 rn=base rt=r rt2=r opc=0,2 weight=3 | reject: mode in (1, 3) and rn in (rt, rt2) and rn != 31
+LDP          | opc:2 101 0 mode:3 1 imm:7 rt2:5 rn:5 rt:5             | mode=0-3 rn=base rt=w rt2=w opc=0,2 weight=3 | reject: rt == rt2 or (mode in (1, 3) and rn in (rt, rt2) and rn != 31)
+LDPSW        | 01 101 0 mode:3 1 imm:7 rt2:5 rn:5 rt:5                | rn=base rt=w rt2=w mode=1-3 | reject: rt == rt2 or (mode in (1, 3) and rn in (rt, rt2) and rn != 31)
+# FP/SIMD (b h s d via size with opc x0/x1; q via size 00 opc 1x)
+ST_v_uimm    | size:2 111 1 01 o:1 0 imm:12 rn:5 rt:5                 | rn=base rt=v imm=0-1023 weight=2 | reject: o == 1 and size != 0
+LD_v_uimm    | size:2 111 1 01 o:1 1 imm:12 rn:5 rt:5                 | rn=base rt=v imm=0-1023 weight=2 | reject: o == 1 and size != 0
+ST_v_imm9    | size:2 111 1 00 o:1 0 0 imm:9 m:2 rn:5 rt:5            | rn=base rt=v m=0,1,3 | reject: o == 1 and size != 0
+LD_v_imm9    | size:2 111 1 00 o:1 1 0 imm:9 m:2 rn:5 rt:5            | rn=base rt=v m=0,1,3 | reject: o == 1 and size != 0
+LD_v_reg     | size:2 111 1 00 o:1 1 1 rm:5 option:3 S:1 10 rn:5 rt:5 | rn=base rm=idx rt=v option=2,3,6,7 | reject: o == 1 and size != 0
+ST_v_reg     | size:2 111 1 00 o:1 0 1 rm:5 option:3 S:1 10 rn:5 rt:5 | rn=base rm=idx rt=v option=2,3,6,7 | reject: o == 1 and size != 0
+STP_v        | opc:2 101 1 mode:3 0 imm:7 rt2:5 rn:5 rt:5             | mode=0-3 rn=base rt=v rt2=v opc=0-2 weight=2
+LDP_v        | opc:2 101 1 mode:3 1 imm:7 rt2:5 rn:5 rt:5             | mode=0-3 rn=base rt=v rt2=v opc=0-2 weight=2 | reject: rt == rt2
+LD_v_lit     | opc:2 011 1 00 imm:19 rt:5                             | imm=lit19 rt=v opc=0-2
+# Exclusives and acquire/release
+LDXR         | size:2 001000 0 1 0 11111 o0:1 11111 rn:5 rt:5         | rn=base:16 rt=w weight=2
+STXR         | size:2 001000 0 0 0 rs:5 o0:1 11111 rn:5 rt:5          | rn=base:16 rt=r rs=wn weight=2 | reject: rs == rt or rs == rn
+LDXP         | 1 sz:1 001000 0 1 1 11111 o0:1 rt2:5 rn:5 rt:5         | rn=base:16 rt=w rt2=w | reject: rt == rt2
+STXP         | 1 sz:1 001000 0 0 1 rs:5 o0:1 rt2:5 rn:5 rt:5          | rn=base:16 rt=r rt2=r rs=wn | reject: rs in (rt, rt2, rn)
+LDAR         | size:2 001000 1 1 0 11111 o0:1 11111 rn:5 rt:5         | rn=base:16 rt=w weight=2
+STLR         | size:2 001000 1 0 0 11111 o0:1 11111 rn:5 rt:5         | rn=base:16 rt=r weight=2
+LDAPR        | size:2 111 0 00 1 0 1 11111 1100 00 rn:5 rt:5          | rn=base:16 rt=w
+LDAPUR       | size:2 011001 opc:2 0 imm:9 00 rn:5 rt:5               | rn=base rt=w | reject: (size == 3 and opc >= 2) or (size == 2 and opc == 3)
+CLREX        | 1101 0101 0000 0011 0011 crm:4 010 11111
+# LSE atomics: CAS (o1 bit 23 = 1, bit 21 = 1), CASP, LD<op>, SWP
+CAS          | size:2 001000 1 L:1 1 rs:5 o0:1 11111 rn:5 rt:5        | rn=base:16 rs=w rt=r weight=2
+CASP         | 0 sz:1 001000 0 L:1 1 rs:5 o0:1 11111 rn:5 rt:5        | rn=base:16 rs=wn rt=wn | reject: rs % 2 or rt % 2 or rs >= 28 or rt >= 28 or rs == rt or rn in (rs, rs + 1, rt, rt + 1)
+LDOP         | size:2 111 0 00 A:1 R:1 1 rs:5 0 opc:3 00 rn:5 rt:5    | rn=base:16 rs=r rt=w weight=4
+SWP          | size:2 111 0 00 A:1 R:1 1 rs:5 1 000 00 rn:5 rt:5      | rn=base:16 rs=r rt=w weight=2
+# PAC-authenticated loads (identity PAC under QEMU_PAUTH_FAST)
+LDRA         | 11 111 0 00 M:1 S:1 1 imm:9 W:1 1 rn:5 rt:5            | rn=base rt=w | reject: W == 1 and rn == rt and rn != 31

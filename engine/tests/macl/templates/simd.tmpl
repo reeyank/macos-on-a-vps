@@ -1,0 +1,400 @@
+# class simd: AdvSIMD integer, logical, permute, copy, shift and structure load/store patterns.
+# One line per decode pattern in target/arm/tcg/a64.decode (AdvSIMD non-FP, non-crypto sections).
+# Bit layouts match a64.decode exactly; vector/scalar SIMD registers use role v, general registers
+# use r/w; structure loads/stores use base/index vector registers. Reject predicates exclude
+# unallocated encodings returned false by translate-a64.c and UNPREDICTABLE register/element
+# combinations (Rt alignment and register-list wrap).
+ST_mult | 0 q:1 0011 00 p:1 00 rm:5 0000 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (sz == 3 and q == 0) or (rt % 4 != 0)
+ST_mult_2 | 0 q:1 0011 00 p:1 00 rm:5 0010 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (rt % 4 != 0)
+ST_mult_3 | 0 q:1 0011 00 p:1 00 rm:5 0100 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (sz == 3 and q == 0) or (rt % 3 != 0)
+ST_mult_4 | 0 q:1 0011 00 p:1 00 rm:5 0110 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (rt % 3 != 0)
+ST_mult_5 | 0 q:1 0011 00 p:1 00 rm:5 0111 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn)
+ST_mult_6 | 0 q:1 0011 00 p:1 00 rm:5 1000 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (sz == 3 and q == 0) or (rt % 2 != 0)
+ST_mult_7 | 0 q:1 0011 00 p:1 00 rm:5 1010 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (rt % 2 != 0)
+LD_mult | 0 q:1 0011 00 p:1 10 rm:5 0000 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (sz == 3 and q == 0) or (rt % 4 != 0)
+LD_mult_2 | 0 q:1 0011 00 p:1 10 rm:5 0010 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (rt % 4 != 0)
+LD_mult_3 | 0 q:1 0011 00 p:1 10 rm:5 0100 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (sz == 3 and q == 0) or (rt % 3 != 0)
+LD_mult_4 | 0 q:1 0011 00 p:1 10 rm:5 0110 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (rt % 3 != 0)
+LD_mult_5 | 0 q:1 0011 00 p:1 10 rm:5 0111 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn)
+LD_mult_6 | 0 q:1 0011 00 p:1 10 rm:5 1000 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (sz == 3 and q == 0) or (rt % 2 != 0)
+LD_mult_7 | 0 q:1 0011 00 p:1 10 rm:5 1010 sz:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or (rt % 2 != 0)
+ST_single_b | 0x00 1101 p:1 0 selem_lo:1 rm:5 00 selem_hi:1 xxx rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or ((1 + 2*selem_hi + selem_lo) > 1 and rt % (1 + 2*selem_hi + selem_lo) != 0)
+ST_single_h | 0x00 1101 p:1 0 selem_lo:1 rm:5 01 selem_hi:1 xx0 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or ((1 + 2*selem_hi + selem_lo) > 1 and rt % (1 + 2*selem_hi + selem_lo) != 0)
+ST_single_s | 0x00 1101 p:1 0 selem_lo:1 rm:5 10 selem_hi:1 x00 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or ((1 + 2*selem_hi + selem_lo) > 1 and rt % (1 + 2*selem_hi + selem_lo) != 0)
+ST_single_d | 0 index:1 0011 01 p:1 0 selem_lo:1 rm:5 10 selem_hi:1 001 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or ((1 + 2*selem_hi + selem_lo) > 1 and rt % (1 + 2*selem_hi + selem_lo) != 0)
+LD_single_b | 0x00 1101 p:1 1 selem_lo:1 rm:5 00 selem_hi:1 xxx rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or ((1 + 2*selem_hi + selem_lo) > 1 and rt % (1 + 2*selem_hi + selem_lo) != 0)
+LD_single_h | 0x00 1101 p:1 1 selem_lo:1 rm:5 01 selem_hi:1 xx0 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or ((1 + 2*selem_hi + selem_lo) > 1 and rt % (1 + 2*selem_hi + selem_lo) != 0)
+LD_single_s | 0x00 1101 p:1 1 selem_lo:1 rm:5 10 selem_hi:1 x00 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or ((1 + 2*selem_hi + selem_lo) > 1 and rt % (1 + 2*selem_hi + selem_lo) != 0)
+LD_single_d | 0 index:1 0011 01 p:1 1 selem_lo:1 rm:5 10 selem_hi:1 001 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or ((1 + 2*selem_hi + selem_lo) > 1 and rt % (1 + 2*selem_hi + selem_lo) != 0)
+LD_single_repl | 0 q:1 0011 01 p:1 1 selem_lo:1 rm:5 11 selem_hi:1 0 scale:2 rn:5 rt:5 | rn=base rm=idx rt=v | reject: (p == 0 and (rm != 0 or rn == 0)) or (p == 1 and rm == rn) or ((1 + 2*selem_hi + selem_lo) > 1 and rt % (1 + 2*selem_hi + selem_lo) != 0)
+DUP_element_s | 0101 1110 000 imm:5 0000 01 rn:5 rd:5 | rn=v rd=v | reject: (imm == 0 or imm == 16)
+DUP_element_v | 0 q:1 0011 1000 0 imm:5 0000 01 rn:5 rd:5 | rn=v rd=v | reject: (imm == 0 or imm == 16 or (q == 0 and (imm == 8 or imm == 24)))
+DUP_general | 0 q:1 0011 1000 0 imm:5 0000 11 rn:5 rd:5 | rn=r rd=v | reject: (imm == 0 or imm == 16 or (q == 0 and (imm == 8 or imm == 24)))
+INS_general | 0100 1110 000 imm:5 0001 11 rn:5 rd:5 | rn=r rd=v | reject: (imm == 0 or imm == 16)
+SMOV | 0 q:1 0011 1000 0 imm:5 0010 11 rn:5 rd:5 | rn=v rd=w | reject: (imm == 0 or imm == 16 or (imm == 8 or imm == 24) or ((imm in (4, 12, 20, 28)) and q == 0))
+UMOV | 0 q:1 0011 1000 0 imm:5 0011 11 rn:5 rd:5 | rn=v rd=w | reject: (imm == 0 or imm == 16 or ((imm == 8 or imm == 24) and q == 0) or (imm not in (8, 24) and q == 1))
+INS_element | 0110 1110 000 di:5 0 si:4 1 rn:5 rd:5 | rn=v rd=v | reject: (di == 0 or di == 16)
+SQADD_s | 0101 1110 esz:2 1 rm:5 0000 11 rn:5 rd:5 | rd=v rn=v rm=v
+UQADD_s | 0111 1110 esz:2 1 rm:5 0000 11 rn:5 rd:5 | rd=v rn=v rm=v
+SQSUB_s | 0101 1110 esz:2 1 rm:5 0010 11 rn:5 rd:5 | rd=v rn=v rm=v
+UQSUB_s | 0111 1110 esz:2 1 rm:5 0010 11 rn:5 rd:5 | rd=v rn=v rm=v
+SUQADD_s | 0101 1110 esz:2 1000 0000 1110 rm:5 rd:5 | rd=v rm=v
+USQADD_s | 0111 1110 esz:2 1000 0000 1110 rm:5 rd:5 | rd=v rm=v
+SSHL_s | 0101 1110 111 rm:5 0100 01 rn:5 rd:5 | rd=v rn=v rm=v
+USHL_s | 0111 1110 111 rm:5 0100 01 rn:5 rd:5 | rd=v rn=v rm=v
+SRSHL_s | 0101 1110 111 rm:5 0101 01 rn:5 rd:5 | rd=v rn=v rm=v
+URSHL_s | 0111 1110 111 rm:5 0101 01 rn:5 rd:5 | rd=v rn=v rm=v
+SQSHL_s | 0101 1110 esz:2 1 rm:5 0100 11 rn:5 rd:5 | rd=v rn=v rm=v
+UQSHL_s | 0111 1110 esz:2 1 rm:5 0100 11 rn:5 rd:5 | rd=v rn=v rm=v
+SQRSHL_s | 0101 1110 esz:2 1 rm:5 0101 11 rn:5 rd:5 | rd=v rn=v rm=v
+UQRSHL_s | 0111 1110 esz:2 1 rm:5 0101 11 rn:5 rd:5 | rd=v rn=v rm=v
+ADD_s | 0101 1110 111 rm:5 1000 01 rn:5 rd:5 | rd=v rn=v rm=v
+SUB_s | 0111 1110 111 rm:5 1000 01 rn:5 rd:5 | rd=v rn=v rm=v
+CMGT_s | 0101 1110 111 rm:5 0011 01 rn:5 rd:5 | rd=v rn=v rm=v
+CMHI_s | 0111 1110 111 rm:5 0011 01 rn:5 rd:5 | rd=v rn=v rm=v
+CMGE_s | 0101 1110 111 rm:5 0011 11 rn:5 rd:5 | rd=v rn=v rm=v
+CMHS_s | 0111 1110 111 rm:5 0011 11 rn:5 rd:5 | rd=v rn=v rm=v
+CMTST_s | 0101 1110 111 rm:5 1000 11 rn:5 rd:5 | rd=v rn=v rm=v
+CMEQ_s | 0111 1110 111 rm:5 1000 11 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULH_s | 0101 1110 esz:2 1 rm:5 1011 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 0 or esz == 3)
+SQRDMULH_s | 0111 1110 esz:2 1 rm:5 1011 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 0 or esz == 3)
+SQRDMLAH_s | 0111 1110 esz:2 0 rm:5 1000 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 0 or esz == 3)
+SQRDMLSH_s | 0111 1110 esz:2 0 rm:5 1000 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 0 or esz == 3)
+SQDMULL_si_h | 0101 1110 011 rm:5 1101 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULL_si_s | 0101 1110 101 rm:5 1101 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLAL_si_h | 0101 1110 011 rm:5 1001 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLAL_si_s | 0101 1110 101 rm:5 1001 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLSL_si_h | 0101 1110 011 rm:5 1011 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLSL_si_s | 0101 1110 101 rm:5 1011 00 rn:5 rd:5 | rd=v rn=v rm=v
+ADDP_s | 0101 1110 1111 0001 1011 10 rn:5 rd:5 | rd=v rn=v
+ADDP_v | 0 q:1 0011 10 esz:2 1 rm:5 1011 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+SMAXP_v | 0 q:1 0011 10 esz:2 1 rm:5 1010 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SMINP_v | 0 q:1 0011 10 esz:2 1 rm:5 1010 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UMAXP_v | 0 q:1 1011 10 esz:2 1 rm:5 1010 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UMINP_v | 0 q:1 1011 10 esz:2 1 rm:5 1010 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+AND_v | 0 q:1 0011 1000 1 rm:5 0001 11 rn:5 rd:5 | rd=v rn=v rm=v
+BIC_v | 0 q:1 0011 1001 1 rm:5 0001 11 rn:5 rd:5 | rd=v rn=v rm=v
+ORR_v | 0 q:1 0011 1010 1 rm:5 0001 11 rn:5 rd:5 | rd=v rn=v rm=v
+ORN_v | 0 q:1 0011 1011 1 rm:5 0001 11 rn:5 rd:5 | rd=v rn=v rm=v
+EOR_v | 0 q:1 1011 1000 1 rm:5 0001 11 rn:5 rd:5 | rd=v rn=v rm=v
+BSL_v | 0 q:1 1011 1001 1 rm:5 0001 11 rn:5 rd:5 | rd=v rn=v rm=v
+BIT_v | 0 q:1 1011 1010 1 rm:5 0001 11 rn:5 rd:5 | rd=v rn=v rm=v
+BIF_v | 0 q:1 1011 1011 1 rm:5 0001 11 rn:5 rd:5 | rd=v rn=v rm=v
+SQADD_v | 0 q:1 0011 10 esz:2 1 rm:5 0000 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+UQADD_v | 0 q:1 1011 10 esz:2 1 rm:5 0000 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+SQSUB_v | 0 q:1 0011 10 esz:2 1 rm:5 0010 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+UQSUB_v | 0 q:1 1011 10 esz:2 1 rm:5 0010 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+SUQADD_v | 0 q:1 0011 10 esz:2 1000 0000 1110 rm:5 rd:5 | rd=v rm=v | reject: (esz == 3 and q == 0)
+USQADD_v | 0 q:1 1011 10 esz:2 1000 0000 1110 rm:5 rd:5 | rd=v rm=v | reject: (esz == 3 and q == 0)
+SSHL_v | 0 q:1 0011 10 esz:2 1 rm:5 0100 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+USHL_v | 0 q:1 1011 10 esz:2 1 rm:5 0100 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+SRSHL_v | 0 q:1 0011 10 esz:2 1 rm:5 0101 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+URSHL_v | 0 q:1 1011 10 esz:2 1 rm:5 0101 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+SQSHL_v | 0 q:1 0011 10 esz:2 1 rm:5 0100 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+UQSHL_v | 0 q:1 1011 10 esz:2 1 rm:5 0100 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+SQRSHL_v | 0 q:1 0011 10 esz:2 1 rm:5 0101 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+UQRSHL_v | 0 q:1 1011 10 esz:2 1 rm:5 0101 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+ADD_v | 0 q:1 0011 10 esz:2 1 rm:5 1000 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+SUB_v | 0 q:1 1011 10 esz:2 1 rm:5 1000 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+CMGT_v | 0 q:1 0011 10 esz:2 1 rm:5 0011 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+CMHI_v | 0 q:1 1011 10 esz:2 1 rm:5 0011 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+CMGE_v | 0 q:1 0011 10 esz:2 1 rm:5 0011 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+CMHS_v | 0 q:1 1011 10 esz:2 1 rm:5 0011 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+CMTST_v | 0 q:1 0011 10 esz:2 1 rm:5 1000 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+CMEQ_v | 0 q:1 1011 10 esz:2 1 rm:5 1000 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+SHADD_v | 0 q:1 0011 10 esz:2 1 rm:5 0000 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UHADD_v | 0 q:1 1011 10 esz:2 1 rm:5 0000 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SHSUB_v | 0 q:1 0011 10 esz:2 1 rm:5 0010 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UHSUB_v | 0 q:1 1011 10 esz:2 1 rm:5 0010 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SRHADD_v | 0 q:1 0011 10 esz:2 1 rm:5 0001 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+URHADD_v | 0 q:1 1011 10 esz:2 1 rm:5 0001 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SMAX_v | 0 q:1 0011 10 esz:2 1 rm:5 0110 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UMAX_v | 0 q:1 1011 10 esz:2 1 rm:5 0110 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SMIN_v | 0 q:1 0011 10 esz:2 1 rm:5 0110 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UMIN_v | 0 q:1 1011 10 esz:2 1 rm:5 0110 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SABD_v | 0 q:1 0011 10 esz:2 1 rm:5 0111 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UABD_v | 0 q:1 1011 10 esz:2 1 rm:5 0111 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SABA_v | 0 q:1 0011 10 esz:2 1 rm:5 0111 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UABA_v | 0 q:1 1011 10 esz:2 1 rm:5 0111 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+MUL_v | 0 q:1 0011 10 esz:2 1 rm:5 1001 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+PMUL_v | 0 q:1 1011 1000 1 rm:5 1001 11 rn:5 rd:5 | rd=v rn=v rm=v
+MLA_v | 0 q:1 0011 10 esz:2 1 rm:5 1001 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+MLS_v | 0 q:1 1011 10 esz:2 1 rm:5 1001 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SQDMULH_v | 0 q:1 0011 10 esz:2 1 rm:5 1011 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 0 or esz == 3)
+SQRDMULH_v | 0 q:1 1011 10 esz:2 1 rm:5 1011 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 0 or esz == 3)
+SQRDMLAH_v | 0 q:1 1011 10 esz:2 0 rm:5 1000 01 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 0 or esz == 3)
+SQRDMLSH_v | 0 q:1 1011 10 esz:2 0 rm:5 1000 11 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 0 or esz == 3)
+SDOT_v | 0 q:1 0011 1010 0 rm:5 1001 01 rn:5 rd:5 | rd=v rn=v rm=v
+UDOT_v | 0 q:1 1011 1010 0 rm:5 1001 01 rn:5 rd:5 | rd=v rn=v rm=v
+USDOT_v | 0 q:1 0011 1010 0 rm:5 1001 11 rn:5 rd:5 | rd=v rn=v rm=v
+SMMLA | 0100 1110 100 rm:5 1010 01 rn:5 rd:5 | rd=v rn=v rm=v
+UMMLA | 0110 1110 100 rm:5 1010 01 rn:5 rd:5 | rd=v rn=v rm=v
+USMMLA | 0100 1110 100 rm:5 1010 11 rn:5 rd:5 | rd=v rn=v rm=v
+SMULL_v | 0 q:1 0011 10 esz:2 1 rm:5 1100 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UMULL_v | 0 q:1 1011 10 esz:2 1 rm:5 1100 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SMLAL_v | 0 q:1 0011 10 esz:2 1 rm:5 1000 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UMLAL_v | 0 q:1 1011 10 esz:2 1 rm:5 1000 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SMLSL_v | 0 q:1 0011 10 esz:2 1 rm:5 1010 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UMLSL_v | 0 q:1 1011 10 esz:2 1 rm:5 1010 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SADDL_v | 0 q:1 0011 10 esz:2 1 rm:5 0000 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UADDL_v | 0 q:1 1011 10 esz:2 1 rm:5 0000 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SSUBL_v | 0 q:1 0011 10 esz:2 1 rm:5 0010 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+USUBL_v | 0 q:1 1011 10 esz:2 1 rm:5 0010 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SABAL_v | 0 q:1 0011 10 esz:2 1 rm:5 0101 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UABAL_v | 0 q:1 1011 10 esz:2 1 rm:5 0101 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SABDL_v | 0 q:1 0011 10 esz:2 1 rm:5 0111 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UABDL_v | 0 q:1 1011 10 esz:2 1 rm:5 0111 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SQDMULL_v_h | 0 q:1 0011 1001 1 rm:5 1101 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULL_v_s | 0 q:1 0011 1010 1 rm:5 1101 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLAL_v_h | 0 q:1 0011 1001 1 rm:5 1001 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLAL_v_s | 0 q:1 0011 1010 1 rm:5 1001 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLSL_v_h | 0 q:1 0011 1001 1 rm:5 1011 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLSL_v_s | 0 q:1 0011 1010 1 rm:5 1011 00 rn:5 rd:5 | rd=v rn=v rm=v
+SADDW | 0 q:1 0011 10 esz:2 1 rm:5 0001 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+UADDW | 0 q:1 1011 10 esz:2 1 rm:5 0001 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SSUBW | 0 q:1 0011 10 esz:2 1 rm:5 0011 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+USUBW | 0 q:1 1011 10 esz:2 1 rm:5 0011 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+ADDHN | 0 q:1 0011 10 esz:2 1 rm:5 0100 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+RADDHN | 0 q:1 1011 10 esz:2 1 rm:5 0100 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+SUBHN | 0 q:1 0011 10 esz:2 1 rm:5 0110 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+RSUBHN | 0 q:1 1011 10 esz:2 1 rm:5 0110 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3)
+PMULL_p8 | 0 q:1 0011 1000 1 rm:5 1110 00 rn:5 rd:5 | rd=v rn=v rm=v
+PMULL_p64 | 0 q:1 0011 1011 1 rm:5 1110 00 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULH_si_h | 0101 1111 01xx rm:4 1100 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULH_si_s | 0101 1111 10x rm:5 1100 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMULH_si_h | 0101 1111 01xx rm:4 1101 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMULH_si_s | 0101 1111 10x rm:5 1101 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMLAH_si_h | 0111 1111 01xx rm:4 1101 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMLAH_si_s | 0111 1111 10x rm:5 1101 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMLSH_si_h | 0111 1111 01xx rm:4 1111 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMLSH_si_s | 0111 1111 10x rm:5 1111 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULL_si_h_2 | 0101 1111 01xx rm:4 1011 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULL_si_s_2 | 0101 1111 10x rm:5 1011 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLAL_si_h_2 | 0101 1111 01xx rm:4 0011 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLAL_si_s_2 | 0101 1111 10x rm:5 0011 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLSL_si_h_2 | 0101 1111 01xx rm:4 0111 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLSL_si_s_2 | 0101 1111 10x rm:5 0111 x0 rn:5 rd:5 | rd=v rn=v rm=v
+MUL_vi_h | 0 q:1 0011 1101 xx rm:4 1000 x0 rn:5 rd:5 | rd=v rn=v rm=v
+MUL_vi_s | 0 q:1 0011 1110 x rm:5 1000 x0 rn:5 rd:5 | rd=v rn=v rm=v
+MLA_vi_h | 0 q:1 1011 1101 xx rm:4 0000 x0 rn:5 rd:5 | rd=v rn=v rm=v
+MLA_vi_s | 0 q:1 1011 1110 x rm:5 0000 x0 rn:5 rd:5 | rd=v rn=v rm=v
+MLS_vi_h | 0 q:1 1011 1101 xx rm:4 0100 x0 rn:5 rd:5 | rd=v rn=v rm=v
+MLS_vi_s | 0 q:1 1011 1110 x rm:5 0100 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULH_vi_h | 0 q:1 0011 1101 xx rm:4 1100 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULH_vi_s | 0 q:1 0011 1110 x rm:5 1100 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMULH_vi_h | 0 q:1 0011 1101 xx rm:4 1101 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMULH_vi_s | 0 q:1 0011 1110 x rm:5 1101 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMLAH_vi_h | 0 q:1 1011 1101 xx rm:4 1101 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMLAH_vi_s | 0 q:1 1011 1110 x rm:5 1101 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMLSH_vi_h | 0 q:1 1011 1101 xx rm:4 1111 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQRDMLSH_vi_s | 0 q:1 1011 1110 x rm:5 1111 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SDOT_vi | 0 q:1 0011 1110 x rm:5 1110 x0 rn:5 rd:5 | rd=v rn=v rm=v
+UDOT_vi | 0 q:1 1011 1110 x rm:5 1110 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SUDOT_vi | 0 q:1 0011 1100 x rm:5 1111 x0 rn:5 rd:5 | rd=v rn=v rm=v
+USDOT_vi | 0 q:1 0011 1110 x rm:5 1111 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SMULL_vi_h | 0 q:1 0011 1101 xx rm:4 1010 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SMULL_vi_s | 0 q:1 0011 1110 x rm:5 1010 x0 rn:5 rd:5 | rd=v rn=v rm=v
+UMULL_vi_h | 0 q:1 1011 1101 xx rm:4 1010 x0 rn:5 rd:5 | rd=v rn=v rm=v
+UMULL_vi_s | 0 q:1 1011 1110 x rm:5 1010 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SMLAL_vi_h | 0 q:1 0011 1101 xx rm:4 0010 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SMLAL_vi_s | 0 q:1 0011 1110 x rm:5 0010 x0 rn:5 rd:5 | rd=v rn=v rm=v
+UMLAL_vi_h | 0 q:1 1011 1101 xx rm:4 0010 x0 rn:5 rd:5 | rd=v rn=v rm=v
+UMLAL_vi_s | 0 q:1 1011 1110 x rm:5 0010 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SMLSL_vi_h | 0 q:1 0011 1101 xx rm:4 0110 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SMLSL_vi_s | 0 q:1 0011 1110 x rm:5 0110 x0 rn:5 rd:5 | rd=v rn=v rm=v
+UMLSL_vi_h | 0 q:1 1011 1101 xx rm:4 0110 x0 rn:5 rd:5 | rd=v rn=v rm=v
+UMLSL_vi_s | 0 q:1 1011 1110 x rm:5 0110 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULL_vi_h | 0 q:1 0011 1101 xx rm:4 1011 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMULL_vi_s | 0 q:1 0011 1110 x rm:5 1011 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLAL_vi_h | 0 q:1 0011 1101 xx rm:4 0011 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLAL_vi_s | 0 q:1 0011 1110 x rm:5 0011 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLSL_vi_h | 0 q:1 0011 1101 xx rm:4 0111 x0 rn:5 rd:5 | rd=v rn=v rm=v
+SQDMLSL_vi_s | 0 q:1 0011 1110 x rm:5 0111 x0 rn:5 rd:5 | rd=v rn=v rm=v
+EXT_d | 0010 1110 000 rm:5 00 imm:3 0 rn:5 rd:5 | rd=v rn=v rm=v
+EXT_q | 0110 1110 000 rm:5 0 imm:4 0 rn:5 rd:5 | rd=v rn=v rm=v
+TBL_TBX | 0 q:1 0011 1000 0 rm:5 0 len:2 tbx:1 00 rn:5 rd:5 | rd=v rn=v rm=v | reject: (rn + len + 1 > 32)
+LUTI2_1b | 0100 1110 100 rm:5 0 idx:2 100 rn:5 rd:5 | rd=v rn=v rm=v
+LUTI2_1h | 0100 1110 110 rm:5 0 idx:3 00 rn:5 rd:5 | rd=v rn=v rm=v
+LUTI4_1b | 0100 1110 010 rm:5 0 idx:1 1000 rn:5 rd:5 | rd=v rn=v rm=v
+LUTI4_2h | 0100 1110 010 rm:5 0 idx:2 100 rn:5 rd:5 | rd=v rn=v rm=v | reject: (rn == 31)
+UZP1 | 0 q:1 0011 10 esz:2 0 rm:5 0001 10 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+UZP2 | 0 q:1 0011 10 esz:2 0 rm:5 0101 10 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+TRN1 | 0 q:1 0011 10 esz:2 0 rm:5 0010 10 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+TRN2 | 0 q:1 0011 10 esz:2 0 rm:5 0110 10 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+ZIP1 | 0 q:1 0011 10 esz:2 0 rm:5 0011 10 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+ZIP2 | 0 q:1 0011 10 esz:2 0 rm:5 0111 10 rn:5 rd:5 | rd=v rn=v rm=v | reject: (esz == 3 and q == 0)
+ADDV | 0 q:1 0011 10 esz:2 1100 0110 1110 rn:5 rd:5 | rd=v rn=v | reject: (((16 if q else 8) >> esz) < 4)
+SADDLV | 0 q:1 0011 10 esz:2 1100 0000 1110 rn:5 rd:5 | rd=v rn=v | reject: (((16 if q else 8) >> esz) < 4)
+UADDLV | 0 q:1 1011 10 esz:2 1100 0000 1110 rn:5 rd:5 | rd=v rn=v | reject: (((16 if q else 8) >> esz) < 4)
+SMAXV | 0 q:1 0011 10 esz:2 1100 0010 1010 rn:5 rd:5 | rd=v rn=v | reject: (((16 if q else 8) >> esz) < 4)
+UMAXV | 0 q:1 1011 10 esz:2 1100 0010 1010 rn:5 rd:5 | rd=v rn=v | reject: (((16 if q else 8) >> esz) < 4)
+SMINV | 0 q:1 0011 10 esz:2 1100 0110 1010 rn:5 rd:5 | rd=v rn=v | reject: (((16 if q else 8) >> esz) < 4)
+UMINV | 0 q:1 1011 10 esz:2 1100 0110 1010 rn:5 rd:5 | rd=v rn=v | reject: (((16 if q else 8) >> esz) < 4)
+Vimm | 0 q:1 op:1 0111 1000 00xx x cmode:4 01xx xxx rd:5 | rd=v | reject: (cmode == 15 and op == 1 and q == 0)
+SSHR_v_b | 0 q:1 0011 1100 001x xx00 0001 rn:5 rd:5 | rd=v rn=v
+SSHR_v_h | 0 q:1 0011 1100 01xx xx00 0001 rn:5 rd:5 | rd=v rn=v
+SSHR_v_s | 0 q:1 0011 1100 1xxx xx00 0001 rn:5 rd:5 | rd=v rn=v
+SSHR_v_d | 0100 1111 01xx xxxx 0000 01 rn:5 rd:5 | rd=v rn=v
+USHR_v_b | 0 q:1 1011 1100 001x xx00 0001 rn:5 rd:5 | rd=v rn=v
+USHR_v_h | 0 q:1 1011 1100 01xx xx00 0001 rn:5 rd:5 | rd=v rn=v
+USHR_v_s | 0 q:1 1011 1100 1xxx xx00 0001 rn:5 rd:5 | rd=v rn=v
+USHR_v_d | 0110 1111 01xx xxxx 0000 01 rn:5 rd:5 | rd=v rn=v
+SSRA_v_b | 0 q:1 0011 1100 001x xx00 0101 rn:5 rd:5 | rd=v rn=v
+SSRA_v_h | 0 q:1 0011 1100 01xx xx00 0101 rn:5 rd:5 | rd=v rn=v
+SSRA_v_s | 0 q:1 0011 1100 1xxx xx00 0101 rn:5 rd:5 | rd=v rn=v
+SSRA_v_d | 0100 1111 01xx xxxx 0001 01 rn:5 rd:5 | rd=v rn=v
+USRA_v_b | 0 q:1 1011 1100 001x xx00 0101 rn:5 rd:5 | rd=v rn=v
+USRA_v_h | 0 q:1 1011 1100 01xx xx00 0101 rn:5 rd:5 | rd=v rn=v
+USRA_v_s | 0 q:1 1011 1100 1xxx xx00 0101 rn:5 rd:5 | rd=v rn=v
+USRA_v_d | 0110 1111 01xx xxxx 0001 01 rn:5 rd:5 | rd=v rn=v
+SRSHR_v_b | 0 q:1 0011 1100 001x xx00 1001 rn:5 rd:5 | rd=v rn=v
+SRSHR_v_h | 0 q:1 0011 1100 01xx xx00 1001 rn:5 rd:5 | rd=v rn=v
+SRSHR_v_s | 0 q:1 0011 1100 1xxx xx00 1001 rn:5 rd:5 | rd=v rn=v
+SRSHR_v_d | 0100 1111 01xx xxxx 0010 01 rn:5 rd:5 | rd=v rn=v
+URSHR_v_b | 0 q:1 1011 1100 001x xx00 1001 rn:5 rd:5 | rd=v rn=v
+URSHR_v_h | 0 q:1 1011 1100 01xx xx00 1001 rn:5 rd:5 | rd=v rn=v
+URSHR_v_s | 0 q:1 1011 1100 1xxx xx00 1001 rn:5 rd:5 | rd=v rn=v
+URSHR_v_d | 0110 1111 01xx xxxx 0010 01 rn:5 rd:5 | rd=v rn=v
+SRSRA_v_b | 0 q:1 0011 1100 001x xx00 1101 rn:5 rd:5 | rd=v rn=v
+SRSRA_v_h | 0 q:1 0011 1100 01xx xx00 1101 rn:5 rd:5 | rd=v rn=v
+SRSRA_v_s | 0 q:1 0011 1100 1xxx xx00 1101 rn:5 rd:5 | rd=v rn=v
+SRSRA_v_d | 0100 1111 01xx xxxx 0011 01 rn:5 rd:5 | rd=v rn=v
+URSRA_v_b | 0 q:1 1011 1100 001x xx00 1101 rn:5 rd:5 | rd=v rn=v
+URSRA_v_h | 0 q:1 1011 1100 01xx xx00 1101 rn:5 rd:5 | rd=v rn=v
+URSRA_v_s | 0 q:1 1011 1100 1xxx xx00 1101 rn:5 rd:5 | rd=v rn=v
+URSRA_v_d | 0110 1111 01xx xxxx 0011 01 rn:5 rd:5 | rd=v rn=v
+SRI_v_b | 0 q:1 1011 1100 001x xx01 0001 rn:5 rd:5 | rd=v rn=v
+SRI_v_h | 0 q:1 1011 1100 01xx xx01 0001 rn:5 rd:5 | rd=v rn=v
+SRI_v_s | 0 q:1 1011 1100 1xxx xx01 0001 rn:5 rd:5 | rd=v rn=v
+SRI_v_d | 0110 1111 01xx xxxx 0100 01 rn:5 rd:5 | rd=v rn=v
+SHL_v_b | 0 q:1 0011 1100 001 imm:3 0101 01 rn:5 rd:5 | rd=v rn=v
+SHL_v_h | 0 q:1 0011 1100 01 imm:4 0101 01 rn:5 rd:5 | rd=v rn=v
+SHL_v_s | 0 q:1 0011 1100 1 imm:5 0101 01 rn:5 rd:5 | rd=v rn=v
+SHL_v_d | 0100 1111 01 imm:6 0101 01 rn:5 rd:5 | rd=v rn=v
+SLI_v_b | 0 q:1 1011 1100 001 imm:3 0101 01 rn:5 rd:5 | rd=v rn=v
+SLI_v_h | 0 q:1 1011 1100 01 imm:4 0101 01 rn:5 rd:5 | rd=v rn=v
+SLI_v_s | 0 q:1 1011 1100 1 imm:5 0101 01 rn:5 rd:5 | rd=v rn=v
+SLI_v_d | 0110 1111 01 imm:6 0101 01 rn:5 rd:5 | rd=v rn=v
+SSHLL_v_b | 0 q:1 0011 1100 001 imm:3 1010 01 rn:5 rd:5 | rd=v rn=v
+SSHLL_v_h | 0 q:1 0011 1100 01 imm:4 1010 01 rn:5 rd:5 | rd=v rn=v
+SSHLL_v_s | 0 q:1 0011 1100 1 imm:5 1010 01 rn:5 rd:5 | rd=v rn=v
+USHLL_v_b | 0 q:1 1011 1100 001 imm:3 1010 01 rn:5 rd:5 | rd=v rn=v
+USHLL_v_h | 0 q:1 1011 1100 01 imm:4 1010 01 rn:5 rd:5 | rd=v rn=v
+USHLL_v_s | 0 q:1 1011 1100 1 imm:5 1010 01 rn:5 rd:5 | rd=v rn=v
+SHRN_v_b | 0 q:1 0011 1100 001x xx10 0001 rn:5 rd:5 | rd=v rn=v
+SHRN_v_h | 0 q:1 0011 1100 01xx xx10 0001 rn:5 rd:5 | rd=v rn=v
+SHRN_v_s | 0 q:1 0011 1100 1xxx xx10 0001 rn:5 rd:5 | rd=v rn=v
+RSHRN_v_b | 0 q:1 0011 1100 001x xx10 0011 rn:5 rd:5 | rd=v rn=v
+RSHRN_v_h | 0 q:1 0011 1100 01xx xx10 0011 rn:5 rd:5 | rd=v rn=v
+RSHRN_v_s | 0 q:1 0011 1100 1xxx xx10 0011 rn:5 rd:5 | rd=v rn=v
+SQSHL_vi_b | 0 q:1 0011 1100 001 imm:3 0111 01 rn:5 rd:5 | rd=v rn=v
+SQSHL_vi_h | 0 q:1 0011 1100 01 imm:4 0111 01 rn:5 rd:5 | rd=v rn=v
+SQSHL_vi_s | 0 q:1 0011 1100 1 imm:5 0111 01 rn:5 rd:5 | rd=v rn=v
+SQSHL_vi_d | 0100 1111 01 imm:6 0111 01 rn:5 rd:5 | rd=v rn=v
+UQSHL_vi_b | 0 q:1 1011 1100 001 imm:3 0111 01 rn:5 rd:5 | rd=v rn=v
+UQSHL_vi_h | 0 q:1 1011 1100 01 imm:4 0111 01 rn:5 rd:5 | rd=v rn=v
+UQSHL_vi_s | 0 q:1 1011 1100 1 imm:5 0111 01 rn:5 rd:5 | rd=v rn=v
+UQSHL_vi_d | 0110 1111 01 imm:6 0111 01 rn:5 rd:5 | rd=v rn=v
+SQSHLU_vi_b | 0 q:1 1011 1100 001 imm:3 0110 01 rn:5 rd:5 | rd=v rn=v
+SQSHLU_vi_h | 0 q:1 1011 1100 01 imm:4 0110 01 rn:5 rd:5 | rd=v rn=v
+SQSHLU_vi_s | 0 q:1 1011 1100 1 imm:5 0110 01 rn:5 rd:5 | rd=v rn=v
+SQSHLU_vi_d | 0110 1111 01 imm:6 0110 01 rn:5 rd:5 | rd=v rn=v
+SQSHRN_v_b | 0 q:1 0011 1100 001x xx10 0101 rn:5 rd:5 | rd=v rn=v
+SQSHRN_v_h | 0 q:1 0011 1100 01xx xx10 0101 rn:5 rd:5 | rd=v rn=v
+SQSHRN_v_s | 0 q:1 0011 1100 1xxx xx10 0101 rn:5 rd:5 | rd=v rn=v
+UQSHRN_v_b | 0 q:1 1011 1100 001x xx10 0101 rn:5 rd:5 | rd=v rn=v
+UQSHRN_v_h | 0 q:1 1011 1100 01xx xx10 0101 rn:5 rd:5 | rd=v rn=v
+UQSHRN_v_s | 0 q:1 1011 1100 1xxx xx10 0101 rn:5 rd:5 | rd=v rn=v
+SQSHRUN_v_b | 0 q:1 1011 1100 001x xx10 0001 rn:5 rd:5 | rd=v rn=v
+SQSHRUN_v_h | 0 q:1 1011 1100 01xx xx10 0001 rn:5 rd:5 | rd=v rn=v
+SQSHRUN_v_s | 0 q:1 1011 1100 1xxx xx10 0001 rn:5 rd:5 | rd=v rn=v
+SQRSHRN_v_b | 0 q:1 0011 1100 001x xx10 0111 rn:5 rd:5 | rd=v rn=v
+SQRSHRN_v_h | 0 q:1 0011 1100 01xx xx10 0111 rn:5 rd:5 | rd=v rn=v
+SQRSHRN_v_s | 0 q:1 0011 1100 1xxx xx10 0111 rn:5 rd:5 | rd=v rn=v
+UQRSHRN_v_b | 0 q:1 1011 1100 001x xx10 0111 rn:5 rd:5 | rd=v rn=v
+UQRSHRN_v_h | 0 q:1 1011 1100 01xx xx10 0111 rn:5 rd:5 | rd=v rn=v
+UQRSHRN_v_s | 0 q:1 1011 1100 1xxx xx10 0111 rn:5 rd:5 | rd=v rn=v
+SQRSHRUN_v_b | 0 q:1 1011 1100 001x xx10 0011 rn:5 rd:5 | rd=v rn=v
+SQRSHRUN_v_h | 0 q:1 1011 1100 01xx xx10 0011 rn:5 rd:5 | rd=v rn=v
+SQRSHRUN_v_s | 0 q:1 1011 1100 1xxx xx10 0011 rn:5 rd:5 | rd=v rn=v
+SSHR_s | 0101 1111 01xx xxxx 0000 01 rn:5 rd:5 | rd=v rn=v
+USHR_s | 0111 1111 01xx xxxx 0000 01 rn:5 rd:5 | rd=v rn=v
+SSRA_s | 0101 1111 01xx xxxx 0001 01 rn:5 rd:5 | rd=v rn=v
+USRA_s | 0111 1111 01xx xxxx 0001 01 rn:5 rd:5 | rd=v rn=v
+SRSHR_s | 0101 1111 01xx xxxx 0010 01 rn:5 rd:5 | rd=v rn=v
+URSHR_s | 0111 1111 01xx xxxx 0010 01 rn:5 rd:5 | rd=v rn=v
+SRSRA_s | 0101 1111 01xx xxxx 0011 01 rn:5 rd:5 | rd=v rn=v
+URSRA_s | 0111 1111 01xx xxxx 0011 01 rn:5 rd:5 | rd=v rn=v
+SRI_s | 0111 1111 01xx xxxx 0100 01 rn:5 rd:5 | rd=v rn=v
+SHL_s | 0101 1111 01 imm:6 0101 01 rn:5 rd:5 | rd=v rn=v
+SLI_s | 0111 1111 01 imm:6 0101 01 rn:5 rd:5 | rd=v rn=v
+SQSHL_si_b | 0101 1111 0000 1 imm:3 0111 01 rn:5 rd:5 | rd=v rn=v
+SQSHL_si_h | 0101 1111 0001 imm:4 0111 01 rn:5 rd:5 | rd=v rn=v
+SQSHL_si_s | 0101 1111 001 imm:5 0111 01 rn:5 rd:5 | rd=v rn=v
+SQSHL_si_d | 0101 1111 01 imm:6 0111 01 rn:5 rd:5 | rd=v rn=v
+UQSHL_si_b | 0111 1111 0000 1 imm:3 0111 01 rn:5 rd:5 | rd=v rn=v
+UQSHL_si_h | 0111 1111 0001 imm:4 0111 01 rn:5 rd:5 | rd=v rn=v
+UQSHL_si_s | 0111 1111 001 imm:5 0111 01 rn:5 rd:5 | rd=v rn=v
+UQSHL_si_d | 0111 1111 01 imm:6 0111 01 rn:5 rd:5 | rd=v rn=v
+SQSHLU_si_b | 0111 1111 0000 1 imm:3 0110 01 rn:5 rd:5 | rd=v rn=v
+SQSHLU_si_h | 0111 1111 0001 imm:4 0110 01 rn:5 rd:5 | rd=v rn=v
+SQSHLU_si_s | 0111 1111 001 imm:5 0110 01 rn:5 rd:5 | rd=v rn=v
+SQSHLU_si_d | 0111 1111 01 imm:6 0110 01 rn:5 rd:5 | rd=v rn=v
+SQSHRN_si_b | 0101 1111 0000 1xxx 1001 01 rn:5 rd:5 | rd=v rn=v
+SQSHRN_si_h | 0101 1111 0001 xxxx 1001 01 rn:5 rd:5 | rd=v rn=v
+SQSHRN_si_s | 0101 1111 001x xxxx 1001 01 rn:5 rd:5 | rd=v rn=v
+UQSHRN_si_b | 0111 1111 0000 1xxx 1001 01 rn:5 rd:5 | rd=v rn=v
+UQSHRN_si_h | 0111 1111 0001 xxxx 1001 01 rn:5 rd:5 | rd=v rn=v
+UQSHRN_si_s | 0111 1111 001x xxxx 1001 01 rn:5 rd:5 | rd=v rn=v
+SQSHRUN_si_b | 0111 1111 0000 1xxx 1000 01 rn:5 rd:5 | rd=v rn=v
+SQSHRUN_si_h | 0111 1111 0001 xxxx 1000 01 rn:5 rd:5 | rd=v rn=v
+SQSHRUN_si_s | 0111 1111 001x xxxx 1000 01 rn:5 rd:5 | rd=v rn=v
+SQRSHRN_si_b | 0101 1111 0000 1xxx 1001 11 rn:5 rd:5 | rd=v rn=v
+SQRSHRN_si_h | 0101 1111 0001 xxxx 1001 11 rn:5 rd:5 | rd=v rn=v
+SQRSHRN_si_s | 0101 1111 001x xxxx 1001 11 rn:5 rd:5 | rd=v rn=v
+UQRSHRN_si_b | 0111 1111 0000 1xxx 1001 11 rn:5 rd:5 | rd=v rn=v
+UQRSHRN_si_h | 0111 1111 0001 xxxx 1001 11 rn:5 rd:5 | rd=v rn=v
+UQRSHRN_si_s | 0111 1111 001x xxxx 1001 11 rn:5 rd:5 | rd=v rn=v
+SQRSHRUN_si_b | 0111 1111 0000 1xxx 1000 11 rn:5 rd:5 | rd=v rn=v
+SQRSHRUN_si_h | 0111 1111 0001 xxxx 1000 11 rn:5 rd:5 | rd=v rn=v
+SQRSHRUN_si_s | 0111 1111 001x xxxx 1000 11 rn:5 rd:5 | rd=v rn=v
+SQABS_s | 0101 1110 esz:2 1000 0001 1110 rn:5 rd:5 | rd=v rn=v
+SQNEG_s | 0111 1110 esz:2 1000 0001 1110 rn:5 rd:5 | rd=v rn=v
+ABS_s | 0101 1110 1110 0000 1011 10 rn:5 rd:5 | rd=v rn=v
+NEG_s | 0111 1110 1110 0000 1011 10 rn:5 rd:5 | rd=v rn=v
+CMGT0_s | 0101 1110 1110 0000 1000 10 rn:5 rd:5 | rd=v rn=v
+CMGE0_s | 0111 1110 1110 0000 1000 10 rn:5 rd:5 | rd=v rn=v
+CMEQ0_s | 0101 1110 1110 0000 1001 10 rn:5 rd:5 | rd=v rn=v
+CMLE0_s | 0111 1110 1110 0000 1001 10 rn:5 rd:5 | rd=v rn=v
+CMLT0_s | 0101 1110 1110 0000 1010 10 rn:5 rd:5 | rd=v rn=v
+SQXTUN_s | 0111 1110 esz:2 1000 0100 1010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+SQXTN_s | 0101 1110 esz:2 1000 0101 0010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+UQXTN_s | 0111 1110 esz:2 1000 0101 0010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+SQABS_v | 0 q:1 0011 10 esz:2 1000 0001 1110 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3 and q == 0)
+SQNEG_v | 0 q:1 1011 10 esz:2 1000 0001 1110 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3 and q == 0)
+ABS_v | 0 q:1 0011 10 esz:2 1000 0010 1110 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3 and q == 0)
+NEG_v | 0 q:1 1011 10 esz:2 1000 0010 1110 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3 and q == 0)
+CLS_v | 0 q:1 0011 10 esz:2 1000 0001 0010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+CLZ_v | 0 q:1 1011 10 esz:2 1000 0001 0010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+CNT_v | 0 q:1 0011 1000 1000 0001 0110 rn:5 rd:5 | rd=v rn=v
+NOT_v | 0 q:1 1011 1000 1000 0001 0110 rn:5 rd:5 | rd=v rn=v
+RBIT_v | 0 q:1 1011 1001 1000 0001 0110 rn:5 rd:5 | rd=v rn=v
+CMGT0_v | 0 q:1 0011 10 esz:2 1000 0010 0010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3 and q == 0)
+CMGE0_v | 0 q:1 1011 10 esz:2 1000 0010 0010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3 and q == 0)
+CMEQ0_v | 0 q:1 0011 10 esz:2 1000 0010 0110 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3 and q == 0)
+CMLE0_v | 0 q:1 1011 10 esz:2 1000 0010 0110 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3 and q == 0)
+CMLT0_v | 0 q:1 0011 10 esz:2 1000 0010 1010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3 and q == 0)
+REV16_v | 0 q:1 0011 1000 1000 0000 0110 rn:5 rd:5 | rd=v rn=v
+REV32_v | 0 q:1 1011 100 esz:1 1000 0000 0010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3 and q == 0)
+REV64_v | 0 q:1 0011 10 esz:2 1000 0000 0010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+SADDLP_v | 0 q:1 0011 10 esz:2 1000 0000 1010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+UADDLP_v | 0 q:1 1011 10 esz:2 1000 0000 1010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+SADALP_v | 0 q:1 0011 10 esz:2 1000 0001 1010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+UADALP_v | 0 q:1 1011 10 esz:2 1000 0001 1010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+XTN | 0 q:1 0011 10 esz:2 1000 0100 1010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+SQXTUN_v | 0 q:1 1011 10 esz:2 1000 0100 1010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+SQXTN_v | 0 q:1 0011 10 esz:2 1000 0101 0010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+UQXTN_v | 0 q:1 1011 10 esz:2 1000 0101 0010 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+SHLL_v | 0 q:1 1011 10 esz:2 1000 0100 1110 rn:5 rd:5 | rd=v rn=v | reject: (esz == 3)
+URECPE_v | 0 q:1 0011 1010 1000 0111 0010 rn:5 rd:5 | rd=v rn=v
+URSQRTE_v | 0 q:1 1011 1010 1000 0111 0010 rn:5 rd:5 | rd=v rn=v

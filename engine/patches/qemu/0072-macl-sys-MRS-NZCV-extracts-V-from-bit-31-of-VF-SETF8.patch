@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:07:36 +0000
+Subject: [PATCH 072/225] macl sys: MRS NZCV extracts V from bit 31 of VF
+ (SETF8/16 leave low bits set)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 8b98f0c..4e45ab3 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -472,8 +472,9 @@ static void tr_nzcv(MaclCtx *c, bool isread, int rt)
+         x_ld(c, 0, HR_RCX, HR_ENV, MOFF_CF);             /* 0/1 */
+         x_shift_ri(c, XS_SHL, 0, HR_RCX, 29);
+         x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RCX);
+-        x_ld(c, 0, HR_RCX, HR_ENV, MOFF_VF);             /* 0 or 0x80000000 */
+-        x_shift_ri(c, XS_SHR, 0, HR_RCX, 3);
++        x_ld(c, 0, HR_RCX, HR_ENV, MOFF_VF);             /* bit 31 is V; SETF8/SETF16 leave low bits set */
++        x_shift_ri(c, XS_SHR, 0, HR_RCX, 31);
++        x_shift_ri(c, XS_SHL, 0, HR_RCX, 28);
+         x_alu_rr(c, XA_OR, 0, HR_RAX, HR_RCX);
+         {
+             int h = macl_wx(c, rt);
+-- 
+2.56.1
+

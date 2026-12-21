@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:10:16 +0000
+Subject: [PATCH 121/225] macl simd: inline PMULL/PMULL2 (64-bit) with
+ VPCLMULQDQ and 32-bit SQDMULH/SQRDMULH (vector and by element)
+
+PMULL.1q goes through the V cache as one vpclmulqdq when the host has PCLMUL (helper otherwise);
+a64-simd-fp.c's PCLMUL path was unreachable because macl_tr_simd took the instruction first.
+32-bit SQ(R)DMULH: even/odd vpmuldq products (+2^30), bits 31..62 blended back with vpblendd;
+0x80000000 only arises from INT_MIN*INT_MIN, which saturates and sets QC.  Checked with
+bench/qdmulh.c against TCG (edge-heavy, QC included).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 71 +++++++++++++++++++++++++++-------
+ 1 file changed, 58 insertions(+), 13 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 485f96d..5b2437f 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -13,6 +13,7 @@
+ #include "tcg/tcg-gvec-desc.h"
+ #include "qemu/host-utils.h"
+ #include "qemu/thread.h"
++#include "host/cpuinfo.h"
+ 
+ /* ------------------------------------------------------------ local encoders */
+ 
+@@ -2559,6 +2560,38 @@ static void e_sqdmulh_h(MaclCtx *c, int xd, int a, int b, bool round, int q)
+     x_vmov_xx(c, xd, SC_S0);
+ }
+ 
++static void x_vpmuldq(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x28, d, a, b); }
++static void x_vpblendd(MaclCtx *c, int d, int a, int b, int imm)
++{
++    x_vex_rr_imm8(c, 1, 3, 0, 0, 0x02, d, a, b, imm);
++}
++
++/*
++ * SQDMULH / SQRDMULH on 32-bit lanes: a*b -> xd (b may be SC_S1).  The 64-bit products of the
++ * even and odd lanes (vpmuldq) plus 2^30 when rounding give the result in bits 31..62; as for
++ * 16 bits, 0x80000000 appears only for INT_MIN * INT_MIN, which saturates to INT_MAX and sets QC.
++ */
++static void e_sqdmulh_s(MaclCtx *c, int xd, int a, int b, bool round, int q)
++{
++    x_vpsrlq_i(c, SC_S2, b, 32);
++    x_vpmuldq(c, SC_S0, a, b);
++    x_vpsrlq_i(c, SC_S1, a, 32);
++    x_vpmuldq(c, SC_S1, SC_S1, SC_S2);
++    if (round) {
++        x_vmov_imm128(c, SC_S2, 1ULL << 30, 1ULL << 30);
++        x_vpadd_bhsq(c, 3, SC_S0, SC_S0, SC_S2);
++        x_vpadd_bhsq(c, 3, SC_S1, SC_S1, SC_S2);
++    }
++    x_vpsrlq_i(c, SC_S0, SC_S0, 31);
++    x_vpsllq_i(c, SC_S1, SC_S1, 1);
++    x_vpblendd(c, SC_S0, SC_S0, SC_S1, 0xa);
++    x_vmov_imm128(c, SC_S1, 0x8000000080000000ULL, 0x8000000080000000ULL);
++    x_vpcmpeq_bhs(c, 2, SC_S1, SC_S0, SC_S1);
++    x_vpxor(c, SC_S0, SC_S0, SC_S1);
++    e_qc_or(c, SC_S1, SC_S2, q);
++    x_vmov_xx(c, xd, SC_S0);
++}
++
+ /* pairwise op over the concatenation Vn:Vm. kind: -1 add, 0..3 smax/umax/smin/umin */
+ static void inline_pairwise(MaclCtx *c, int kind, int esz, int q, int rd, int rn, int rm)
+ {
+@@ -4663,6 +4696,14 @@ static bool simd_widen(MaclCtx *c, int id)
+         if (!dc_isar_feature(aa64_pmull, &c->dc)) {
+             return false;
+         }
++        if (cpuinfo & CPUINFO_PCLMUL) {
++            int xn = sc_get(c, rn);
++            int xm = (rm == rn) ? xn : sc_get(c, rm);
++            int xd = sc_dst(c, rd);
++            x_vex_rr_imm8(c, 1, 3, 0, 0, 0x44, xd, xn, xm, q ? 0x11 : 0x00);   /* vpclmulqdq */
++            sc_put(c, rd, xd, true);
++            return true;
++        }
+         gv3(c, (void *)HELPER(gvec_pmull_q), rd, rn, rm, true, q);
+         return true;
+     }
+@@ -5100,19 +5141,18 @@ static bool simd_v3extras(MaclCtx *c, int id)
+         if (esz != 1 && esz != 2) {
+             return false;
+         }
+-        if (esz == 1) {
++        {
+             int xn = sc_get(c, rn);
+             int xm = (rm == rn) ? xn : sc_get(c, rm);
+             int xd = sc_dst(c, rd);
+-            e_sqdmulh_h(c, xd, xn, xm, id == SID_SQRDMULH_v, q);
++            if (esz == 1) {
++                e_sqdmulh_h(c, xd, xn, xm, id == SID_SQRDMULH_v, q);
++            } else {
++                e_sqdmulh_s(c, xd, xn, xm, id == SID_SQRDMULH_v, q);
++            }
+             sc_put(c, rd, xd, q);
+             return true;
+         }
+-        gv3p_env(c, (void *)(id == SID_SQDMULH_v
+-                             ? (esz == 1 ? HELPER(neon_sqdmulh_h) : HELPER(neon_sqdmulh_s))
+-                             : (esz == 1 ? HELPER(neon_sqrdmulh_h) : HELPER(neon_sqrdmulh_s))),
+-                 rd, rn, rm, q, 0, (int32_t)offsetof(CPUARMState, vfp.qc));
+-        return true;
+     case SID_SQRDMLAH_v:
+     case SID_SQRDMLSH_v:
+         if (esz != 1 && esz != 2) {
+@@ -5711,15 +5751,20 @@ static bool simd_idx(MaclCtx *c, int id)
+             sc_put(c, rd, xd, q);
+             return true;
+         }
+-        if ((group == 3 || group == 4) && !s) {
++        if (group == 3 || group == 4) {
+             int xn = sc_get(c, rn);
+             int xm = (rm == rn) ? xn : sc_get(c, rm);
+             int xd = sc_dst(c, rd);
+-            uint64_t b = (uint64_t)(idx * 2) | ((uint64_t)(idx * 2 + 1) << 8);
+-            b *= 0x0001000100010001ULL;
+-            x_vmov_imm128(c, SC_S1, b, b);
+-            x_vpshufb(c, SC_S1, xm, SC_S1);
+-            e_sqdmulh_h(c, xd, xn, SC_S1, group == 4, q);
++            if (!s) {
++                uint64_t b = (uint64_t)(idx * 2) | ((uint64_t)(idx * 2 + 1) << 8);
++                b *= 0x0001000100010001ULL;
++                x_vmov_imm128(c, SC_S1, b, b);
++                x_vpshufb(c, SC_S1, xm, SC_S1);
++                e_sqdmulh_h(c, xd, xn, SC_S1, group == 4, q);
++            } else {
++                x_vpshufd(c, SC_S1, xm, idx * 0x55);
++                e_sqdmulh_s(c, xd, xn, SC_S1, group == 4, q);
++            }
+             sc_put(c, rd, xd, q);
+             return true;
+         }
+-- 
+2.56.1
+

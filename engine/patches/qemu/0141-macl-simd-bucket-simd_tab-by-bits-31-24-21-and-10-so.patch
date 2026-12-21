@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:34:08 +0000
+Subject: [PATCH 141/225] macl simd: bucket simd_tab by bits 31:24, 21 and 10
+ so decode scans a few dozen patterns, not ~400
+
+Same first-match result as the linear scan (checked on 200M random words, 17.5M matches, 0
+differences); it runs for every AdvSIMD/FP instruction at translation, including the ones that
+fall through to a64-simd-fp.c.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 37 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 617f777..07949b0 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -1185,9 +1185,44 @@ static const struct { uint32_t mask, bits; const char *name; } simd_tab[] = {
+     { 0xbffffc00u, 0x2ea1c800u, "URSQRTE_v" },
+ };
+ 
++/*
++ * First matching simd_tab entry.  The table is bucketed once by bits 31:24, 21 and 10 of the
++ * instruction (the entries a bucket keeps are exactly those whose fixed bits in those positions
++ * agree with the bucket key, in table order), so a lookup scans a few dozen entries instead of
++ * all of them: translation of AdvSIMD/FP code, and of everything that falls through to
++ * a64-simd-fp.c, used to walk ~400 patterns per instruction.
++ */
++#define SD_KEY(w) ((((w) >> 24) << 2) | (extract32(w, 21, 1) << 1) | extract32(w, 10, 1))
++static uint16_t *sd_bucket[1024];
++static uint16_t sd_count[1024];
++
++static void sd_init(void)
++{
++    const uint32_t kmask = 0xff000000u | (1u << 21) | (1u << 10);
++
++    for (uint32_t k = 0; k < 1024; k++) {
++        uint32_t w = ((k >> 2) << 24) | (((k >> 1) & 1) << 21) | ((k & 1) << 10);
++        sd_bucket[k] = g_new(uint16_t, SID_COUNT);
++        for (int i = 0; i < SID_COUNT; i++) {
++            uint32_t m = simd_tab[i].mask & kmask;
++            if ((w & m) == (simd_tab[i].bits & m)) {
++                sd_bucket[k][sd_count[k]++] = i;
++            }
++        }
++    }
++}
++
+ static int simd_decode(uint32_t insn)
+ {
+-    for (int i = 0; i < SID_COUNT; i++) {
++    static gsize once;
++    uint32_t k = SD_KEY(insn);
++
++    if (g_once_init_enter(&once)) {
++        sd_init();
++        g_once_init_leave(&once, 1);
++    }
++    for (int j = 0; j < sd_count[k]; j++) {
++        int i = sd_bucket[k][j];
+         if ((insn & simd_tab[i].mask) == simd_tab[i].bits) {
+             return i;
+         }
+-- 
+2.56.1
+

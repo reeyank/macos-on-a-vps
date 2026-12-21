@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:14:22 +0000
+Subject: [PATCH 043/225] macl simd: vector three-same integer ops (inline SSE
+ for logic/add/sub/mul/cmp/minmax, gvec helpers for saturating/shift/pairwise)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 428 +++++++++++++++++++++++++++++++++
+ 1 file changed, 428 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 87df7af..d8cc1da 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -21,11 +21,20 @@ static void x_vpor(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x
+ static void x_vpand(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xdb, d, a, b); }
+ static void x_vpandn(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xdf, d, a, b); }
+ static void x_vpshufb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x00, d, a, b); }
++/* packed shift by immediate: ext 2 = psrlw, 4 = psraw, 6 = psllw (word) */
++static void x_vpsh_i(MaclCtx *c, int ext, int d, int s, int imm)
++{
++    x_vex(c, 1, 1, 0, 0, ext, d, 0, s);
++    x_e8(c, 0x71);
++    x_e8(c, 0xc0 | ((ext & 7) << 3) | (s & 7));
++    x_e8(c, imm);
++}
+ static void x_vpunpcklqdq(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x6c, d, a, b); }
+ static void x_vmovq_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 1, 0, 0x6e, xmm, 0, r); }
+ static void x_vmovd_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 0, 0, 0x6e, xmm, 0, r); }
+ static void x_vpinsrq1(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 3, 1, 0, 0x22, xmm, xmm, r); x_e8(c, 1); }
+ static void x_vpcmpeqb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x74, d, a, b); }
++static void x_vpcmpeqd(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x76, d, a, b); }
+ 
+ /* zero bytes [from, c->dc.vl) of V[vreg] */
+ static void vec_clear_from(MaclCtx *c, int vreg, int from)
+@@ -255,6 +264,20 @@ static void my3(MaclCtx *c, void *fn, int rd, int rn, int rm, bool q, int32_t da
+     macl_slow_end(c, -1);
+ }
+ 
++/* QC-setting saturating 3-vector helper: helper(vd, vq, vn, vm, desc), vq = &env->vfp.qc */
++static void gv_qc3(MaclCtx *c, void *fn, int rd, int rn, int rm, bool q)
++{
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), 0);
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, (int32_t)offsetof(CPUARMState, vfp.qc));
++    x_lea(c, 1, HR_RDX, HR_ENV, MOFF_V(rn));
++    x_lea(c, 1, HR_RCX, HR_ENV, MOFF_V(rm));
++    x_mov_ri(c, HR_R8, desc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
++}
++
+ /* ------------------------------------------------------------ table (generated from a64.decode patterns) */
+ enum {
+     SID_ST_mult = 0,
+@@ -1593,6 +1616,408 @@ static bool simd_vimm(MaclCtx *c)
+     return true;
+ }
+ 
++
++/* ------------------------------------------------------------ vector 3-same integer ops */
++
++/* inline 3-vector bitwise / arithmetic / compare ops */
++enum {
++    IO_AND, IO_BIC, IO_ORR, IO_ORN, IO_EOR,
++    IO_ADD, IO_SUB, IO_MUL,
++    IO_SMAX, IO_UMAX, IO_SMIN, IO_UMIN,
++    IO_CMEQ, IO_CMGT, IO_CMHI, IO_CMGE, IO_CMHS, IO_CMTST,
++};
++
++static void x_vex_rr_op(MaclCtx *c, int opc, int d, int a, int b)
++{
++    x_vex_rr(c, 1, 1, 0, 0, opc, d, a, b);
++}
++
++static void inline_bitsel(MaclCtx *c, int q, int rd, int maskreg, int breg, int creg)
++{
++    /* rd = (b & mask) | (c & ~mask), 16 bytes then truncate */
++    x_vld(c, 0, HR_ENV, MOFF_V(breg));
++    x_vld(c, 1, HR_ENV, MOFF_V(creg));
++    x_vld(c, 2, HR_ENV, MOFF_V(maskreg));
++    x_vpand(c, 0, 0, 2);
++    x_vpandn(c, 2, 2, 1);
++    x_vpor(c, 0, 0, 2);
++    if (!q) {
++        x_vpxor(c, 15, 15, 15);
++        x_vpunpcklqdq(c, 0, 0, 15);
++    }
++    x_vst(c, 0, HR_ENV, MOFF_V(rd));
++    vec_clear_from(c, rd, q ? 16 : 8);
++}
++
++static void inline_v3(MaclCtx *c, int op, int esz, int q, int rd, int rn, int rm)
++{
++    int pp, map, opc;
++    x_vld(c, 0, HR_ENV, MOFF_V(rn));
++    x_vld(c, 1, HR_ENV, MOFF_V(rm));
++
++    switch (op) {
++    case IO_AND: x_vpand(c, 0, 0, 1); break;
++    case IO_BIC: x_vpandn(c, 0, 1, 0); break;      /* ~vm & vn */
++    case IO_ORR: x_vpor(c, 0, 0, 1); break;
++    case IO_ORN:
++        x_vpcmpeqd(c, 2, 2, 2);
++        x_vpxor(c, 1, 1, 2);
++        x_vpor(c, 0, 0, 1);
++        break;
++    case IO_EOR: x_vpxor(c, 0, 0, 1); break;
++    case IO_ADD:
++        x_vex_rr_op(c, (const int[]){ 0xfc, 0xfd, 0xfe, 0xd4 }[esz], 0, 0, 1);
++        break;
++    case IO_SUB:
++        x_vex_rr_op(c, (const int[]){ 0xf8, 0xf9, 0xfa, 0xfb }[esz], 0, 0, 1);
++        break;
++    case IO_MUL:
++        if (esz == 0) {
++            /* byte products: even bytes from pmullw(vn, vm) low bytes, odd bytes from the same on
++             * both operands shifted right by 8 */
++            x_vmov_imm128(c, 2, 0x00ff00ff00ff00ffULL, 0x00ff00ff00ff00ffULL);
++            x_vex_rr_op(c, 0xd5, 0, 0, 1);
++            x_vpand(c, 0, 0, 2);
++            x_vld(c, 3, HR_ENV, MOFF_V(rn));
++            x_vpsh_i(c, 2, 3, 3, 8);
++            x_vld(c, 1, HR_ENV, MOFF_V(rm));
++            x_vpsh_i(c, 2, 1, 1, 8);
++            x_vex_rr_op(c, 0xd5, 3, 3, 1);
++            x_vpsh_i(c, 6, 3, 3, 8);
++            x_vpor(c, 0, 0, 3);
++        } else if (esz == 1) {
++            x_vex_rr_op(c, 0xd5, 0, 0, 1);
++        } else {
++            x_vex_rr(c, 1, 2, 0, 0, 0x40, 0, 0, 1); /* pmulld */
++        }
++        break;
++    case IO_SMAX: case IO_UMAX: case IO_SMIN: case IO_UMIN: {
++        static const int mx_s[3] = { 0x0F38 ? 0 : 0, 0, 0 };
++        (void)mx_s;
++        if (op == IO_SMAX) {
++            static const int t[3][3] = { {1,2,0x3c}, {1,1,0xee}, {1,2,0x3d} };
++            pp = t[esz][0]; map = t[esz][1]; opc = t[esz][2];
++        } else if (op == IO_UMAX) {
++            static const int t[3][3] = { {1,1,0xde}, {1,2,0x3e}, {1,2,0x3f} };
++            pp = t[esz][0]; map = t[esz][1]; opc = t[esz][2];
++        } else if (op == IO_SMIN) {
++            static const int t[3][3] = { {1,2,0x38}, {1,1,0xea}, {1,2,0x39} };
++            pp = t[esz][0]; map = t[esz][1]; opc = t[esz][2];
++        } else {
++            static const int t[3][3] = { {1,1,0xda}, {1,2,0x3a}, {1,2,0x3b} };
++            pp = t[esz][0]; map = t[esz][1]; opc = t[esz][2];
++        }
++        x_vex_rr(c, pp, map, 0, 0, opc, 0, 0, 1);
++        break;
++    }
++    case IO_CMEQ:
++        if (esz == 3) {
++            x_vex_rr(c, 1, 2, 0, 0, 0x29, 0, 0, 1); /* pcmpeqq */
++        } else {
++            x_vex_rr_op(c, (const int[]){ 0x74, 0x75, 0x76 }[esz], 0, 0, 1);
++        }
++        break;
++    case IO_CMGT:
++        if (esz == 3) {
++            x_vex_rr(c, 1, 2, 0, 0, 0x37, 0, 0, 1); /* pcmpgtq */
++        } else {
++            x_vex_rr_op(c, (const int[]){ 0x64, 0x65, 0x66 }[esz], 0, 0, 1);
++        }
++        break;
++    case IO_CMHI: case IO_CMGE: case IO_CMHS: {
++        /* CMHI = Vn >u Vm, CMHS = Vn >=u Vm, CMGE = Vn >=s Vm */
++        uint64_t sign = esz == 0 ? 0x8080808080808080ULL : esz == 1 ? 0x8000800080008000ULL :
++                        esz == 2 ? 0x8000000080000000ULL : 0x8000000000000000ULL;
++        bool ge = (op != IO_CMHI);
++        if (op != IO_CMGE) {
++            x_vmov_imm128(c, 2, sign, sign);
++            x_vpxor(c, 0, 0, 2);
++            x_vpxor(c, 1, 1, 2);
++        }
++        if (ge) {
++            /* !(vm > vn) */
++            if (esz == 3) {
++                x_vex_rr(c, 1, 2, 0, 0, 0x37, 0, 1, 0);
++            } else {
++                x_vex_rr_op(c, (const int[]){ 0x64, 0x65, 0x66 }[esz], 0, 1, 0);
++            }
++            x_vpcmpeqd(c, 2, 2, 2);
++            x_vpxor(c, 0, 0, 2);
++        } else {
++            if (esz == 3) {
++                x_vex_rr(c, 1, 2, 0, 0, 0x37, 0, 0, 1);
++            } else {
++                x_vex_rr_op(c, (const int[]){ 0x64, 0x65, 0x66 }[esz], 0, 0, 1);
++            }
++        }
++        break;
++    }
++    case IO_CMTST: {
++        x_vpand(c, 0, 0, 1);
++        x_vpxor(c, 2, 2, 2);
++        if (esz == 3) {
++            x_vex_rr(c, 1, 2, 0, 0, 0x29, 0, 0, 2);
++        } else {
++            x_vex_rr_op(c, (const int[]){ 0x74, 0x75, 0x76 }[esz], 0, 0, 2);
++        }
++        x_vpcmpeqd(c, 2, 2, 2);
++        x_vpxor(c, 0, 0, 2);
++        break;
++    }
++    default:
++        g_assert_not_reached();
++    }
++    if (!q) {
++        x_vpxor(c, 15, 15, 15);
++        x_vpunpcklqdq(c, 0, 0, 15);
++    }
++    x_vst(c, 0, HR_ENV, MOFF_V(rd));
++    vec_clear_from(c, rd, q ? 16 : 8);
++}
++
++/* generic runtime helper for 3-vector ops without a TCG gvec helper */
++enum {
++    VO_SHADD, VO_UHADD, VO_SHSUB, VO_UHSUB, VO_SRHADD, VO_URHADD,
++    VO_SABD, VO_UABD, VO_SABA, VO_UABA, VO_MLA, VO_MLS, VO_SSHL, VO_USHL,
++};
++
++#define VOP3_SWITCH(BODY) \
++    do { \
++        const T *n = vn, *m = vm; \
++        T *d = vd; \
++        const intptr_t c = oprsz / (intptr_t)sizeof(T); \
++        for (intptr_t i = 0; i < c; i++) { \
++            const T nn = n[i], mm = m[i], dd = d[i]; \
++            const U un = (U)nn, um = (U)mm, ud = (U)dd; \
++            T r; (void)nn; (void)mm; (void)dd; (void)un; (void)um; (void)ud; \
++            BODY; \
++            d[i] = r; \
++        } \
++    } while (0)
++#define VOP3_BY_ESZ(BODY) \
++    do { \
++        switch (esz) { \
++        case 0: { typedef int8_t T; typedef uint8_t U; VOP3_SWITCH(BODY); break; } \
++        case 1: { typedef int16_t T; typedef uint16_t U; VOP3_SWITCH(BODY); break; } \
++        case 2: { typedef int32_t T; typedef uint32_t U; VOP3_SWITCH(BODY); break; } \
++        default: { typedef int64_t T; typedef uint64_t U; VOP3_SWITCH(BODY); break; } \
++        } \
++    } while (0)
++
++static void macl_h_vop3(void *vd, void *vn, void *vm, uint32_t desc)
++{
++    intptr_t oprsz = simd_oprsz(desc);
++    int data = simd_data(desc);
++    int esz = (data >> 8) & 3, op = data & 0xff;
++
++    switch (op) {
++    case VO_SHADD: VOP3_BY_ESZ(r = (T)((nn >> 1) + (mm >> 1) + ((nn & mm) & 1))); break;
++    case VO_UHADD: VOP3_BY_ESZ(r = (T)((un >> 1) + (um >> 1) + ((un & um) & 1))); break;
++    case VO_SHSUB: VOP3_BY_ESZ(r = (T)((nn >> 1) - (mm >> 1) - (((~nn) & mm) & 1))); break;
++    case VO_UHSUB: VOP3_BY_ESZ(r = (T)((un >> 1) - (um >> 1) - (((~un) & um) & 1))); break;
++    case VO_SRHADD: VOP3_BY_ESZ(r = (T)((nn >> 1) + (mm >> 1) + ((nn | mm) & 1))); break;
++    case VO_URHADD: VOP3_BY_ESZ(r = (T)((un >> 1) + (um >> 1) + ((un | um) & 1))); break;
++    case VO_SABD: VOP3_BY_ESZ(r = (T)(nn >= mm ? (U)((U)nn - (U)mm) : (U)((U)mm - (U)nn))); break;
++    case VO_UABD: VOP3_BY_ESZ(r = (T)(un >= um ? un - um : um - un)); break;
++    case VO_SABA: VOP3_BY_ESZ(r = (T)(ud + (nn >= mm ? (U)((U)nn - (U)mm) : (U)((U)mm - (U)nn)))); break;
++    case VO_UABA: VOP3_BY_ESZ(r = (T)(ud + (un >= um ? un - um : um - un))); break;
++    case VO_MLA: VOP3_BY_ESZ(r = (T)(ud + (U)(un * um))); break;
++    case VO_MLS: VOP3_BY_ESZ(r = (T)(ud - (U)(un * um))); break;
++    case VO_SSHL: case VO_USHL: {
++        int w = 8 << esz;
++        bool sg = (op == VO_SSHL);
++        switch (esz) {
++        case 0: {
++            const int8_t *n = vn, *m = vm; int8_t *d = vd;
++            for (intptr_t i = 0; i < oprsz; i++) {
++                int mm = (int8_t)m[i], k;
++                uint8_t un = (uint8_t)n[i];
++                int8_t r;
++                if (mm >= 0) {
++                    r = mm < 8 ? (int8_t)(uint8_t)(un << mm) : 0;
++                } else if (sg) {
++                    k = -mm; r = (int8_t)n[i] >> (k < 8 ? k : 7);
++                } else {
++                    k = -mm; r = (int8_t)(k < 8 ? (uint8_t)(un >> k) : 0);
++                }
++                d[i] = r;
++            }
++            break;
++        }
++        case 1: {
++            const int16_t *n = vn, *m = vm; int16_t *d = vd;
++            for (intptr_t i = 0; i < oprsz / 2; i++) {
++                int mm = (int8_t)((uint16_t)m[i] & 0xff), k;
++                uint16_t un = (uint16_t)n[i];
++                int16_t r;
++                if (mm >= 0) {
++                    r = mm < 16 ? (int16_t)(uint16_t)(un << mm) : 0;
++                } else if (sg) {
++                    k = -mm; r = (int16_t)n[i] >> (k < 16 ? k : 15);
++                } else {
++                    k = -mm; r = (int16_t)(k < 16 ? (uint16_t)(un >> k) : 0);
++                }
++                d[i] = r;
++            }
++            break;
++        }
++        case 2: {
++            const int32_t *n = vn, *m = vm; int32_t *d = vd;
++            for (intptr_t i = 0; i < oprsz / 4; i++) {
++                int mm = (int8_t)((uint32_t)m[i] & 0xff), k;
++                uint32_t un = (uint32_t)n[i];
++                int32_t r;
++                if (mm >= 0) {
++                    r = mm < 32 ? (int32_t)(uint32_t)(un << mm) : 0;
++                } else if (sg) {
++                    k = -mm; r = (int32_t)n[i] >> (k < 32 ? k : 31);
++                } else {
++                    k = -mm; r = (int32_t)(k < 32 ? (uint32_t)(un >> k) : 0);
++                }
++                d[i] = r;
++            }
++            break;
++        }
++        default: {
++            const int64_t *n = vn, *m = vm; int64_t *d = vd;
++            for (intptr_t i = 0; i < oprsz / 8; i++) {
++                int mm = (int8_t)((uint64_t)m[i] & 0xff), k;
++                uint64_t un = (uint64_t)n[i];
++                int64_t r;
++                if (mm >= 0) {
++                    r = mm < 64 ? (int64_t)(uint64_t)(un << mm) : 0;
++                } else if (sg) {
++                    k = -mm; r = (int64_t)n[i] >> (k < 64 ? k : 63);
++                } else {
++                    k = -mm; r = (int64_t)(k < 64 ? (uint64_t)(un >> k) : 0);
++                }
++                d[i] = r;
++            }
++            break;
++        }
++        }
++        (void)w;
++        break;
++    }
++    default:
++        g_assert_not_reached();
++    }
++    memset((uint8_t *)vd + oprsz, 0, simd_maxsz(desc) - oprsz);
++}
++
++static bool simd_3same_v(MaclCtx *c, int id)
++{
++    static void *const h_addp[4] = { HELPER(gvec_addp_b), HELPER(gvec_addp_h), HELPER(gvec_addp_s), HELPER(gvec_addp_d) };
++    static void *const h_smaxp[3] = { HELPER(gvec_smaxp_b), HELPER(gvec_smaxp_h), HELPER(gvec_smaxp_s) };
++    static void *const h_sminp[3] = { HELPER(gvec_sminp_b), HELPER(gvec_sminp_h), HELPER(gvec_sminp_s) };
++    static void *const h_umaxp[3] = { HELPER(gvec_umaxp_b), HELPER(gvec_umaxp_h), HELPER(gvec_umaxp_s) };
++    static void *const h_uminp[3] = { HELPER(gvec_uminp_b), HELPER(gvec_uminp_h), HELPER(gvec_uminp_s) };
++    static void *const h_sqadd[4] = { HELPER(gvec_sqadd_b), HELPER(gvec_sqadd_h), HELPER(gvec_sqadd_s), HELPER(gvec_sqadd_d) };
++    static void *const h_uqadd[4] = { HELPER(gvec_uqadd_b), HELPER(gvec_uqadd_h), HELPER(gvec_uqadd_s), HELPER(gvec_uqadd_d) };
++    static void *const h_sqsub[4] = { HELPER(gvec_sqsub_b), HELPER(gvec_sqsub_h), HELPER(gvec_sqsub_s), HELPER(gvec_sqsub_d) };
++    static void *const h_uqsub[4] = { HELPER(gvec_uqsub_b), HELPER(gvec_uqsub_h), HELPER(gvec_uqsub_s), HELPER(gvec_uqsub_d) };
++    static void *const h_suqadd[4] = { HELPER(gvec_suqadd_b), HELPER(gvec_suqadd_h), HELPER(gvec_suqadd_s), HELPER(gvec_suqadd_d) };
++    static void *const h_usqadd[4] = { HELPER(gvec_usqadd_b), HELPER(gvec_usqadd_h), HELPER(gvec_usqadd_s), HELPER(gvec_usqadd_d) };
++    static void *const h_sqshl[4] = { HELPER(neon_sqshl_b), HELPER(neon_sqshl_h), HELPER(neon_sqshl_s), HELPER(neon_sqshl_d) };
++    static void *const h_uqshl[4] = { HELPER(neon_uqshl_b), HELPER(neon_uqshl_h), HELPER(neon_uqshl_s), HELPER(neon_uqshl_d) };
++    static void *const h_sqrshl[4] = { HELPER(neon_sqrshl_b), HELPER(neon_sqrshl_h), HELPER(neon_sqrshl_s), HELPER(neon_sqrshl_d) };
++    static void *const h_uqrshl[4] = { HELPER(neon_uqrshl_b), HELPER(neon_uqrshl_h), HELPER(neon_uqrshl_s), HELPER(neon_uqrshl_d) };
++    static void *const h_srshl[4] = { HELPER(gvec_srshl_b), HELPER(gvec_srshl_h), HELPER(gvec_srshl_s), HELPER(gvec_srshl_d) };
++    static void *const h_urshl[4] = { HELPER(gvec_urshl_b), HELPER(gvec_urshl_h), HELPER(gvec_urshl_s), HELPER(gvec_urshl_d) };
++    int q = f_q(c), rd = f_rd(c), rn = f_rn(c), rm = f_rm(c);
++
++    switch (id) {
++    case SID_AND_v: case SID_BIC_v: case SID_ORR_v: case SID_ORN_v: case SID_EOR_v: {
++        static const int op[] = { IO_AND, IO_BIC, IO_ORR, IO_ORN, IO_EOR };
++        inline_v3(c, op[id - SID_AND_v], 0, q, rd, rn, rm);
++        return true;
++    }
++    case SID_BSL_v: inline_bitsel(c, q, rd, rd, rn, rm); return true;
++    case SID_BIT_v: inline_bitsel(c, q, rd, rm, rn, rd); return true;
++    case SID_BIF_v: inline_bitsel(c, q, rd, rm, rd, rn); return true;
++    default:
++        break;
++    }
++    {
++        int esz = f_esz(c);
++        if (esz == 3) {
++            /* 64-bit element operations are only valid with q=1 */
++            switch (id) {
++            case SID_SMAXP_v: case SID_SMINP_v: case SID_UMAXP_v: case SID_UMINP_v:
++            case SID_SHADD_v: case SID_UHADD_v: case SID_SHSUB_v: case SID_UHSUB_v:
++            case SID_SRHADD_v: case SID_URHADD_v: case SID_SMAX_v: case SID_UMAX_v:
++            case SID_SMIN_v: case SID_UMIN_v: case SID_SABD_v: case SID_UABD_v:
++            case SID_SABA_v: case SID_UABA_v: case SID_MUL_v: case SID_MLA_v:
++            case SID_MLS_v:
++                return false;
++            case SID_SUQADD_v: case SID_USQADD_v:
++                /* do_gvec_fn3 checks only !q && esz == MO_64 */
++                return false;
++            default:
++                break;
++            }
++        }
++        switch (id) {
++        case SID_ADDP_v: gv3(c, h_addp[esz], rd, rn, rm, q, 0); return true;
++        case SID_SMAXP_v: gv3(c, h_smaxp[esz], rd, rn, rm, q, 0); return true;
++        case SID_SMINP_v: gv3(c, h_sminp[esz], rd, rn, rm, q, 0); return true;
++        case SID_UMAXP_v: gv3(c, h_umaxp[esz], rd, rn, rm, q, 0); return true;
++        case SID_UMINP_v: gv3(c, h_uminp[esz], rd, rn, rm, q, 0); return true;
++        case SID_ADD_v: case SID_SUB_v: case SID_MUL_v:
++        case SID_SMAX_v: case SID_UMAX_v: case SID_SMIN_v: case SID_UMIN_v:
++        case SID_CMEQ_v: case SID_CMGT_v: case SID_CMHI_v: case SID_CMGE_v: case SID_CMHS_v:
++        case SID_CMTST_v: {
++            int op;
++            switch (id) {
++            case SID_ADD_v: op = IO_ADD; break;
++            case SID_SUB_v: op = IO_SUB; break;
++            case SID_MUL_v: op = IO_MUL; break;
++            case SID_SMAX_v: op = IO_SMAX; break;
++            case SID_UMAX_v: op = IO_UMAX; break;
++            case SID_SMIN_v: op = IO_SMIN; break;
++            case SID_UMIN_v: op = IO_UMIN; break;
++            case SID_CMEQ_v: op = IO_CMEQ; break;
++            case SID_CMGT_v: op = IO_CMGT; break;
++            case SID_CMHI_v: op = IO_CMHI; break;
++            case SID_CMGE_v: op = IO_CMGE; break;
++            case SID_CMHS_v: op = IO_CMHS; break;
++            default: op = IO_CMTST; break;
++            }
++            inline_v3(c, op, esz, q, rd, rn, rm);
++            return true;
++        }
++        case SID_SQADD_v: gv_qc3(c, h_sqadd[esz], rd, rn, rm, q); return true;
++        case SID_UQADD_v: gv_qc3(c, h_uqadd[esz], rd, rn, rm, q); return true;
++        case SID_SQSUB_v: gv_qc3(c, h_sqsub[esz], rd, rn, rm, q); return true;
++        case SID_UQSUB_v: gv_qc3(c, h_uqsub[esz], rd, rn, rm, q); return true;
++        case SID_SUQADD_v: gv_qc3(c, h_suqadd[esz], rd, rd, extract32(c->insn, 5, 5), q); return true;
++        case SID_USQADD_v: gv_qc3(c, h_usqadd[esz], rd, rd, extract32(c->insn, 5, 5), q); return true;
++        case SID_SSHL_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SSHL | (esz << 8)); return true;
++        case SID_USHL_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_USHL | (esz << 8)); return true;
++        case SID_SRSHL_v: gv3(c, h_srshl[esz], rd, rn, rm, q, 0); return true;
++        case SID_URSHL_v: gv3(c, h_urshl[esz], rd, rn, rm, q, 0); return true;
++        case SID_SQSHL_v: gv3p_env(c, h_sqshl[esz], rd, rn, rm, q, 0, 0); return true;
++        case SID_UQSHL_v: gv3p_env(c, h_uqshl[esz], rd, rn, rm, q, 0, 0); return true;
++        case SID_SQRSHL_v: gv3p_env(c, h_sqrshl[esz], rd, rn, rm, q, 0, 0); return true;
++        case SID_UQRSHL_v: gv3p_env(c, h_uqrshl[esz], rd, rn, rm, q, 0, 0); return true;
++        case SID_SHADD_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SHADD | (esz << 8)); return true;
++        case SID_UHADD_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_UHADD | (esz << 8)); return true;
++        case SID_SHSUB_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SHSUB | (esz << 8)); return true;
++        case SID_UHSUB_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_UHSUB | (esz << 8)); return true;
++        case SID_SRHADD_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SRHADD | (esz << 8)); return true;
++        case SID_URHADD_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_URHADD | (esz << 8)); return true;
++        case SID_SABD_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SABD | (esz << 8)); return true;
++        case SID_UABD_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_UABD | (esz << 8)); return true;
++        case SID_SABA_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_SABA | (esz << 8)); return true;
++        case SID_UABA_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_UABA | (esz << 8)); return true;
++        case SID_MLA_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_MLA | (esz << 8)); return true;
++        case SID_MLS_v: my3(c, (void *)macl_h_vop3, rd, rn, rm, q, VO_MLS | (esz << 8)); return true;
++        default:
++            return false;
++        }
++    }
++}
++
+ /* ------------------------------------------------------------ driver */
+ 
+ static bool simd_tr(MaclCtx *c, int id)
+@@ -1612,6 +2037,9 @@ static bool simd_tr(MaclCtx *c, int id)
+     if (id >= SID_UZP1 && id <= SID_ZIP2) {
+         return simd_permute(c, id);
+     }
++    if (id >= SID_ADDP_v && id <= SID_PMULL_p64) {
++        return simd_3same_v(c, id);
++    }
+     if (id == SID_Vimm) {
+         return simd_vimm(c);
+     }
+-- 
+2.56.1
+

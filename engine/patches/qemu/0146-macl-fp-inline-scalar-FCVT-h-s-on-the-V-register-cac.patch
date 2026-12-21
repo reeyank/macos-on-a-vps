@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:54:06 +0000
+Subject: [PATCH 146/225] macl fp: inline scalar FCVT h<->s on the V-register
+ cache (F16C vcvtps2ph/vcvtph2ps)
+
+s -> h is exact when |x| is in [2^-14, 2^15) or +-0 and the rounded half is finite
+(Inexact is the round trip differing; inputs tiny before rounding, overflow to Inf,
+NaN and every non-default FPCR take the softfloat helper, so FPSR and payloads
+match TCG).  h -> s is exact, helper only for NaN/Inf.  Scalar half-conversion
+kernel: 0.106 -> 0.054 s (TCG 0.33).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 86 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 86 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index b97a158..b113bef 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -1215,6 +1215,86 @@ static bool fp_rint_fast(MaclCtx *c, int sz, int mode, bool dyn, bool exact, con
+     return true;
+ }
+ 
++
++/*
++ * Scalar FCVT between half and single on the V-register cache (F16C):
++ *  s -> h: |x| in [2^-14, 2^15) or +-0 converts with no overflow, underflow or NaN; Inexact is
++ *          the round trip differing (the window excludes inputs tiny before rounding, so UFC
++ *          cannot be raised and the result is never Inf);
++ *  h -> s: exact; only NaN/Inf inputs take the helper.
++ * Anything else (subnormal tiny inputs, overflow, NaN, FPCR.DN/FZ/FZ16/AHP/RMode/traps) takes
++ * QEMU's softfloat helper, so flags and payloads match TCG.
++ */
++static bool fp_fcvt_hs_fast(MaclCtx *c, bool to_half, int rn, int rd)
++{
++    const int S0 = VS0, S1 = VS1;
++    int fl = fs_fl(FS_S);
++    int j[4], nj = 0, j_done, j_ex;
++    int xn = macl_vc_get(c, rn), xd = macl_vc_dst(c, rd);
++
++    macl_slow_prep_lite(c);
++    x_ld(c, 0, HR_RAX, HR_ENV, MOFF_FPCR);
++    x_test_ri(c, 0, HR_RAX, 0x07c8bf03);
++    j[nj++] = x_jcc(c, XC_NE);
++    x_ld(c, 0, HR_RAX, HR_ENV, MOFF_FPCR + 4);
++    x_test_rr(c, 0, HR_RAX, HR_RAX);
++    j[nj++] = x_jcc(c, XC_NE);
++    if (to_half) {
++        j[nj++] = emit_range_jcc(c, FS_S, 16 + xn, 0, 113, 142, true);
++        x_vex_rr_imm8(c, 1, 3, 0, 0, 0x1d, xn, 0, S0, 0);     /* vcvtps2ph S0, xn, RNE */
++        x_vmovq_rx(c, 0, HR_RAX, S0);
++        x_movzx16(c, HR_RAX, HR_RAX);
++        x_alu_ri(c, XA_AND, 0, HR_RAX, 0x7fff);
++        x_alu_ri(c, XA_CMP, 0, HR_RAX, 0x7c00);
++        j[nj++] = x_jcc(c, XC_AE);                            /* overflow to Inf: helper */
++        x_vex_rr(c, 1, 2, 0, 0, 0x13, S1, 0, S0);             /* vcvtph2ps S1, S0 */
++        x_vex_rr(c, 0, 1, 0, 0, 0x2e, S1, 0, xn);             /* vucomiss S1, xn */
++        j_ex = x_jcc(c, XC_E);                                /* exact */
++        emit_set_inexact(c, fl);
++        x_patch_here(c, j_ex);
++    } else {
++        x_vmovq_rx(c, 0, HR_RAX, xn);
++        x_movzx16(c, HR_RAX, HR_RAX);
++        x_alu_ri(c, XA_AND, 0, HR_RAX, 0x7fff);
++        x_alu_ri(c, XA_CMP, 0, HR_RAX, 0x7c00);
++        j[nj++] = x_jcc(c, XC_AE);                            /* Inf/NaN */
++        x_vex_rr(c, 1, 2, 0, 0, 0x13, S0, 0, xn);             /* vcvtph2ps S0, xn */
++    }
++    if (to_half) {
++        x_vmovq_rx(c, 0, HR_RAX, S0);
++        x_movzx16(c, HR_RAX, HR_RAX);
++        vc_put_gpr(c, rd, HR_RAX);
++    } else {
++        vc_scalar_zx(c, FS_S, xd, S0);
++        macl_vc_put(c, rd, xd, true);
++    }
++    j_done = x_jmp(c);
++    for (int i = 0; i < nj; i++) {
++        x_patch_here(c, j[i]);
++    }
++    macl_slow_save_lite(c);
++    vc_xsave(c);
++    if (to_half) {
++        v_ld(c, FS_S, rn, HR_RDI);
++        arg_fpst(c, HR_RSI, FPST_A64);
++        arg_ahp(c, HR_RDX);
++        x_call_abs(c, (const void *)HELPER(vfp_fcvt_f32_to_f16));
++        fp_put(c, rd, rd, 2, HR_RAX);
++    } else {
++        v_ld(c, FS_H, rn, HR_RDI);
++        arg_fpst(c, HR_RSI, FPST_A64_F16);
++        arg_ahp(c, HR_RDX);
++        x_call_abs(c, (const void *)HELPER(vfp_fcvt_f16_to_f32));
++        fp_put(c, rd, rd, 4, HR_RAX);
++    }
++    macl_slow_end_lite(c, -1);
++    vc_xrestore(c);
++    x_vld(c, xd, HR_ENV, MOFF_V(rd));
++    x_patch_here(c, j_done);
++    return true;
++}
++
++
+ static bool tr_fp1(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -1360,6 +1440,9 @@ static bool tr_fp1(MaclCtx *c)
+         return false;
+     case 0x07:  /* FCVT_s_hs (raw 00) / FCVT_s_hd (raw 01) */
+         if (raw == 0) {
++            if (fp16_ok(c, FS_H) && !c->dc.fpcr_ah && vc_ok(c) && fp_fcvt_hs_fast(c, true, rn, rd)) {
++                return true;
++            }
+             macl_slow_begin_lite(c);
+             v_ld(c, FS_S, rn, HR_RDI);
+             arg_fpst(c, HR_RSI, FPST_A64);
+@@ -1394,6 +1477,9 @@ static bool tr_fp1(MaclCtx *c)
+             return true;
+         }
+         if (raw == 3 && fp16_ok(c, FS_H)) {
++            if (!c->dc.fpcr_ah && vc_ok(c) && fp_fcvt_hs_fast(c, false, rn, rd)) {
++                return true;
++            }
+             macl_slow_begin_lite(c);
+             v_ld(c, FS_H, rn, HR_RDI);
+             arg_fpst(c, HR_RSI, FPST_A64_F16);
+-- 
+2.56.1
+

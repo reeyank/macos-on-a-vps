@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:00:14 +0000
+Subject: [PATCH 012/225] macl: route PAC data insns, AdvSIMD structure
+ loads/stores and simd-fp to their own seam files; dispatch stub
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-pac.c       | 10 ++++++++++
+ target/arm/tcg/macl/a64-simd-fp.c   | 10 ++++++++++
+ target/arm/tcg/macl/a64-simd.c      |  6 ++++++
+ target/arm/tcg/macl/macl-core.c     |  7 ++++---
+ target/arm/tcg/macl/macl-dispatch.c |  9 +++++++++
+ target/arm/tcg/macl/macl.h          |  4 ++++
+ target/arm/tcg/macl/meson.build     |  3 +++
+ 7 files changed, 46 insertions(+), 3 deletions(-)
+ create mode 100644 target/arm/tcg/macl/a64-pac.c
+ create mode 100644 target/arm/tcg/macl/a64-simd-fp.c
+ create mode 100644 target/arm/tcg/macl/macl-dispatch.c
+
+diff --git a/target/arm/tcg/macl/a64-pac.c b/target/arm/tcg/macl/a64-pac.c
+new file mode 100644
+index 0000000..9370623
+--- /dev/null
++++ b/target/arm/tcg/macl/a64-pac.c
+@@ -0,0 +1,10 @@
++/*
++ * MACL engine: pointer authentication data instructions, identity semantics (seam: sys). Empty in the skeleton.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++
++bool macl_tr_pac(MaclCtx *c)
++{
++    return false;
++}
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+new file mode 100644
+index 0000000..4c8a5cd
+--- /dev/null
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -0,0 +1,10 @@
++/*
++ * MACL engine: AdvSIMD floating point, conversions, crypto (seam: simd-fp). Empty in the skeleton.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++
++bool macl_tr_simd_fp(MaclCtx *c)
++{
++    return false;
++}
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 1518f95..68e9334 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -8,3 +8,9 @@ bool macl_tr_simd(MaclCtx *c)
+ {
+     return false;
+ }
++
++/* AdvSIMD load/store multiple and single structures (LD1..LD4, ST1..ST4, LDxR) */
++bool macl_tr_simd_ldst(MaclCtx *c)
++{
++    return false;
++}
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 3c7fa96..a4ab473 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -435,14 +435,15 @@ static bool tr_insn(MaclCtx *c)
+         return (c->insn & 0xff000000) == 0xd5000000 ? macl_tr_sys(c) : macl_tr_branch(c);
+     }
+     if ((op0 & 0x5) == 0x4) {
+-        return macl_tr_ldst(c);
++        /* AdvSIMD structure loads/stores: op0 = 0x00 (bit 31 = 0, bits 29:25 = 0110 0) */
++        return (c->insn & 0xbe000000) == 0x0c000000 ? macl_tr_simd_ldst(c) : macl_tr_ldst(c);
+     }
+     if ((op0 & 0x7) == 0x5) {
+-        return macl_tr_int(c);
++        return (c->insn & 0xfffe0000) == 0xdac10000 ? macl_tr_pac(c) : macl_tr_int(c);
+     }
+     if ((op0 & 0x7) == 0x7) {
+         return (c->insn & 0x5f000000) == 0x1e000000 || (c->insn & 0x5f000000) == 0x1f000000
+-               ? macl_tr_fp(c) : macl_tr_simd(c);
++               ? macl_tr_fp(c) : (macl_tr_simd(c) || macl_tr_simd_fp(c));
+     }
+     return false;
+ }
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+new file mode 100644
+index 0000000..3b6dd03
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -0,0 +1,9 @@
++/*
++ * MACL engine: indirect-branch dispatch: jump cache probe, inline caches, return predictor (seam: dispatch). Empty in the skeleton.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++
++void macl_dispatch_init(void)
++{
++}
+diff --git a/target/arm/tcg/macl/macl.h b/target/arm/tcg/macl/macl.h
+index 7d04f8f..4372bc1 100644
+--- a/target/arm/tcg/macl/macl.h
++++ b/target/arm/tcg/macl/macl.h
+@@ -110,6 +110,10 @@ bool macl_tr_ldst(MaclCtx *c);    /* a64-ldst.c   */
+ bool macl_tr_fp(MaclCtx *c);      /* a64-fp.c     */
+ bool macl_tr_simd(MaclCtx *c);    /* a64-simd.c   */
+ bool macl_tr_sys(MaclCtx *c);     /* a64-sys.c    */
++bool macl_tr_pac(MaclCtx *c);     /* a64-pac.c: PACIA..XPACD (0xdac1xxxx) */
++bool macl_tr_simd_ldst(MaclCtx *c);  /* a64-simd.c: LD1..ST4 structure forms */
++bool macl_tr_simd_fp(MaclCtx *c); /* a64-simd-fp.c: tried when macl_tr_simd declines */
++void macl_dispatch_init(void);    /* macl-dispatch.c */
+ 
+ /* ---- macl-rt.c (seam: core) ---- */
+ extern bool macl_stats_on;
+diff --git a/target/arm/tcg/macl/meson.build b/target/arm/tcg/macl/meson.build
+index d22fd13..bbcd47c 100644
+--- a/target/arm/tcg/macl/meson.build
++++ b/target/arm/tcg/macl/meson.build
+@@ -8,4 +8,7 @@ arm_ss.add(when: 'TARGET_AARCH64', if_true: files(
+   'a64-fp.c',
+   'a64-simd.c',
+   'a64-sys.c',
++  'a64-pac.c',
++  'a64-simd-fp.c',
++  'macl-dispatch.c',
+ ))
+-- 
+2.56.1
+

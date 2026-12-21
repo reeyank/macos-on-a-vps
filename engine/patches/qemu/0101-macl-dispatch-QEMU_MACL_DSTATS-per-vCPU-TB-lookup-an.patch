@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:03:46 +0000
+Subject: [PATCH 101/225] macl dispatch: QEMU_MACL_DSTATS per-vCPU TB lookup
+ and main-loop exit counters
+
+Counts every C-side TB lookup (main loop vs helper_lookup_tb_ptr), the
+jump-cache miss reason (empty, pc, cs_base, flags, cflags), htable
+hits/misses, exceptions, interrupts and exit kinds, split by the VA half
+(bit 55), and prints them at exit.  Off unless QEMU_MACL_DSTATS=1.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c | 66 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 3589944..853921e 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -229,6 +229,57 @@ tb_htable_lookup(CPUState *cpu, const TCGTBCPUState *sp)
+  *
+  * Returns: an existing translation block or NULL.
+  */
++/*
++ * MACL dispatch statistics (QEMU_MACL_DSTATS=1): per-vCPU counters of every C-side TB lookup,
++ * main-loop entry and exit reason, printed at exit.  Split by the target VA half (bit 55).
++ */
++enum { DS_LOOP, DS_HELPER, DS_JC_HIT, DS_JC_NULL, DS_JC_PC, DS_JC_CSB, DS_JC_FLAGS,
++       DS_JC_CFL, DS_HT_HIT, DS_HT_MISS, DS_EXC, DS_IRQ, DS_EXIT0, DS_EXIT1, DS_EXITREQ,
++       DS_NOLINK, DS_N };
++static const char *const ds_names[DS_N] = {
++    "loop-lookups", "helper-lookups", "jc-hit", "jc-null", "jc-pc", "jc-csbase", "jc-flags",
++    "jc-cflags", "htable-hit", "htable-miss", "exceptions", "interrupts", "exit-slot0/nolink",
++    "exit-slot1", "exit-requested", "loop-null-exit" };
++typedef struct { uint64_t v[2][DS_N]; char pad[64]; } MaclDStats;
++static MaclDStats macl_dstats[64];
++static int macl_dstats_on = -1;
++
++static void macl_dstats_print(void)
++{
++    uint64_t t[2][DS_N] = { };
++    for (int c = 0; c < 64; c++) {
++        for (int h = 0; h < 2; h++) {
++            for (int i = 0; i < DS_N; i++) {
++                t[h][i] += macl_dstats[c].v[h][i];
++            }
++        }
++    }
++    fprintf(stderr, "MACL dstats: %-18s %12s %12s\n", "", "user", "kernel");
++    for (int i = 0; i < DS_N; i++) {
++        fprintf(stderr, "MACL dstats: %-18s %12" PRIu64 " %12" PRIu64 "\n",
++                ds_names[i], t[0][i], t[1][i]);
++    }
++}
++
++static inline bool macl_ds_on(void)
++{
++    if (unlikely(macl_dstats_on < 0)) {
++        const char *e = getenv("QEMU_MACL_DSTATS");
++        macl_dstats_on = e && *e == '1';
++        if (macl_dstats_on) {
++            atexit(macl_dstats_print);
++        }
++    }
++    return macl_dstats_on;
++}
++
++static inline void macl_ds(CPUState *cpu, vaddr pc, int what)
++{
++    if (unlikely(macl_ds_on())) {
++        macl_dstats[cpu->cpu_index & 63].v[extract64(pc, 55, 1)][what]++;
++    }
++}
++
+ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+ {
+     TranslationBlock *tb;
+@@ -247,10 +298,17 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+                tb->cs_base == s->cs_base &&
+                tb->flags == s->flags &&
+                tb_cflags(tb) == s->cflags)) {
++        macl_ds(cpu, s->pc, DS_JC_HIT);
+         goto hit;
+     }
++    if (unlikely(macl_ds_on())) {
++        macl_ds(cpu, s->pc, !tb ? DS_JC_NULL : jc->array[hash].pc != s->pc ? DS_JC_PC :
++                tb->cs_base != s->cs_base ? DS_JC_CSB : tb->flags != s->flags ? DS_JC_FLAGS :
++                DS_JC_CFL);
++    }
+ 
+     tb = tb_htable_lookup(cpu, s);
++    macl_ds(cpu, s->pc, tb ? DS_HT_HIT : DS_HT_MISS);
+     if (tb == NULL) {
+         return NULL;
+     }
+@@ -397,6 +455,7 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+         cpu_loop_exit(cpu);
+     }
+ 
++    macl_ds(cpu, s.pc, DS_HELPER);
+     tb = tb_lookup(cpu, &s);
+     if (tb == NULL) {
+         return tcg_code_gen_epilogue;
+@@ -757,6 +816,7 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *excp)
+     cpu->exception_index = -1;
+     return true;
+ #else
++    macl_ds(cpu, 0, DS_EXC);
+     if (replay_exception()) {
+         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+ 
+@@ -834,6 +894,7 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
+     assert(!cpu_test_interrupt(cpu, ~0));
+ #else
+     if (unlikely(cpu_test_interrupt(cpu, ~0))) {
++        macl_ds(cpu, 0, DS_IRQ);
+         bql_lock();
+         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_DEBUG)) {
+             cpu_reset_interrupt(cpu, CPU_INTERRUPT_DEBUG);
+@@ -929,6 +990,7 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+     }
+ 
+     *last_tb = NULL;
++    macl_ds(cpu, 0, DS_EXITREQ);
+     if (cpu_loop_exit_requested(cpu)) {
+         /* Something asked us to stop executing chained TBs; just
+          * continue round the main loop. Whatever requested the exit
+@@ -997,6 +1059,10 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+                 break;
+             }
+ 
++            if (unlikely(macl_ds_on())) {
++                macl_ds(cpu, s.pc, DS_LOOP);
++                macl_ds(cpu, s.pc, !last_tb ? DS_NOLINK : tb_exit == 1 ? DS_EXIT1 : DS_EXIT0);
++            }
+             tb = tb_lookup(cpu, &s);
+             if (tb == NULL) {
+                 CPUJumpCache *jc;
+-- 
+2.56.1
+

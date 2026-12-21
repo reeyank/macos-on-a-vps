@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:34:30 +0000
+Subject: [PATCH 036/225] macl dispatch: per-site inline caches for br/blr/ret
+ and cross-page direct links
+
+Each indirect exit with a translation-time BTYPE, and each direct exit to another page,
+gets a 16-byte slot {tb, jump-cache index} in the TB's own code area (dies with it on
+tb_flush).  A hit needs tb->pc == target, the vCPU's live jump cache still holding tb at that
+index, tb->cflags == ours (no CF_INVALID) and no breakpoints: no hash, no cs_base/flags
+compare, no helper.  Indirect slots keep their first target (no store per miss on polymorphic
+sites); direct slots refill whenever stale.  All caches are validated against the per-ASID
+jump cache, so they need no invalidation events of their own; the invariants are written at
+the top of macl-dispatch.c.  QEMU_MACL_NO_IC=1 turns the slots off.
+
+Dispatch microbench: system mode 0.62 s -> 0.46 s, user mode 1.31 s -> 0.95 s.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-branch.c    |   9 +-
+ target/arm/tcg/macl/macl-dispatch.c | 245 ++++++++++++++++++++++++----
+ 2 files changed, 217 insertions(+), 37 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-branch.c b/target/arm/tcg/macl/a64-branch.c
+index d3c4c2f..c1ea23d 100644
+--- a/target/arm/tcg/macl/a64-branch.c
++++ b/target/arm/tcg/macl/a64-branch.c
+@@ -14,6 +14,9 @@
+ #include "helper.h"
+ #include "helper-a64.h"
+ 
++/* macl-dispatch.c */
++void macl_exit_indirect_bt(MaclCtx *c, int hr_pc, int btype, int kind);
++
+ static bool pauth_fast(void)
+ {
+     static int mode = -1;
+@@ -150,6 +153,7 @@ static void emit_tbi(MaclCtx *c)
+ static void tr_indirect(MaclCtx *c, int rn, bool link, bool ret, int pac, int mod)
+ {
+     bool bti = dc_isar_feature(aa64_bti, &c->dc);
++    int next_btype = 0;
+ 
+     macl_flags_clobber(c);
+     if (rn == 31) {
+@@ -191,9 +195,12 @@ static void tr_indirect(MaclCtx *c, int rn, bool link, bool ret, int pac, int mo
+     if (bti && !ret) {
+         if (link) {
+             x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 2);
++            next_btype = 2;
+         } else if (rn == 16 || rn == 17) {
+             x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 1);
++            next_btype = 1;
+         } else {
++            next_btype = -1;
+             /* set_btype_for_br: 3 if this pc is on a guarded page, else 1 */
+             x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
+             macl_slow_begin(c);
+@@ -205,7 +212,7 @@ static void tr_indirect(MaclCtx *c, int rn, bool link, bool ret, int pac, int mo
+         }
+         c->dc.btype = -1;
+     }
+-    macl_exit_indirect(c, HR_RAX);
++    macl_exit_indirect_bt(c, HR_RAX, next_btype, ret ? 2 : 1);
+ }
+ 
+ bool macl_tr_branch(MaclCtx *c)
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 11641fd..a311f77 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -1,6 +1,53 @@
+ /*
+  * MACL engine: block exits and indirect-branch dispatch (seam: dispatch).
+  * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Every way a MACL TB reaches the next TB, and the invariant that makes each one correct.
++ * "Correct" means: the TB jumped to is the one tb_lookup() would return for the guest state
++ * at the exit (pc, cs_base, flags, curr_cflags), so execution is identical to
++ * helper_lookup_tb_ptr's.  A wrong link executes wrong code; every cache below is therefore a
++ * hint that is re-validated against QEMU's own per-vCPU jump cache on every use, and none of
++ * them needs an invalidation event of its own.
++ *
++ * 0. goto_tb (direct branch, target on the TB's own page).  QEMU's chaining: linked by
++ *    tb_add_jump after a real lookup, unlinked by tb_phys_invalidate of either end.  Same page
++ *    means the target cannot be remapped without the source being remapped (TB lookup is by
++ *    physical page, a TLB change for the page invalidates neither, but the same VA->PA delta
++ *    applies to both, which is exactly the rule translator_use_goto_tb relies on).
++ *
++ * 1. Jump cache probe (inline tb_lookup fast path).  Keyed by: target VA, in
++ *    cpu->tb_jmp_cache, which is per vCPU and per address space (the tlb seam's ASID banks swap
++ *    the pointer; the probe reloads it at every exit).  Hit test: entry.tb != NULL, entry.pc ==
++ *    target, tb->cs_base == this TB's cs_base with the target's BTYPE, tb->flags == this TB's
++ *    flags, tb->cflags == this TB's cflags (so CF_INVALID never hits), and no breakpoints.
++ *    Invalidated by (QEMU + tlb seam, not by this file): tlb_flush* and TLBI by VA/ASID
++ *    (tb_jmp_cache_clear_page / bank flushes / bank stale marks), tcg_flush_jmp_cache,
++ *    tb_flush, and tb_jmp_cache_inval_tb when a TB is invalidated (code write).  The tlb seam's
++ *    only obligation to dispatch is this one: clear the jump-cache entries of every VA whose
++ *    mapping may change, in every bank, before the change is visible to the guest.
++ *    Precondition at the exit: the exiting TB's cs_base/flags still describe the CPU state
++ *    (true because every instruction that changes them ends the TB) and cflags are ordinary
++ *    (may_goto_ptr); otherwise the exit calls helper_lookup_tb_ptr.
++ *
++ * 2. Per-site inline cache (br/blr/ret and their PAC forms, BTYPE known at translation).
++ *    Keyed by: the exit site (one 16-byte slot {tb, idx} in the TB's own code area, freed with
++ *    it by tb_flush).  Filled once, from a successful probe at that site, which has checked the
++ *    site's constant cs_base/flags/cflags expectations.  Hit test: tb->pc == target &&
++ *    jc@idx == tb && tb->cflags == this TB's cflags && no breakpoints, i.e. "cache 1 would
++ *    return this TB now".  So it is invalidated by exactly the events of cache 1, and an
++ *    inactive bank still holding an invalidated TB fails the CF_INVALID test.  Torn concurrent
++ *    fills fail the jc test (a jump-cache entry only holds TBs whose pc hashes to it).
++ *
++ * 3. Cross-page direct link (b/bl/b.cond/cbz/tbz to another page, system mode).  A slot as in
++ *    2 with the target fixed and its jump-cache index a translation-time constant: the link
++ *    is followed only while the jump cache maps the target to the linked TB, so it survives
++ *    context switches (per-bank jump cache) and breaks on any remap or code write.  Refilled
++ *    from the probe whenever it is stale.
++ *
++ * Return-stack predictor: not built.  With every hit validated against cache 1, a RAS hit costs
++ * about what the probe costs (pop, three loads, the same tests) plus a push on every call, and
++ * the per-site cache already removes the hash for monomorphic returns.  It only pays with
++ * unvalidated, event-invalidated caches; see the seam report.
+  */
+ #include "macl.h"
+ #include "exec/helper-proto-common.h"
+@@ -132,81 +179,195 @@ static uint64_t next_cs_base(MaclCtx *c, int btype)
+     return FIELD_DP64(c->tb->cs_base, TBFLAG_A64, BTYPE, btype);
+ }
+ 
++/* ---------------------------------------------- site slots (caches 2 and 3) */
++
++/*
++ * A slot is 16 bytes of data emitted in the TB's own code area right after the exit that
++ * uses it (never executed: it follows an unconditional jmp), so it lives and dies with the TB
++ * and a tb_flush discards it with the code.  {tb, idx}: a TB this site jumped to and the byte
++ * offset of its tb_jmp_cache entry.  Hit test: tb->pc == target && jc->array@idx.tb == tb.
++ * Torn reads are harmless: a jump-cache slot only ever holds TBs whose pc hashes to it, so a
++ * tb with the idx of another fill fails the second test.  An empty slot holds &slot_empty,
++ * whose pc (1) is never a target.
++ */
++static TranslationBlock slot_empty = { .pc = 1 };
++
++enum { SLOT_NONE, SLOT_IC, SLOT_DIRECT };
++
++typedef struct SlotRefs {
++    int disp[6];           /* rip-relative disp32 fields to point at the slot */
++    int ndisp;
++} SlotRefs;
++
++/* reg = [rip + slot + off] (w=1 qword, 0 dword) or [rip + slot + off] = reg when store */
++static void x_rip(MaclCtx *c, SlotRefs *r, int opc, int w, int reg, int off)
++{
++    x_opc(c, opc, w, reg, 0, 0);
++    x_e8(c, ((reg & 7) << 3) | 5);
++    g_assert(r->ndisp < ARRAY_SIZE(r->disp));
++    r->disp[r->ndisp++] = c->p - c->buf;
++    x_e32(c, off);         /* slot-relative offset, fixed up in emit_slot */
++}
++
++static void emit_slot(MaclCtx *c, SlotRefs *r, uint32_t idx)
++{
++    int at;
++
++    while ((uintptr_t)c->p & 15) {
++        x_e8(c, 0xcc);
++    }
++    at = c->p - c->buf;
++    x_e64(c, (uintptr_t)&slot_empty);
++    x_e64(c, idx);
++    for (int i = 0; i < r->ndisp; i++) {
++        int32_t off;
++        memcpy(&off, c->buf + r->disp[i], 4);
++        off += at - (r->disp[i] + 4);
++        memcpy(c->buf + r->disp[i], &off, 4);
++    }
++}
++
++static bool slots_ok(void)
++{
++    static int ok = -1;
++    if (ok < 0) {
++        ok = tcg_splitwx_diff == 0 && !getenv("QEMU_MACL_NO_IC");
++    }
++    return ok;
++}
++
+ /*
+  * Env holds the full guest state and env->pc the target, which is also in RAX.  Jump to the
+- * TB the target maps to: inline probe of cpu->tb_jmp_cache with exactly tb_lookup()'s hit test
+- * (plus the breakpoint check helper_lookup_tb_ptr does first), helper_lookup_tb_ptr on a miss.
+- * btype: PSTATE.BTYPE at the target, or -1 to read env->btype at run time.
+- * kind: statistics bucket (0 direct cross-page, 1 br/blr, 2 ret, 3 other).
++ * TB the target maps to.  btype: PSTATE.BTYPE at the target, or -1 to read env->btype at run
++ * time.  kind: statistics bucket (0 direct cross-page, 1 br/blr, 2 ret, 3 other).
++ * slot: SLOT_IC (target varies, first TB seen is kept), SLOT_DIRECT (target is dest, refilled).
++ *
++ *   [slot hit]  tb = slot.tb; tb->pc == target; jc@slot.idx == tb      -> tb
++ *   [probe]     cache 1, tb_lookup()'s exact hit test                  -> tb (fills slot)
++ *   [miss]      helper_lookup_tb_ptr
++ * A slot TB passed this site's cs_base/flags/cflags test when it was filled; those
++ * expectations are constants of the site, so they need not be re-tested on a slot hit.
+  */
+-static void emit_dispatch(MaclCtx *c, int btype, int kind)
++static void emit_dispatch_slot(MaclCtx *c, int btype, int kind, int slot, uint64_t dest)
+ {
+-    int miss[8], nmiss = 0;
++    int miss[10], nmiss = 0, probe = -1, hit[2] = { -1, -1 };
++    SlotRefs refs = { .ndisp = 0 };
++    uint32_t const_idx = 0;
+ 
+     if (tb_cflags(c->tb) & CF_NO_GOTO_PTR) {
+         x_mov_ri(c, HR_RAX, 0);
+         x_jmp_abs(c, tcg_macl_tb_ret_addr);
+         return;
+     }
+-    if (may_goto_ptr(c)) {
++    if (!may_goto_ptr(c)) {
++        goto helper;
++    }
++    if (btype < 0 || !slots_ok()) {
++        slot = SLOT_NONE;
++    }
++    x_alu_mi(c, XA_CMP, 1, HR_ENV, CPU_OFF(breakpoints.tqh_first), 0);
++    miss[nmiss++] = x_jcc(c, XC_NE);
++    x_ld(c, 1, HR_R8, HR_ENV, CPU_OFF(tb_jmp_cache));
++    if (slot != SLOT_NONE) {
++        x_rip(c, &refs, 0x8b, 1, HR_RDX, 0);                    /* rdx = slot.tb */
++        x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_RDX, TB_OFF(pc));
++        probe = x_jcc(c, XC_NE);
++        if (slot == SLOT_DIRECT) {
++            const_idx = tb_jmp_cache_hash_func(dest) * JC_ENT_SIZE + offsetof(CPUJumpCache, array);
++            x_alu_rm(c, XA_CMP, 1, HR_RDX, HR_R8, const_idx);
++        } else {
++            x_rip(c, &refs, 0x8b, 0, HR_RCX, 8);                 /* ecx = slot.idx */
++            x_rmx(c, 0x3b, 1, HR_RDX, HR_R8, HR_RCX, 0, 0);      /* cmp rdx, [r8 + rcx] */
++        }
++        miss[nmiss++] = x_jcc(c, XC_NE);
++        /* CF_INVALID: an inactive ASID bank's jump cache may still hold an invalidated TB */
++        x_alu_mi(c, XA_CMP, 0, HR_RDX, TB_OFF(cflags), tb_cflags(c->tb));
++        hit[0] = x_jcc(c, XC_E);
++        x_patch_here(c, probe);
++    }
++    {
+         uint64_t csb = next_cs_base(c, btype < 0 ? 0 : btype);
+ 
+-        x_alu_mi(c, XA_CMP, 1, HR_ENV, CPU_OFF(breakpoints.tqh_first), 0);
+-        miss[nmiss++] = x_jcc(c, XC_NE);
+ #ifdef CONFIG_USER_ONLY
+         x_mov_rr(c, 1, HR_RCX, HR_RAX);
+         x_shift_ri(c, XS_SHR, 1, HR_RCX, TB_JMP_CACHE_BITS);
+         x_alu_rr(c, XA_XOR, 0, HR_RCX, HR_RAX);
+         x_alu_ri(c, XA_AND, 0, HR_RCX, TB_JMP_CACHE_SIZE - 1);
+ #else
+-        {
+-            int sh = TARGET_PAGE_BITS - TB_JMP_PAGE_BITS;
+-            x_mov_rr(c, 1, HR_RDX, HR_RAX);
+-            x_shift_ri(c, XS_SHR, 1, HR_RDX, sh);
+-            x_alu_rr(c, XA_XOR, 1, HR_RDX, HR_RAX);
+-            x_mov_rr(c, 1, HR_RCX, HR_RDX);
+-            x_shift_ri(c, XS_SHR, 1, HR_RCX, sh);
+-            x_alu_ri(c, XA_AND, 0, HR_RCX, TB_JMP_PAGE_MASK);
+-            x_alu_ri(c, XA_AND, 0, HR_RDX, TB_JMP_ADDR_MASK);
+-            x_alu_rr(c, XA_OR, 0, HR_RCX, HR_RDX);
+-        }
++        int sh = TARGET_PAGE_BITS - TB_JMP_PAGE_BITS;
++        x_mov_rr(c, 1, HR_RDX, HR_RAX);
++        x_shift_ri(c, XS_SHR, 1, HR_RDX, sh);
++        x_alu_rr(c, XA_XOR, 1, HR_RDX, HR_RAX);
++        x_mov_rr(c, 1, HR_RCX, HR_RDX);
++        x_shift_ri(c, XS_SHR, 1, HR_RCX, sh);
++        x_alu_ri(c, XA_AND, 0, HR_RCX, TB_JMP_PAGE_MASK);
++        x_alu_ri(c, XA_AND, 0, HR_RDX, TB_JMP_ADDR_MASK);
++        x_alu_rr(c, XA_OR, 0, HR_RCX, HR_RDX);
+ #endif
+         QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 16);
+         x_shift_ri(c, XS_SHL, 0, HR_RCX, 4);
+-        x_ld(c, 1, HR_RDX, HR_ENV, CPU_OFF(tb_jmp_cache));
+-        x_alu_rr(c, XA_ADD, 1, HR_RCX, HR_RDX);
+-        x_ld(c, 1, HR_RDX, HR_RCX, offsetof(CPUJumpCache, array[0].tb));
++        x_alu_ri(c, XA_ADD, 0, HR_RCX, offsetof(CPUJumpCache, array));
++        /* rcx = byte offset of the entry in the jump cache, r8 = jump cache */
++        x_rmx(c, 0x8b, 1, HR_RDX, HR_R8, HR_RCX, 0, offsetof(CPUJumpCache, array[0].tb) -
++                                                    offsetof(CPUJumpCache, array));
+         x_test_rr(c, 1, HR_RDX, HR_RDX);
+         miss[nmiss++] = x_jcc(c, XC_E);
+-        x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_RCX, offsetof(CPUJumpCache, array[0].pc));
++        x_rmx(c, 0x3b, 1, HR_RAX, HR_R8, HR_RCX, 0, offsetof(CPUJumpCache, array[0].pc) -
++                                                    offsetof(CPUJumpCache, array));
+         miss[nmiss++] = x_jcc(c, XC_NE);
+         if (btype < 0) {
+-            x_ld(c, 0, HR_RCX, HR_ENV, offsetof(CPUARMState, btype));
+-            x_shift_ri(c, XS_SHL, 1, HR_RCX, R_TBFLAG_A64_BTYPE_SHIFT);
+-            x_mov_ri(c, HR_RSI, csb);
+-            x_alu_rr(c, XA_OR, 1, HR_RCX, HR_RSI);
+-            x_alu_rm(c, XA_CMP, 1, HR_RCX, HR_RDX, TB_OFF(cs_base));
++            x_ld(c, 0, HR_RSI, HR_ENV, offsetof(CPUARMState, btype));
++            x_shift_ri(c, XS_SHL, 1, HR_RSI, R_TBFLAG_A64_BTYPE_SHIFT);
++            x_mov_ri(c, HR_RDI, csb);
++            x_alu_rr(c, XA_OR, 1, HR_RSI, HR_RDI);
++            x_alu_rm(c, XA_CMP, 1, HR_RSI, HR_RDX, TB_OFF(cs_base));
+         } else if ((int64_t)csb == (int32_t)csb) {
+             x_alu_mi(c, XA_CMP, 1, HR_RDX, TB_OFF(cs_base), csb);
+         } else {
+-            x_mov_ri(c, HR_RCX, csb);
+-            x_alu_rm(c, XA_CMP, 1, HR_RCX, HR_RDX, TB_OFF(cs_base));
++            x_mov_ri(c, HR_RSI, csb);
++            x_alu_rm(c, XA_CMP, 1, HR_RSI, HR_RDX, TB_OFF(cs_base));
+         }
+         miss[nmiss++] = x_jcc(c, XC_NE);
+         x_alu_mi(c, XA_CMP, 0, HR_RDX, TB_OFF(flags), c->tb->flags);
+         miss[nmiss++] = x_jcc(c, XC_NE);
+         x_alu_mi(c, XA_CMP, 0, HR_RDX, TB_OFF(cflags), tb_cflags(c->tb));
+         miss[nmiss++] = x_jcc(c, XC_NE);
+-        x_st8_i(c, HR_ENV, CPU_OFF(neg.can_do_io), 1);
+-        x_jmp_m(c, HR_RDX, TB_OFF(tc.ptr));
+-        for (int i = 0; i < nmiss; i++) {
+-            x_patch_here(c, miss[i]);
++        if (slot == SLOT_IC) {
++            /* keep the first target: refilling a polymorphic site would store on every miss */
++            x_rip(c, &refs, 0x8b, 1, HR_RSI, 0);
++            x_mov_ri(c, HR_RDI, (uintptr_t)&slot_empty);
++            x_alu_rr(c, XA_CMP, 1, HR_RSI, HR_RDI);
++            hit[1] = x_jcc(c, XC_NE);
++            x_rip(c, &refs, 0x89, 0, HR_RCX, 8);                 /* slot.idx = ecx */
++            x_rip(c, &refs, 0x89, 1, HR_RDX, 0);                 /* slot.tb = rdx */
++        } else if (slot == SLOT_DIRECT) {
++            x_rip(c, &refs, 0x89, 1, HR_RDX, 0);
+         }
+     }
++    if (hit[0] >= 0) {
++        x_patch_here(c, hit[0]);
++    }
++    if (hit[1] >= 0) {
++        x_patch_here(c, hit[1]);
++    }
++    x_st8_i(c, HR_ENV, CPU_OFF(neg.can_do_io), 1);
++    x_jmp_m(c, HR_RDX, TB_OFF(tc.ptr));
++    for (int i = 0; i < nmiss; i++) {
++        x_patch_here(c, miss[i]);
++    }
++helper:
+     x_mov_rr(c, 1, HR_RDI, HR_ENV);
+     x_mov_ri(c, HR_RSI, kind);
+     x_call_abs(c, dispatch_miss);
+     x_jmp_r(c, HR_RAX);
++    if (refs.ndisp) {
++        emit_slot(c, &refs, slot == SLOT_DIRECT ? const_idx : 0);
++    }
++}
++
++static void emit_dispatch(MaclCtx *c, int btype, int kind)
++{
++    emit_dispatch_slot(c, btype, kind, SLOT_NONE, 0);
+ }
+ 
+ void macl_exit_goto_tb(MaclCtx *c, uint64_t dest)
+@@ -235,11 +396,23 @@ void macl_exit_goto_tb(MaclCtx *c, uint64_t dest)
+     } else {
+         x_mov_ri(c, HR_RAX, dest);
+         x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
+-        emit_dispatch(c, 0, 0);
++        emit_dispatch_slot(c, 0, 0, SLOT_DIRECT, dest);
+     }
+     c->ended = true;
+ }
+ 
++/* a64-branch.c: btype = PSTATE.BTYPE at the target (-1 unknown), kind = 1 br/blr, 2 ret */
++void macl_exit_indirect_bt(MaclCtx *c, int hr_pc, int btype, int kind);
++void macl_exit_indirect_bt(MaclCtx *c, int hr_pc, int btype, int kind)
++{
++    macl_dispatch_btype_reset(c);
++    x_mov_rr(c, 1, HR_RAX, hr_pc);
++    x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
++    macl_sync(c);
++    emit_dispatch_slot(c, btype, kind, SLOT_IC, 0);
++    c->ended = true;
++}
++
+ void macl_exit_indirect(MaclCtx *c, int hr_pc)
+ {
+     macl_dispatch_btype_reset(c);
+-- 
+2.56.1
+

@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:43:53 +0000
+Subject: [PATCH 180/225] tcg: deliver ARM interrupts without the BQL when no
+ EL-change hook needs it
+
+cpu_handle_interrupt took the BQL for every pending interrupt check, including
+re-checks of a masked IRQ on each TB exit. With QEMU_MACL=1 and no EL2/EL3/PMU
+pre-hook (vmapple), arm_cpu_exec_interrupt only touches the vCPU's own state,
+so a target predicate (tcg_intr_nobql) lets HARD/FIQ/VIRQ/VFIQ/NMI/VSERR be
+taken without the BQL. DEBUG, HALT, RESET, replay and single-step keep the
+locked path. WAKESTAT counts intr_nobql/intr_bql per vCPU.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c      | 34 ++++++++++++++++++++++++++++++++++
+ include/system/wakestat.h |  2 ++
+ target/arm/cpu-irq.c      | 16 ++++++++++++++++
+ util/qemu-timer.c         |  6 ++++--
+ 4 files changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 0e51911..24374fd 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -19,6 +19,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/qemu-print.h"
++#include "system/wakestat.h"
+ #include "qapi/error.h"
+ #include "qapi/type-helpers.h"
+ #include "hw/core/cpu.h"
+@@ -426,6 +427,7 @@ static inline void macl_ds(CPUState *cpu, vaddr pc, int what)
+ }
+ 
+ bool (*tcg_excp_nobql)(CPUState *cpu);
++bool (*tcg_intr_nobql)(CPUState *cpu);
+ 
+ static inline TranslationBlock *tb_lookup(CPUState *cpu, const TCGTBCPUState *s)
+ {
+@@ -1064,6 +1066,37 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
+                 }
+             }
+         }
++        {
++            uint32_t irq_req = qatomic_load_acquire(&cpu->interrupt_request);
++            const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
++
++            if (likely(tcg_intr_nobql && tcg_intr_nobql(cpu) &&
++                       replay_mode == REPLAY_MODE_NONE &&
++                       !cpu_single_stepping(cpu) &&
++                       !(cpu->singlestep_flags & SSTEP_NOIRQ) &&
++                       !(irq_req & (CPU_INTERRUPT_DEBUG | CPU_INTERRUPT_HALT |
++                                    CPU_INTERRUPT_RESET)))) {
++                if (unlikely(wake_stat_on)) {
++                    qatomic_inc(&wake_stat_for_idx(cpu->cpu_index)->intr_nobql);
++                }
++                if (tcg_ops->cpu_exec_interrupt(cpu, irq_req)) {
++                    if (!tcg_ops->need_replay_interrupt ||
++                        tcg_ops->need_replay_interrupt(irq_req)) {
++                        replay_interrupt();
++                    }
++                    cpu->exception_index = -1;
++                    *last_tb = NULL;
++                }
++                if (cpu_test_interrupt(cpu, CPU_INTERRUPT_EXITTB)) {
++                    cpu_reset_interrupt(cpu, CPU_INTERRUPT_EXITTB);
++                    *last_tb = NULL;
++                }
++                goto irq_handled;
++            }
++        }
++        if (unlikely(wake_stat_on)) {
++            qatomic_inc(&wake_stat_for_idx(cpu->cpu_index)->intr_bql);
++        }
+         bql_lock();
+         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_DEBUG)) {
+             cpu_reset_interrupt(cpu, CPU_INTERRUPT_DEBUG);
+@@ -1131,6 +1164,7 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
+         /* If we exit via cpu_loop_exit/longjmp it is reset in cpu_exec */
+         bql_unlock();
+     }
++irq_handled:
+ #endif /* !CONFIG_USER_ONLY */
+ 
+     /*
+diff --git a/include/system/wakestat.h b/include/system/wakestat.h
+index dac8239..ae6caa2 100644
+--- a/include/system/wakestat.h
++++ b/include/system/wakestat.h
+@@ -27,6 +27,8 @@ typedef struct WakeStatCPU {
+     uint64_t slow_stop;
+     uint64_t slow_work;
+     uint64_t nobql_items;
++    uint64_t intr_nobql;
++    uint64_t intr_bql;
+     uint64_t parked;
+ } WakeStatCPU;
+ 
+diff --git a/target/arm/cpu-irq.c b/target/arm/cpu-irq.c
+index 883e8a1..9e29173 100644
+--- a/target/arm/cpu-irq.c
++++ b/target/arm/cpu-irq.c
+@@ -13,6 +13,22 @@
+ #ifdef CONFIG_TCG
+ #include "accel/tcg/cpu-ops.h"
+ 
++extern bool (*tcg_intr_nobql)(CPUState *cpu);
++
++static bool arm_intr_nobql(CPUState *cs)
++{
++    return !arm_el_change_hooks_needed(container_of(cs, ARMCPU, parent_obj));
++}
++
++static void __attribute__((constructor)) arm_intr_nobql_install(void)
++{
++    const char *e = getenv("QEMU_MACL");
++
++    if (e && *e == '1') {
++        tcg_intr_nobql = arm_intr_nobql;
++    }
++}
++
+ static inline bool arm_excp_unmasked(CPUState *cs, unsigned int excp_idx,
+                                      unsigned int target_el,
+                                      unsigned int cur_el, bool secure,
+diff --git a/util/qemu-timer.c b/util/qemu-timer.c
+index 9bb501a..6b99ba4 100644
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -808,7 +808,7 @@ void wake_stat_maybe_print(bool force)
+         fprintf(stderr,
+                 "WAKESTAT cpu%d: exec=%llu ex_int=%llu ex_other=%llu bql=%llu "
+                 "kick=%llu(parked=%llu awake=%llu) irq=%llu(skip=%llu halted=%llu running=%llu) "
+-                "wait=%llu wake=%llu slow_stop=%llu slow_work=%llu nobql=%llu\n",
++                "wait=%llu wake=%llu slow_stop=%llu slow_work=%llu nobql=%llu intr_nobql=%llu intr_bql=%llu\n",
+                 i,
+                 (unsigned long long)WS_DELTA(n->execs, o->execs),
+                 (unsigned long long)WS_DELTA(n->ex_interrupt, o->ex_interrupt),
+@@ -825,7 +825,9 @@ void wake_stat_maybe_print(bool force)
+                 (unsigned long long)WS_DELTA(n->wait_wake, o->wait_wake),
+                 (unsigned long long)WS_DELTA(n->slow_stop, o->slow_stop),
+                 (unsigned long long)WS_DELTA(n->slow_work, o->slow_work),
+-                (unsigned long long)WS_DELTA(n->nobql_items, o->nobql_items));
++                (unsigned long long)WS_DELTA(n->nobql_items, o->nobql_items),
++                (unsigned long long)WS_DELTA(n->intr_nobql, o->intr_nobql),
++                (unsigned long long)WS_DELTA(n->intr_bql, o->intr_bql));
+     }
+     wake_stat_prev = cur;
+     memcpy(wake_stat_prev_cpu, wake_stat_cpu, sizeof(wake_stat_prev_cpu));
+-- 
+2.56.1
+

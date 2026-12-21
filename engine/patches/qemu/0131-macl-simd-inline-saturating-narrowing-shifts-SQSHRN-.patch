@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:20:28 +0000
+Subject: [PATCH 131/225] macl simd: inline saturating narrowing shifts
+ SQSHRN/UQSHRN/SQSHRUN/SQRSHRN/UQRSHRN/SQRSHRUN (+2), 16->8 and 32->16
+
+t = x >> imm plus bit imm-1 of x when rounding (exact, no lane overflow), then PACKSS/PACKUS
+(unsigned forms clamp with PMINU first); QC from re-widening the packed lanes and comparing
+with t.  64->32 keeps the helper.  Checked with bench/qshrn.c against TCG (all six ops, both
+halves, shift amounts 1..max, QC).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 83 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 83 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 4f0f02a..4e53123 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -3660,6 +3660,85 @@ static void macl_h_sqshift_imm(void *vd, const void *vn, CPUARMState *env, uint3
+ /* narrowing shifts: SHRN, RSHRN, SQSHRN, UQSHRN, SQSHRUN, SQRSHRN, UQRSHRN, SQRSHRUN */
+ enum { VNO_SHRN, VNO_RSHRN, VNO_SQSHRN, VNO_UQSHRN, VNO_SQSHRUN, VNO_SQRSHRN, VNO_UQRSHRN, VNO_SQRSHRUN };
+ 
++/*
++ * Saturating narrowing shifts SQSHRN/UQSHRN/SQSHRUN and the rounding forms, 16->8 and 32->16
++ * (esz = destination size 0/1).  t = x >> imm (+ bit imm-1 of x when rounding: exact and cannot
++ * overflow the lane), then PACKSS/PACKUS (UQ*: unsigned min first, PACKUS sees signed input).
++ * QC: re-widen the packed lanes and compare with t; any difference means a lane saturated.
++ */
++static void inline_qshrn(MaclCtx *c, int op, int esz, int imm, int q, int rd, int rn)
++{
++    bool round = op >= VNO_SQRSHRN;
++    int kind = round ? op - VNO_SQRSHRN : op - VNO_SQSHRN;    /* 0 sq, 1 uq, 2 squn */
++    bool arith = kind != 1;
++    int xn = sc_get(c, rn);
++    int acc = q ? sc_get(c, rd) : -1;
++    int xd = sc_dst(c, rd);
++    int w = 16 << esz;                                          /* source lane bits */
++
++#define SHR(d, s, n) (esz == 0 ? (arith ? x_vpsraw_i(c, d, s, n) : x_vpsrlw_i(c, d, s, n)) \
++                               : (arith ? x_vpsrad_i(c, d, s, n) : x_vpsrld_i(c, d, s, n)))
++    SHR(SC_S0, xn, imm);
++    if (round) {
++        SHR(SC_S1, xn, imm - 1);
++        x_vpcmpeq_bhs(c, 0, SC_S2, SC_S2, SC_S2);
++        if (esz == 0) {
++            x_vpsrlw_i(c, SC_S2, SC_S2, w - 1);
++        } else {
++            x_vpsrld_i(c, SC_S2, SC_S2, w - 1);
++        }
++        x_vpand(c, SC_S1, SC_S1, SC_S2);
++        x_vpadd_bhsq(c, esz + 1, SC_S0, SC_S0, SC_S1);
++    }
++#undef SHR
++    if (kind == 1) {
++        x_vpcmpeq_bhs(c, 0, SC_S2, SC_S2, SC_S2);
++        if (esz == 0) {
++            x_vpsrlw_i(c, SC_S2, SC_S2, 8);
++            x_vpminuw(c, SC_S1, SC_S0, SC_S2);
++            x_vpackuswb(c, SC_S1, SC_S1, SC_S1);
++        } else {
++            x_vpsrld_i(c, SC_S2, SC_S2, 16);
++            x_vpminud(c, SC_S1, SC_S0, SC_S2);
++            x_vpackusdw(c, SC_S1, SC_S1, SC_S1);
++        }
++    } else if (kind == 0) {
++        if (esz == 0) {
++            x_vpacksswb(c, SC_S1, SC_S0, SC_S0);
++        } else {
++            x_vpackssdw(c, SC_S1, SC_S0, SC_S0);
++        }
++    } else {
++        if (esz == 0) {
++            x_vpackuswb(c, SC_S1, SC_S0, SC_S0);
++        } else {
++            x_vpackusdw(c, SC_S1, SC_S0, SC_S0);
++        }
++    }
++    if (esz == 0) {
++        if (kind == 0) {
++            x_vpmovsxbw(c, SC_S2, SC_S1);
++        } else {
++            x_vpmovzxbw(c, SC_S2, SC_S1);
++        }
++    } else {
++        if (kind == 0) {
++            x_vpmovsxwd(c, SC_S2, SC_S1);
++        } else {
++            x_vpmovzxwd(c, SC_S2, SC_S1);
++        }
++    }
++    x_vpxor(c, SC_S2, SC_S2, SC_S0);
++    e_qc_or(c, SC_S2, SC_S0, true);
++    if (q) {
++        x_vpunpcklqdq(c, xd, acc, SC_S1);
++    } else {
++        x_vmov_xx(c, xd, SC_S1);
++    }
++    sc_put(c, rd, xd, q);
++}
++
++
+ static uint64_t narrow_shift_elem(int op, int esz, int imm, int64_t sn, uint64_t un, bool *qc)
+ {
+     int w = 8 << esz;
+@@ -4135,6 +4214,10 @@ static bool simd_shift_imm(MaclCtx *c, int id)
+                         inline_shrn(c, op == VNO_RSHRN, esz, imm, q, rd, rn);
+                         return true;
+                     }
++                    if (esz <= 1) {
++                        inline_qshrn(c, op, esz, imm, q, rd, rn);
++                        return true;
++                    }
+                     gv2p_env(c, (void *)macl_h_narrow_shift, rd, rn, q, op | (esz << 4) | (imm << 8) | (q << 16), 0);
+                     return true;
+                 }
+-- 
+2.56.1
+

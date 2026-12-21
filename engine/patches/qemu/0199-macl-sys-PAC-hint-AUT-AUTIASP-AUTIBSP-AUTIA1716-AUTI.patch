@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:26:30 +0000
+Subject: [PATCH 199/225] macl/sys: PAC hint AUT* (AUTIASP, AUTIBSP, AUTIA1716,
+ AUTIAZ...) without env sync
+
+emit_aut did macl_sync (every dirty guest register and NZCV to env) and a
+5-insn check before the identity test.  Use macl_pac_aut: 4 host insns on
+the identity path (rorx; add; test; je), env synced only on the helper
+path (FPAC/corruption unchanged).  Linux guest autiasp: 14 executed host
+insns -> 4.  Ownership of emit_aut handed over by the engine track (dispatch3 archived).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 32 ++------------------------------
+ 1 file changed, 2 insertions(+), 30 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 71e197a..46918d7 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -90,39 +90,11 @@ static void call_env_i32(MaclCtx *c, const void *fn, int nargs, uint32_t imm)
+ 
+ /*
+  * AUT* on guest gd with modifier guest mod (31 = SP) or -1 (zero), as gen_pauth_auth under
+- * pauth_fast().  The helper may raise FPAC, so env is synced on both paths before the check.
++ * pauth_fast(): macl_pac_aut checks inline and syncs env only on the helper path (FPAC).
+  */
+ static void emit_aut(MaclCtx *c, int gd, int mod, const void *fn)
+ {
+-    int h, slow, done;
+-
+-    macl_flags_clobber(c);
+-    h = macl_rx(c, gd);
+-    if (mod >= 0) {
+-        macl_rx(c, mod);
+-    }
+-    macl_sync(c);
+-    x_mov_rr(c, 1, HR_RAX, h);
+-    x_shift_ri(c, XS_SHL, 1, HR_RAX, 8);
+-    x_shift_ri(c, XS_SAR, 1, HR_RAX, 55);
+-    x_alu_ri(c, XA_ADD, 1, HR_RAX, 1);
+-    x_alu_ri(c, XA_CMP, 1, HR_RAX, 1);
+-    slow = x_jcc(c, XC_A);
+-    done = x_jmp(c);
+-    x_patch_here(c, slow);
+-    macl_slow_begin(c);
+-    x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-    macl_arg_gpr(c, HR_RSI, gd);
+-    if (mod < 0) {
+-        x_mov_ri(c, HR_RDX, 0);
+-    } else {
+-        macl_arg_gpr(c, HR_RDX, mod);
+-    }
+-    x_call_abs(c, fn);
+-    macl_slow_end(c, -1);
+-    x_mov_rr(c, 1, h, HR_RAX);
+-    x_patch_here(c, done);
+-    macl_rwx(c, gd);
++    macl_pac_aut(c, macl_rwx(c, gd), gd, mod, fn);
+ }
+ 
+ static bool tr_pac_hint(MaclCtx *c, int gd, int mod, bool aut, bool keyb)
+-- 
+2.56.1
+

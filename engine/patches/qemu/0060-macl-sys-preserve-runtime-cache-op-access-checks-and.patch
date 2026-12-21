@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:03:11 +0000
+Subject: [PATCH 060/225] macl sys: preserve runtime cache-op access checks and
+ FGT traps on inline sysreg paths
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 36 +++++++++++++++++++++++++++--------
+ 1 file changed, 28 insertions(+), 8 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 259d0b7..8b98f0c 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -546,6 +546,19 @@ static bool sysreg_undef(MaclCtx *c, bool isread, int op0, int op1, int op2,
+     return true;
+ }
+ 
++/* runtime accessfn / fine-grained-trap check for a sysreg: access_check_cp_reg(env, key, syn, isread) */
++static void emit_cp_access_check(MaclCtx *c, uint32_t key, uint32_t syn, bool isread)
++{
++    macl_slow_begin(c);
++    set_pc(c, c->pc);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_mov_ri(c, HR_RSI, key);
++    x_mov_ri(c, HR_RDX, syn);
++    x_mov_ri(c, HR_RCX, isread ? 1 : 0);
++    x_call_abs(c, HELPER(access_check_cp_reg));
++    macl_slow_end(c, -1);
++}
++
+ /* the MRS/MSR/SYS/SYSL family: instruction word has 1101 0101 00 in bits 31:22 */
+ static bool tr_sysreg(MaclCtx *c)
+ {
+@@ -617,6 +630,9 @@ static bool tr_sysreg(MaclCtx *c)
+     case 0:
+         break;
+     case ARM_CP_NOP:
++        if (need_helper) {
++            emit_cp_access_check(c, key, syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread), isread);
++        }
+         return true;
+     case ARM_CP_NZCV:
+         tr_nzcv(c, isread, rt);
+@@ -641,11 +657,7 @@ static bool tr_sysreg(MaclCtx *c)
+         macl_slow_begin(c);
+         set_pc(c, c->pc);
+         if (need_helper) {
+-            x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-            x_mov_ri(c, HR_RSI, key);
+-            x_mov_ri(c, HR_RDX, syn);
+-            x_mov_ri(c, HR_RCX, isread ? 1 : 0);
+-            x_call_abs(c, HELPER(access_check_cp_reg));
++            emit_cp_access_check(c, key, syn, isread);
+         }
+         if (rt == 31) {
+             x_mov_ri(c, HR_RSI, 0);
+@@ -687,7 +699,15 @@ static bool tr_sysreg(MaclCtx *c)
+         x_patch_here(c, slow);
+         st1 = c->st;
+         c->st = st0;
+-        emit_exception(c, 0, EXCP_UDEF, syn_uncategorized(), -1);
++        /*
++         * CP_ACCESS_UNDEFINED in access_check_cp_reg: a FEAT_IDST read of an ID-space
++         * register reports EC_SYSTEMREGISTERTRAP, everything else is uncategorized.
++         */
++        emit_exception(c, 0, EXCP_UDEF,
++                       (dc_isar_feature(aa64_idst, &c->dc) && isread &&
++                        arm_cpreg_in_idspace(ri))
++                       ? syn_aa64_sysregtrap(op0, op1, op2, crn, crm, rt, isread)
++                       : syn_uncategorized(), -1);
+         c->st = st1;
+         if (isread) {
+             /* the exception path does not return; the fast path rejoins after it */
+@@ -696,7 +716,7 @@ static bool tr_sysreg(MaclCtx *c)
+         }
+         return true;
+     }
+-    if (op0 == 3 && crn == 13 && crm == 0 && op1 == 3 && (op2 == 2 || op2 == 3)) {
++    if (op0 == 3 && crn == 13 && crm == 0 && op1 == 3 && (op2 == 2 || op2 == 3) && !need_helper) {
+         /* TPIDR_EL0, TPIDRRO_EL0: plain field (access already checked) */
+         int32_t off = (int32_t)(op2 == 2 ? offsetof(CPUARMState, cp15.tpidr_el[0])
+                                          : offsetof(CPUARMState, cp15.tpidrro_el[0]));
+@@ -708,7 +728,7 @@ static bool tr_sysreg(MaclCtx *c)
+         exit_to_loop(c, c->pc + 4);
+         return true;
+     }
+-    if (op0 == 3 && crn == 13 && crm == 0 && op1 == 0 && op2 == 4) {
++    if (op0 == 3 && crn == 13 && crm == 0 && op1 == 0 && op2 == 4 && !need_helper) {
+         /* TPIDR_EL1 */
+         if (isread) {
+             emit_field_read(c, rt, (int32_t)offsetof(CPUARMState, cp15.tpidr_el[1]));
+-- 
+2.56.1
+

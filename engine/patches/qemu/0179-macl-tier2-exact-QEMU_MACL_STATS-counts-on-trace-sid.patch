@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:52:49 +0000
+Subject: [PATCH 179/225] macl tier2: exact QEMU_MACL_STATS counts on trace
+ side exits
+
+The trace entry prepays the whole trace length and each back-edge prepays the next
+iteration, so an exit at index i returns the unexecuted tail n - (i + 1) and the
+exit-request stub returns the prepaid n.  Deferred stubs get the correction at close;
+inline side exits and an inline exit-request path record a disp32 patched at close.
+The update is flag-neutral (RCX only) because lazy NZCV can still be live at an exit.
+User t1 30: T2 counter 264.9M -> 180.61M (T1 180.61M).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-trace.c | 62 +++++++++++++++++++++++++++++++-
+ 1 file changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/macl-trace.c b/target/arm/tcg/macl/macl-trace.c
+index 019de0c..97d2a43 100644
+--- a/target/arm/tcg/macl/macl-trace.c
++++ b/target/arm/tcg/macl/macl-trace.c
+@@ -34,6 +34,7 @@
+ 
+ typedef struct TrStub {
+     int patch;          /* label handle (jmp or jcc rel32) patched to the stub start */
++    int idx;            /* trace index of the branch (QEMU_MACL_STATS tail correction) */
+     uint64_t dest;      /* guest pc for exit stubs */
+     MaclRegState st;    /* compile-time cache state at the branch/back-edge */
+     bool fl_live;       /* fl_live_after for the tier-1 exit */
+@@ -52,6 +53,7 @@ typedef struct MaclTrace {
+     bool body_ready;    /* internal loop head label exists */
+     bool tfs_ready;     /* TFS prologue emitted at insn 0 */
+     bool declined;      /* the last instruction rolled back */
++    int len;            /* final trace length, set at close */
+     uint8_t side_pending;
+     int head;           /* x_here handle of the tier-1 hot entry */
+     int body_head;      /* x_here handle of the internal loop head */
+@@ -71,9 +73,13 @@ typedef struct MaclTrace {
+     TrStub stubs[TRACE_MAX_STUBS];
+     int nstubs;
+ 
++    /* QEMU_MACL_STATS: inline exits whose count correction depends on the final length */
++    struct { int off, idx; } sfix[TRACE_MAX_STUBS];
++    int nsfix;
++
+     /* snapshot for instruction rollback (a declined tr_insn) */
+     struct {
+-        int nstubs, nruns;
++        int nstubs, nruns, nsfix;
+         bool have_next, back_edge, body_ready, tfs_ready;
+         uint8_t side_pending, tfs_n;
+         uint32_t tfs_gmask;
+@@ -348,6 +354,7 @@ void macl_trace_insn_begin(MaclCtx *c)
+         return;
+     }
+     tr.save.nstubs = tr.nstubs;
++    tr.save.nsfix = tr.nsfix;
+     tr.save.nruns = tr.nruns;
+     tr.save.have_next = tr.have_next;
+     tr.save.back_edge = tr.back_edge;
+@@ -388,6 +395,7 @@ void macl_trace_rollback(MaclCtx *c)
+         return;
+     }
+     tr.nstubs = tr.save.nstubs;
++    tr.nsfix = tr.save.nsfix;
+     tr.nruns = tr.save.nruns;
+     tr.have_next = tr.save.have_next;
+     tr.back_edge = tr.save.back_edge;
+@@ -420,6 +428,33 @@ bool macl_trace_next(MaclCtx *c, uint64_t *next)
+     return true;
+ }
+ 
++/*
++ * QEMU_MACL_STATS accounting inside a trace: the tier-1 entry charges the whole trace length n
++ * and every back-edge at index b charges b + 1 (the finished iteration's correction plus the
++ * next iteration's n), so each iteration is prepaid in full.  An exit at index i therefore
++ * returns the unexecuted tail n - (i + 1), and the exit-request stub after a back-edge returns
++ * the whole prepaid n.  Lazy NZCV may still live in host EFLAGS at an exit, so the update is
++ * flag-neutral (RCX only, like flags_materialize).  Returns the offset of the lea's disp32.
++ */
++static int stats_adjust(MaclCtx *c, int32_t delta)
++{
++    int32_t off = (int32_t)offsetof(CPUARMState, macl_insns);
++    int at;
++
++    x_ld(c, 1, HR_RCX, HR_ENV, off);
++    x_lea(c, 1, HR_RCX, HR_RCX, 0x7fffffff);
++    at = c->p - c->buf - 4;
++    x_st(c, 1, HR_RCX, HR_ENV, off);
++    x_patch_imm32(c, at, delta);
++    return at;
++}
++
++/* final trace length at close: the last instruction counts unless it was rolled back */
++static int trace_len(MaclCtx *c)
++{
++    return c->idx + (tr.declined ? 0 : 1);
++}
++
+ static void emit_irq_exit(MaclCtx *c)
+ {
+     /*
+@@ -431,6 +466,16 @@ static void emit_irq_exit(MaclCtx *c)
+     uint64_t pc = tr.start;
+ 
+     c->fl_live_after = true;
++    if (macl_stats_on) {
++        int at = stats_adjust(c, 0);
++
++        if (tr.closed || tr.emitting_stub) {
++            x_patch_imm32(c, at, -tr.len);
++        } else if (tr.nsfix < TRACE_MAX_STUBS) {
++            tr.sfix[tr.nsfix].off = at;
++            tr.sfix[tr.nsfix++].idx = -1;
++        }
++    }
+     macl_sync(c);
+     if ((int64_t)pc == (int32_t)pc) {
+         x_st_i(c, 1, HR_ENV, MOFF_PC, pc);
+@@ -460,6 +505,12 @@ void macl_trace_close(MaclCtx *c)
+          * (mirroring macl-core.c's `if (!c->ended)`) so the deferred side-exit stubs sit
+          * after a terminating exit and are reachable only through their jmp labels.
+          */
++        tr.len = trace_len(c);
++        for (int i = 0; i < tr.nsfix; i++) {
++            int idx = tr.sfix[i].idx;
++
++            x_patch_imm32(c, tr.sfix[i].off, idx < 0 ? -tr.len : -(tr.len - (idx + 1)));
++        }
+         if (!c->ended) {
+             uint64_t dest = tr.declined ? tr.insn_pc : tr.insn_pc + 4;
+ 
+@@ -478,6 +529,9 @@ void macl_trace_close(MaclCtx *c)
+             c->fl_live_after = st->fl_live;
+             c->pinned = 0;
+             if (st->kind == STUB_EXIT) {
++                if (macl_stats_on && tr.len > st->idx + 1) {
++                    stats_adjust(c, -(tr.len - (st->idx + 1)));
++                }
+                 macl_exit_goto_tb(c, st->dest);
+             } else if (st->kind == STUB_IRQ) {
+                 emit_irq_exit(c);
+@@ -658,6 +712,7 @@ bool macl_trace_exit_goto(MaclCtx *c, uint64_t dest)
+             TrStub *st = &tr.stubs[tr.nstubs++];
+ 
+             st->patch = x_jmp(c);
++            st->idx = c->idx;
+             st->kind = STUB_EXIT;
+             st->dest = dest;
+             st->st = c->st;
+@@ -665,6 +720,11 @@ bool macl_trace_exit_goto(MaclCtx *c, uint64_t dest)
+             c->ended = true;
+             return true;
+         }
++        /* inline side exit: the tier-1 exit follows on this direction only */
++        if (macl_stats_on && tr.nsfix < TRACE_MAX_STUBS) {
++            tr.sfix[tr.nsfix].off = stats_adjust(c, 0);
++            tr.sfix[tr.nsfix++].idx = c->idx;
++        }
+         return false;
+     }
+     if (!side && can_continue(c, dest)) {
+-- 
+2.56.1
+

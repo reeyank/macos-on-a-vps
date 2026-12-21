@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:32:38 +0000
+Subject: [PATCH 140/225] macl simd: zero the upper half of q=0 results with
+ one vmovq instead of vpxor + vpunpcklqdq
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index feede61..617f777 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -2131,8 +2131,7 @@ static void sc_clear_tail(MaclCtx *c, int g)
+ static void sc_put(MaclCtx *c, int g, int xd, bool q)
+ {
+     if (!q) {
+-        x_vpxor(c, SC_S1, SC_S1, SC_S1);
+-        x_vpunpcklqdq(c, xd, xd, SC_S1);
++        x_vex_rr(c, 2, 1, 0, 0, 0x7e, xd, 0, xd);                 /* vmovq: zero bits 64..127 */
+     }
+     x_vst(c, xd, HR_ENV, MOFF_V(g));
+     if (!(sc.tail_zero & (1u << g))) {
+-- 
+2.56.1
+

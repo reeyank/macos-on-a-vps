@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:32:52 +0000
+Subject: [PATCH 137/225] macl simd-fp: inline vector FRECPE/FRSQRTE .4s/.2s
+ (Arm estimate algorithms, bit-exact)
+
+FRECPE: est = (floor(2^19/a) + 1) >> 1 through one vdivps (the quotient of an odd
+a <= 1023 is never within an ulp of an integer).  FRSQRTE: ceil(sqrt(2^28/a)) in
+double per lane pair.  Normal inputs only (FRSQRTE: positive); everything else,
+and FPCR.AH (RPRES), takes the helper.  Checked against TCG on ~1M inputs
+covering every exponent and 9-bit mantissa prefix, both signs.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 111 +++++++++++++++++++++++++++++-
+ 1 file changed, 108 insertions(+), 3 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index cb11b32..5c823a4 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -1244,7 +1244,7 @@ static bool trans_FCVTXN_s(DisasContext *s, arg_rr_e *a)
+ 
+ enum {
+     VU_FRINT, VU_FRINTX, VU_FRINTA, VU_FCVTS, VU_FCVTU, VU_FCVTAS, VU_FCVTAU, VU_SCVTF, VU_UCVTF,
+-    VU_FSQRT,
++    VU_FSQRT, VU_FRECPE, VU_FRSQRTE,
+ };
+ 
+ static void emit_vun_fast(MaclCtx *c, int op, int imm, int esz, bool q, int rd, int rn,
+@@ -1431,11 +1431,22 @@ TRANS(FCMLE0_v, do_vcmp, a, NULL, 13, false, true, f_fcle0)
+ 
+ FN3(f_frecpe, gvec_frecpe_h, gvec_frecpe_s, gvec_frecpe_d)
+ FN3(f_frecpe_rpres, gvec_frecpe_h, gvec_frecpe_rpres_s, gvec_frecpe_d)
+-TRANS(FRECPE_v, do_gvec_op2_ah_fpst, a->esz, a->q, a->rd, a->rn, 0,
++static bool do_frecpe_v(DisasContext *s, arg_qrr_e *a, bool sqrt, MFn * const fns[3])
++{
++    if (a->esz == MO_32 && !s->fpcr_ah) {
++        if (fp_access_check(s)) {
++            emit_vun_fast(mc(s), sqrt ? VU_FRSQRTE : VU_FRECPE, 0, a->esz, a->q, a->rd, a->rn,
++                          NULL, 0, NULL, fns[MO_32 - 1], 0);
++        }
++        return true;
++    }
++    return do_gvec_op2_ah_fpst(s, a->esz, a->q, a->rd, a->rn, 0, fns);
++}
++TRANS(FRECPE_v, do_frecpe_v, a, false,
+       s->fpcr_ah && dc_isar_feature(aa64_rpres, s) ? f_frecpe_rpres : f_frecpe)
+ FN3(f_frsqrte, gvec_frsqrte_h, gvec_frsqrte_s, gvec_frsqrte_d)
+ FN3(f_frsqrte_rpres, gvec_frsqrte_h, gvec_frsqrte_rpres_s, gvec_frsqrte_d)
+-TRANS(FRSQRTE_v, do_gvec_op2_ah_fpst, a->esz, a->q, a->rd, a->rn, 0,
++TRANS(FRSQRTE_v, do_frecpe_v, a, true,
+       s->fpcr_ah && dc_isar_feature(aa64_rpres, s) ? f_frsqrte_rpres : f_frsqrte)
+ 
+ static bool trans_FCVTL_v(DisasContext *s, arg_qrr_e *a)
+@@ -2230,6 +2241,18 @@ static const uint32_t vk[] QEMU_ALIGNED(16) = {
+     K2(0x4008000000000000ull),              /* 416 3.0 */
+     K4(0x3f000000u),                        /* 432 0.5f */
+     K2(0x3fe0000000000000ull),              /* 448 0.5 */
++    K4(0xffu),                              /* 464 */
++    K4(513u),                               /* 480 */
++    K4(0x49000000u),                        /* 496 2^19 (float) */
++    K4(253u),                               /* 512 */
++    K4(1u),                                 /* 528 */
++    K4(251u),                               /* 544 */
++    K4(0x00800000u),                        /* 560 */
++    K4(0x7effffffu),                        /* 576 */
++    K4(0xfeu),                              /* 592 */
++    K4(257u),                               /* 608 */
++    K2(0x41b0000000000000ull),              /* 624 2^28 (double) */
++    K4(380u),                               /* 640 */
+ #undef K4
+ #undef K2
+ };
+@@ -2239,6 +2262,8 @@ enum {
+     VK_2P31 = 176, VK_U31MAX = 192, VK_LO16 = 208, VK_65536 = 224, VK_HABS = 240, VK_HINF = 256,
+     VK_HWLO = 272, VK_HWSPAN = 288, VK_DSHI = 304, VK_DSLO = 320, VK_MINN_S = 336, VK_MINN_D = 352,
+     VK_TWO_S = 368, VK_TWO_D = 384, VK_THREE_S = 400, VK_THREE_D = 416, VK_HALF_S = 432, VK_HALF_D = 448,
++    VK_FF = 464, VK_513 = 480, VK_2P19F = 496, VK_253 = 512, VK_ONEI = 528, VK_251 = 544, VK_MINNORM = 560,
++    VK_7EFF = 576, VK_FE = 592, VK_257 = 608, VK_2P28D = 624, VK_380 = 640,
+ };
+ 
+ static void vk_base(MaclCtx *c)
+@@ -2585,6 +2610,86 @@ static void emit_vun_fast(MaclCtx *c, int op, int imm, int esz, bool q, int rd,
+     switch (op) {
+     case -1:
+         break;
++    case VU_FRECPE:
++        /*
++         * Arm RecipEstimate for normal inputs with exponent 1..252 (no flags, normal result):
++         * est = (floor(2^19 / (2 * (256 + frac<22:15>) + 1)) + 1) >> 1; the float quotient
++         * cannot round across an integer (a odd: fraction >= 1/1023 > ulp).
++         */
++        x_vshi(c, 0, 2, S1, xn, 23);
++        x_v3k(c, 1, 1, 0xdb, S1, S1, VK_FF);                /* e */
++        x_v3k(c, 1, 1, 0xfa, S1, S1, VK_ONEI);              /* e - 1 <= 251 */
++        x_v3k(c, 1, 2, 0x3b, S2, S1, VK_251);
++        x_v3(c, 1, 1, 0x76, S1, S1, S2);
++        x_vmsk(c, 0, HR_RAX, S1);
++        x_alu_ri(c, XA_XOR, 0, HR_RAX, 15);
++        x_test_ri(c, 0, HR_RAX, lm);
++        j[nj++] = x_jcc(c, XC_NE);
++        x_vshi(c, 0, 2, S1, xn, 15);
++        x_v3k(c, 1, 1, 0xdb, S1, S1, VK_FF);
++        x_v3(c, 1, 1, 0xfe, S1, S1, S1);                    /* 2 * m */
++        x_v3k(c, 1, 1, 0xfe, S1, S1, VK_513);               /* a */
++        x_vex_rr(c, 0, 1, 0, 0, 0x5b, S1, 0, S1);
++        x_vex_rm(c, 0, 1, 0, 0, 0x28, S2, 0, HR_RDX, VK_2P19F);
++        x_v3(c, 0, 1, 0x5e, S2, S2, S1);                    /* 2^19 / a */
++        x_vex_rr(c, 2, 1, 0, 0, 0x5b, S2, 0, S2);           /* floor (positive) */
++        x_v3k(c, 1, 1, 0xfe, S2, S2, VK_ONEI);
++        x_vshi(c, 0, 2, S2, S2, 1);
++        x_v3k(c, 1, 1, 0xdb, S2, S2, VK_FF);
++        x_vshi(c, 0, 6, S2, S2, 15);
++        x_vshi(c, 0, 2, S1, xn, 23);
++        x_v3k(c, 1, 1, 0xdb, S1, S1, VK_FF);
++        x_vex_rm(c, 0, 1, 0, 0, 0x28, S0, 0, HR_RDX, VK_253);
++        x_v3(c, 1, 1, 0xfa, S0, S0, S1);                    /* 253 - e */
++        x_vshi(c, 0, 6, S0, S0, 23);
++        x_v3(c, 1, 1, 0xeb, S0, S0, S2);
++        x_v3k(c, 1, 1, 0xdb, S1, xn, VK_SIGN_S);
++        x_v3(c, 1, 1, 0xeb, S0, S0, S1);
++        break;
++    case VU_FRSQRTE:
++        /*
++         * Arm RecipSqrtEstimate for positive normal inputs (no flags): with k = frac<22:16>*2
++         * and c = 257 + k, a = c (odd exponent) or 2c (even); est = ceil(sqrt(2^28 / a)) >> 1
++         * (2^28/a is never a square and stays >= 2^-21 from one: double is exact enough);
++         * exponent (380 - e) >> 1.
++         */
++        x_v3k(c, 1, 1, 0xfa, S1, xn, VK_MINNORM);           /* x in [2^-126, max] */
++        x_v3k(c, 1, 2, 0x3b, S2, S1, VK_7EFF);
++        x_v3(c, 1, 1, 0x76, S1, S1, S2);
++        x_vmsk(c, 0, HR_RAX, S1);
++        x_alu_ri(c, XA_XOR, 0, HR_RAX, 15);
++        x_test_ri(c, 0, HR_RAX, lm);
++        j[nj++] = x_jcc(c, XC_NE);
++        x_vshi(c, 0, 2, S1, xn, 15);
++        x_v3k(c, 1, 1, 0xdb, S1, S1, VK_FE);
++        x_v3k(c, 1, 1, 0xfe, S1, S1, VK_257);               /* c */
++        x_vshi(c, 0, 2, S2, xn, 23);
++        x_v3k(c, 1, 1, 0xdb, S2, S2, VK_ONEI);
++        x_v3k(c, 1, 1, 0xef, S2, S2, VK_ONEI);              /* even exponent: 1 */
++        x_v3(c, 1, 2, 0x47, S1, S1, S2);                    /* vpsllvd: a */
++        x_vex_rm(c, 1, 1, 0, 0, 0x28, S0, 0, HR_RDX, VK_2P28D);
++        x_vex_rr(c, 2, 1, 0, 0, 0xe6, S2, 0, S1);           /* vcvtdq2pd lanes 0, 1 */
++        x_v3(c, 1, 1, 0x5e, S2, S0, S2);
++        x_v3(c, 1, 1, 0x51, S2, 0, S2);
++        x_vex_rr_imm8(c, 1, 3, 0, 0, 0x09, S2, 0, S2, 2 | 8);  /* ceil */
++        x_vex_rr(c, 1, 1, 0, 0, 0xe6, S2, 0, S2);           /* vcvttpd2dq */
++        x_vex_rr_imm8(c, 1, 1, 0, 0, 0x70, S1, 0, S1, 0xee);   /* lanes 2, 3 */
++        x_vex_rr(c, 2, 1, 0, 0, 0xe6, S1, 0, S1);
++        x_v3(c, 1, 1, 0x5e, S1, S0, S1);
++        x_v3(c, 1, 1, 0x51, S1, 0, S1);
++        x_vex_rr_imm8(c, 1, 3, 0, 0, 0x09, S1, 0, S1, 2 | 8);
++        x_vex_rr(c, 1, 1, 0, 0, 0xe6, S1, 0, S1);
++        x_v3(c, 1, 1, 0x6c, S2, S2, S1);                    /* b + 1 */
++        x_vshi(c, 0, 2, S2, S2, 1);
++        x_v3k(c, 1, 1, 0xdb, S2, S2, VK_FF);
++        x_vshi(c, 0, 6, S2, S2, 15);
++        x_vshi(c, 0, 2, S1, xn, 23);
++        x_vex_rm(c, 0, 1, 0, 0, 0x28, S0, 0, HR_RDX, VK_380);
++        x_v3(c, 1, 1, 0xfa, S0, S0, S1);
++        x_vshi(c, 0, 2, S0, S0, 1);
++        x_vshi(c, 0, 6, S0, S0, 23);
++        x_v3(c, 1, 1, 0xeb, S0, S0, S2);
++        break;
+     case VU_FSQRT:
+         /* positive window values (or +0): the root is in the window, only Inexact possible */
+         x_test_mem(c, 0, HR_ENV, fpst_ofs, 0x10);
+-- 
+2.56.1
+

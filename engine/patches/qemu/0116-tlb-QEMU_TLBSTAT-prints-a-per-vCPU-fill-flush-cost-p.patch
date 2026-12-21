@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 20:54:37 +0000
+Subject: [PATCH 116/225] tlb: QEMU_TLBSTAT prints a per-vCPU fill/flush cost
+ profile (tlbprof: misses, fills, walk/set cycles, flush cycles, leaf sizes,
+ resizes)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 117 ++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 116 insertions(+), 1 deletion(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index 9bacc4f..9dc12cb 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -140,6 +140,23 @@ static inline CPUTLBEntry *tlb_entry(CPUState *cpu, uintptr_t mmu_idx,
+     return &cpu_tlb_fast(cpu, mmu_idx)->table[tlb_index(cpu, mmu_idx, addr)];
+ }
+ 
++/*
++ * MACL tlb2: per-vCPU fill/flush cost profile, printed with QEMU_TLBSTAT.
++ * Each vCPU only writes its own slot; the stat thread reads racily.
++ */
++typedef struct TLBProf {
++    uint64_t fill, cyc_walk, cyc_set, miss, cyc_miss;
++    uint64_t pflush, cyc_pflush, rflush, cyc_rflush, rpages, cyc_bflush;
++    uint64_t aflush, cyc_aflush, bsw, cyc_bsw, grow, shrink, fast;
++    uint64_t lg[64];
++} QEMU_ALIGNED(64) TLBProf;
++static TLBProf tlbprof[256];
++bool tlbprof_on;
++#define TLBPROF(cpu) (&tlbprof[(cpu)->cpu_index & 255])
++static inline uint64_t tlbprof_t(void)
++{
++    return tlbprof_on ? cpu_get_host_ticks() : 0;
++}
+ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
+                              size_t max_entries)
+ {
+@@ -220,6 +237,9 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+ 
+     if (rate > 70) {
+         new_size = MIN(old_size << 1, 1 << CPU_TLB_DYN_MAX_BITS);
++        if (tlbprof_on && new_size != old_size) {
++            qatomic_inc(&tlbprof[255].grow);
++        }
+     } else if (rate < 30 && window_expired) {
+         size_t ceil = pow2ceil(desc->window_max_entries);
+         size_t expected_rate = desc->window_max_entries * 100 / ceil;
+@@ -238,6 +258,9 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
+             ceil *= 2;
+         }
+         new_size = MAX(ceil, 1 << CPU_TLB_DYN_MIN_BITS);
++        if (tlbprof_on && new_size < old_size) {
++            qatomic_inc(&tlbprof[255].shrink);
++        }
+     }
+ 
+     if (new_size == old_size) {
+@@ -285,6 +308,40 @@ uint64_t tlbstat_fill[16], tlbstat_fullflush[16], tlbstat_lpflush, tlbstat_range
+ extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+ extern uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_nosync, tlbstat_syncwait;
++static void tlbprof_print(int secs)
++{
++    static TLBProf prev;
++    TLBProf sum = {0}, d;
++    char buf[1024];
++    int n = 0;
++    for (int c = 0; c < 256; c++) {
++        uint64_t *src = (uint64_t *)&tlbprof[c], *dst = (uint64_t *)&sum;
++        for (size_t i = 0; i < sizeof(TLBProf) / 8; i++) {
++            dst[i] += src[i];
++        }
++    }
++    for (size_t i = 0; i < sizeof(TLBProf) / 8; i++) {
++        ((uint64_t *)&d)[i] = ((uint64_t *)&sum)[i] - ((uint64_t *)&prev)[i];
++    }
++    prev = sum;
++#define PER(c, k) ((k) ? (unsigned long)((c) / (k)) : 0ul)
++    n += snprintf(buf + n, sizeof(buf) - n,
++                  "tlbprof/%ds miss %lu (%lu cyc) fill %lu fast %lu walk %lu cyc set %lu cyc | pflush %lu (%lu cyc) rflush %lu pages %lu (%lu cyc) banks %lu cyc | asid %lu (%lu cyc) bsw %lu (%lu cyc) | grow %lu shrink %lu | lg",
++                  secs, (unsigned long)d.miss, PER(d.cyc_miss, d.miss), (unsigned long)d.fill, (unsigned long)d.fast,
++                  PER(d.cyc_walk, d.fill), PER(d.cyc_set, d.fill),
++                  (unsigned long)d.pflush, PER(d.cyc_pflush, d.pflush), (unsigned long)d.rflush, (unsigned long)d.rpages,
++                  PER(d.cyc_rflush, d.rflush), PER(d.cyc_bflush, d.pflush + d.rflush),
++                  (unsigned long)d.aflush, PER(d.cyc_aflush, d.aflush), (unsigned long)d.bsw, PER(d.cyc_bsw, d.bsw),
++                  (unsigned long)d.grow, (unsigned long)d.shrink);
++    for (int i = 0; i < 64; i++) {
++        if (d.lg[i]) {
++            n += snprintf(buf + n, sizeof(buf) - n, " %d:%lu", i, (unsigned long)d.lg[i]);
++        }
++    }
++    snprintf(buf + n, sizeof(buf) - n, "\n");
++    fputs(buf, stderr);
++}
++
+ static void *tlbstat_thread(void *arg)
+ {
+     int secs = (intptr_t)arg;
+@@ -314,6 +371,7 @@ static void *tlbstat_thread(void *arg)
+                       D(tlbstat_bskip, pbsk), D(tlbstat_bnotdirty, pbnd), D(tlbstat_asidflush, paf), D(tlbstat_ngdrop, png), D(tlbstat_gshare, pgs),
+                       D(tlbstat_nosync, pns), D(tlbstat_syncwait, psw));
+         fputs(buf, stderr);
++        tlbprof_print(secs);
+     }
+     return NULL;
+ }
+@@ -324,11 +382,13 @@ static void tlbstat_start(void)
+     if (!started && e && atoi(e) > 0) {
+         QemuThread t;
+         started = true;
++        tlbprof_on = true;
+         qemu_thread_create(&t, "tlbstat", tlbstat_thread, (void *)(intptr_t)atoi(e), QEMU_THREAD_DETACHED);
+     }
+ }
+ #define TLBSTAT(x) qatomic_inc(&(x))
+ 
++
+ /*
+  * MACL engine: QEMU_MACL=1 turns on the whole TLB architecture by default
+  * (granule-aware flushes, growth, sibling prefill, ASID banks).  The
+@@ -558,6 +618,7 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+     TLBBanks *B = tlb_banks(cpu);
+     TLBBank *c, *nb = NULL;
+     int64_t now = get_clock_realtime();
++    uint64_t t0 = tlbprof_t();
+ 
+     assert_cpu_is_self(cpu);
+     if (!B) {
+@@ -669,6 +730,10 @@ void tlb_bank_switch(CPUState *cpu, int asid)
+     }
+     cpu->neg.tlb.c.dirty |= BANK_MASK;
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++    if (tlbprof_on) {
++        TLBPROF(cpu)->bsw++;
++        TLBPROF(cpu)->cyc_bsw += tlbprof_t() - t0;
++    }
+ }
+ 
+ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
+@@ -1105,6 +1170,7 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+     tlb_debug("page addr: %016" VADDR_PRIx " mmu_map:0x%x\n", addr, idxmap);
+ 
+     int sb = 0;
++    uint64_t t0 = tlbprof_t(), t1;
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         if ((idxmap >> mmu_idx) & 1) {
+@@ -1112,8 +1178,14 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+             tlb_flush_page_locked(cpu, mmu_idx, addr);
+         }
+     }
++    t1 = tlbprof_t();
+     tlb_banks_flush_range_locked(cpu, idxmap, addr, TARGET_PAGE_SIZE, 64, -1);
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++    if (tlbprof_on) {
++        TLBProf *tp = TLBPROF(cpu);
++        tp->cyc_bflush += tlbprof_t() - t1;
++        tp->pflush++;
++    }
+ 
+     /*
+      * Discard jump cache entries for any tb which might potentially
+@@ -1128,6 +1200,9 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
+         tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
+         tb_jmp_cache_clear_page(cpu, addr);
+     }
++    if (tlbprof_on) {
++        TLBPROF(cpu)->cyc_pflush += tlbprof_t() - t0;
++    }
+ }
+ 
+ /**
+@@ -1303,6 +1378,7 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+               d.addr, d.bits, d.len, d.idxmap);
+ 
+     int sb = 0;
++    uint64_t t0 = tlbprof_t(), t1;
+     qemu_spin_lock(&cpu->neg.tlb.c.lock);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         if ((d.idxmap >> mmu_idx) & 1) {
+@@ -1310,8 +1386,15 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+             tlb_flush_range_locked(cpu, mmu_idx, d.addr, d.len, d.bits);
+         }
+     }
++    t1 = tlbprof_t();
+     tlb_banks_flush_range_locked(cpu, d.idxmap, d.addr, d.len, d.bits, d.asid);
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++    if (tlbprof_on) {
++        TLBProf *tp = TLBPROF(cpu);
++        tp->cyc_bflush += tlbprof_t() - t1;
++        tp->rflush++;
++        tp->rpages += d.len >> TARGET_PAGE_BITS;
++    }
+     if (sb > TARGET_PAGE_BITS) {
+         vaddr end = d.addr + d.len;
+         d.addr &= -((vaddr)1 << sb);
+@@ -1325,6 +1408,9 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+      */
+     if (d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
+         tcg_flush_jmp_cache(cpu);
++        if (tlbprof_on) {
++            TLBPROF(cpu)->cyc_rflush += tlbprof_t() - t0;
++        }
+         return;
+     }
+ 
+@@ -1337,6 +1423,9 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+         tb_jmp_cache_clear_page(cpu, d.addr);
+         d.addr += TARGET_PAGE_SIZE;
+     }
++    if (tlbprof_on) {
++        TLBPROF(cpu)->cyc_rflush += tlbprof_t() - t0;
++    }
+ }
+ 
+ static void tlb_flush_range_by_mmuidx_async_1(CPUState *cpu,
+@@ -1498,6 +1587,7 @@ static void tlb_flush_asid_async_0(CPUState *cpu, MMUIdxMap idxmap, int asid)
+     TLBBanks *B;
+     bool cur_match = true;
+     int r = 0;
++    uint64_t t0 = tlbprof_t();
+ 
+     assert_cpu_is_self(cpu);
+     TLBSTAT(tlbstat_asidflush);
+@@ -1526,6 +1616,10 @@ static void tlb_flush_asid_async_0(CPUState *cpu, MMUIdxMap idxmap, int asid)
+     if (r) {
+         tlb_jmp_cache_clear_live(cpu, !(r & 2));
+     }
++    if (tlbprof_on) {
++        TLBPROF(cpu)->aflush++;
++        TLBPROF(cpu)->cyc_aflush += tlbprof_t() - t0;
++    }
+ }
+ 
+ static void tlb_flush_asid_async_1(CPUState *cpu, run_on_cpu_data data)
+@@ -2066,9 +2160,18 @@ static bool tlb_fill_align(CPUState *cpu, vaddr addr, MMUAccessType type,
+     CPUTLBEntryFull full;
+ 
+     if (ops->tlb_fill_align) {
++        uint64_t t0 = tlbprof_t();
+         if (ops->tlb_fill_align(cpu, &full, addr, type, mmu_idx,
+                                 memop, size, probe, ra)) {
++            uint64_t t1 = tlbprof_t();
+             tlb_set_page_full(cpu, mmu_idx, addr, &full);
++            if (tlbprof_on) {
++                TLBProf *tp = TLBPROF(cpu);
++                tp->fill++;
++                tp->cyc_walk += t1 - t0;
++                tp->cyc_set += tlbprof_t() - t1;
++                tp->lg[full.lg_page_size & 63]++;
++            }
+             return true;
+         }
+     } else {
+@@ -2170,8 +2273,13 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+                            MMUAccessType access_type, vaddr page)
+ {
+     size_t vidx;
++    uint64_t t0 = tlbprof_t();
++    bool r;
+ 
+     assert_cpu_is_self(cpu);
++    if (tlbprof_on) {
++        TLBPROF(cpu)->miss++;
++    }
+     for (vidx = 0; vidx < CPU_VTLB_SIZE; ++vidx) {
+         CPUTLBEntry *vtlb = &cpu->neg.tlb.d[mmu_idx].vtable[vidx];
+         uint64_t cmp = tlb_read_idx(vtlb, access_type);
+@@ -2191,10 +2299,17 @@ static bool victim_tlb_hit(CPUState *cpu, size_t mmu_idx, size_t index,
+             CPUTLBEntryFull *f2 = &cpu->neg.tlb.d[mmu_idx].vfulltlb[vidx];
+             CPUTLBEntryFull tmpf;
+             tmpf = *f1; *f1 = *f2; *f2 = tmpf;
++            if (tlbprof_on) {
++                TLBPROF(cpu)->cyc_miss += tlbprof_t() - t0;
++            }
+             return true;
+         }
+     }
+-    return tlb_bank_share_global(cpu, mmu_idx, access_type, page);
++    r = tlb_bank_share_global(cpu, mmu_idx, access_type, page);
++    if (tlbprof_on) {
++        TLBPROF(cpu)->cyc_miss += tlbprof_t() - t0;
++    }
++    return r;
+ }
+ 
+ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+-- 
+2.56.1
+

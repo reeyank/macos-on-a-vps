@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:38:59 +0000
+Subject: [PATCH 213/225] macl sys: answer value-only PSCI HVC calls in the
+ block (no exception exit, no BQL)
+
+vmapple puts QEMU's PSCI on the HVC conduit, and macOS issues millions of
+SMCCC 0xC1000000.. pointer-authentication key calls that QEMU answers
+NOT_SUPPORTED (4.9M null exits after HVC #0 in the bench track's 6a86 DSTATS run).
+HVC now calls arm_handle_psci_call in place for every function that only
+computes x0 (PSCI_VERSION/FEATURES/MIGRATE_INFO_TYPE and all unimplemented
+IDs) and keeps executing the block; CPU_ON/OFF/SUSPEND, SYSTEM_RESET/OFF and
+AFFINITY_INFO take the architectural exception path as before.
+QEMU_MACL_HVC_FAST=0 disables it.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-sys.c | 70 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 70 insertions(+)
+
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+index 46918d7..327ec61 100644
+--- a/target/arm/tcg/macl/a64-sys.c
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -13,6 +13,7 @@
+ #include "helper.h"
+ #include "helper-a64.h"
+ #include "cpregs.h"
++#include "kvm-consts.h"
+ #include "semihosting/semihost.h"
+ 
+ static bool pauth_fast(void)
+@@ -917,6 +918,55 @@ static void exit_nopc(MaclCtx *c)
+     c->ended = true;
+ }
+ 
++/*
++ * HVC with QEMU's PSCI on the HVC conduit (vmapple, virt): a call that only computes a return
++ * value is answered in place by arm_handle_psci_call - PSCI_VERSION, PSCI_FEATURES,
++ * MIGRATE_INFO_TYPE and every function QEMU does not implement, which answer NOT_SUPPORTED (macOS
++ * issues millions of SMCCC 0xC1000000.. pointer-authentication key calls) - so the block keeps
++ * running without an exception exit or the BQL.  Calls that change CPU power state, reset, or
++ * look at other CPUs (CPU_ON/OFF/SUSPEND, SYSTEM_RESET/OFF, AFFINITY_INFO) return 0 and take
++ * the architectural exception path, which handles them as before.  Disabled by
++ * QEMU_MACL_HVC_FAST=0.
++ */
++uint32_t macl_helper_hvc_psci_fast(CPUARMState *env);
++uint32_t macl_helper_hvc_psci_fast(CPUARMState *env)
++{
++    ARMCPU *cpu = env_archcpu(env);
++
++    if (!arm_is_psci_call(cpu, EXCP_HVC)) {
++        return 0;
++    }
++    switch (env->xregs[0]) {
++    case QEMU_PSCI_0_1_FN_CPU_ON:
++    case QEMU_PSCI_0_2_FN_CPU_ON:
++    case QEMU_PSCI_0_2_FN64_CPU_ON:
++    case QEMU_PSCI_0_1_FN_CPU_OFF:
++    case QEMU_PSCI_0_2_FN_CPU_OFF:
++    case QEMU_PSCI_0_1_FN_CPU_SUSPEND:
++    case QEMU_PSCI_0_2_FN_CPU_SUSPEND:
++    case QEMU_PSCI_0_2_FN64_CPU_SUSPEND:
++    case QEMU_PSCI_0_2_FN_SYSTEM_RESET:
++    case QEMU_PSCI_0_2_FN_SYSTEM_OFF:
++    case QEMU_PSCI_0_2_FN_AFFINITY_INFO:
++    case QEMU_PSCI_0_2_FN64_AFFINITY_INFO:
++        return 0;
++    default:
++        arm_handle_psci_call(cpu);
++        return 1;
++    }
++}
++
++static bool hvc_fast_on(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *e = getenv("QEMU_MACL_HVC_FAST");
++        on = !(e && *e == '0');
++    }
++    return on;
++}
++
+ /* SVC, HVC, SMC, BRK, HLT */
+ static bool tr_excgen(MaclCtx *c)
+ {
+@@ -940,6 +990,26 @@ static bool tr_excgen(MaclCtx *c)
+         set_pc(c, c->pc);
+         x_mov_rr(c, 1, HR_RDI, HR_ENV);
+         x_call_abs(c, HELPER(pre_hvc));
++#ifndef CONFIG_USER_ONLY
++        if (hvc_fast_on()) {
++            int done;
++
++            x_mov_rr(c, 1, HR_RDI, HR_ENV);
++            x_call_abs(c, macl_helper_hvc_psci_fast);
++            x_test_rr(c, 0, HR_RAX, HR_RAX);
++            done = x_jcc(c, XC_NE);
++            set_pc(c, c->pc + 4);
++            x_mov_rr(c, 1, HR_RDI, HR_ENV);
++            x_mov_ri(c, HR_RSI, EXCP_HVC);
++            x_mov_ri(c, HR_RDX, syn_aa64_hvc(imm));
++            x_mov_ri(c, HR_RCX, c->dc.current_el == 3 ? 3 : 2);
++            x_call_abs(c, HELPER(exception_with_syndrome_el));
++            x_patch_here(c, done);
++            macl_slow_end(c, -1);
++            x_ld(c, 1, macl_wx(c, 0), HR_ENV, MOFF_X(0));
++            return true;
++        }
++#endif
+         emit_exception(c, 4, EXCP_HVC, syn_aa64_hvc(imm), c->dc.current_el == 3 ? 3 : 2);
+         return true;
+     }
+-- 
+2.56.1
+

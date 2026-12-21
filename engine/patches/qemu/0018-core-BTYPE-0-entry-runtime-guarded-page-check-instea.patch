@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:18:31 +0000
+Subject: [PATCH 018/225] core: BTYPE != 0 entry: runtime guarded-page check
+ instead of decline; exits own the reset
+
+Replaces the lead's 2986b0b BTYPE handling (same goal):
+- a non-landing first insn no longer declines the TB: emit TCG's guarded_page_check call
+  (macl_dispatch_btype_entry), so non-BTI code reached by BLR stays on the tier;
+- BTYPE is cleared after insn 0 unless insn 0 set it (BR/BLR mark dc.btype = -1) or does not
+  return (SVC/BRK keep it for SPSR.BTYPE; 2986b0b cleared it before any MFE_END insn), and
+  every exit clears it first (macl_dispatch_btype_reset).  With 2986b0b plus a BR/BLR at insn 0
+  the after-insn store also overwrote the BTYPE the branch had just set.
+---
+ target/arm/tcg/macl/macl-core.c     | 24 ++++------------
+ target/arm/tcg/macl/macl-dispatch.c | 44 ++++++++++++++++++++++++++---
+ target/arm/tcg/macl/macl.h          |  3 ++
+ 3 files changed, 49 insertions(+), 22 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 221c467..4024ffd 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -462,6 +462,9 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+                  (int32_t)offsetof(CPUState, neg.icount_decr.u32) - (int32_t)sizeof(CPUState), 0);
+         exitreq = x_jcc(c, XC_L);
+     }
++    if (dc->btype != 0) {
++        macl_dispatch_btype_entry(c);
++    }
+     {
+         int stats_imm_off = macl_stats_on ? 10 + 3 : 0;   /* movabs(10) + REX,81,modrm */
+ 
+@@ -481,21 +484,6 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+             c->insn = ldl_le_p(c->code + n * 4);
+             c->pinned = 0;
+             c->fl_live_after = live_after[n];
+-            if (n == 0 && dc->btype != 0) {
+-                /*
+-                 * BTI: entered with PSTATE.BTYPE != 0.  A bad landing pad goes to TCG, which
+-                 * raises the exception.  Otherwise BTYPE is cleared once the first instruction
+-                 * is done: before it when it is a control transfer (those cannot fault and
+-                 * BR/BLR set their own BTYPE afterwards), after it otherwise.
+-                 */
+-                if (!macl_a64_btype_ok(c->insn, dc->bt, dc->btype)) {
+-                    macl_stats_decline(0);
+-                    return MACL_DECLINE;
+-                }
+-                if (macl_flags_effect(c->insn) & MFE_END) {
+-                    x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 0);
+-                }
+-            }
+             if (!tr_insn(c)) {
+                 c->st = save;
+                 c->p = p0;
+@@ -507,12 +495,12 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+                 }
+                 break;
+             }
++            if (n == 0 && c->dc.btype > 0 && !c->ended) {
++                macl_dispatch_btype_reset(c);
++            }
+             tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 0] = c->pc;
+             tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 1] = 0;
+             tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 2] = 0;
+-            if (n == 0 && dc->btype != 0 && !c->ended) {
+-                x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 0);
+-            }
+             tcg_ctx->gen_insn_end_off[n] = c->p - c->buf;
+             if (c->ended) {
+                 n++;
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 36eb50c..ba4c92f 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -4,10 +4,8 @@
+  */
+ #include "macl.h"
+ #include "exec/helper-proto-common.h"
+-
+-void macl_dispatch_init(void)
+-{
+-}
++#include "helper.h"
++#include "helper-a64.h"
+ 
+ static void set_pc(MaclCtx *c, uint64_t pc)
+ {
+@@ -19,6 +17,41 @@ static void set_pc(MaclCtx *c, uint64_t pc)
+     }
+ }
+ 
++void macl_dispatch_init(void)
++{
++}
++
++/* ------------------------------------------------------------ BTI (as TCG) */
++
++/*
++ * TB entered with PSTATE.BTYPE != 0 (TCG: aarch64_tr_translate_insn, first insn).  An insn that
++ * is not a valid landing pad raises a Branch Target exception if the page is guarded; whether it is
++ * can only be known at run time, so call the same helper TCG calls (declining would send
++ * every BLR target in non-BTI code to TCG).  BTYPE is cleared after insn 0 unless insn 0 sets
++ * it or does not return (SVC/BRK keep it for SPSR.BTYPE), as aarch64_tr_translate_insn does.
++ */
++void macl_dispatch_btype_entry(MaclCtx *c)
++{
++    uint32_t insn0 = ldl_le_p(c->code);
++
++    if (!macl_a64_btype_ok(insn0, c->dc.bt, c->dc.btype)) {
++        set_pc(c, c->pc_first);
++        macl_slow_begin(c);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_call_abs(c, HELPER(guarded_page_check));
++        macl_slow_end(c, -1);
++    }
++}
++
++/* After the first insn of a BTYPE != 0 TB, unless that insn set BTYPE itself (dc.btype = -1). */
++void macl_dispatch_btype_reset(MaclCtx *c)
++{
++    if (c->dc.btype > 0) {
++        x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 0);
++        c->dc.btype = 0;
++    }
++}
++
+ static void emit_lookup_and_jump(MaclCtx *c)
+ {
+     x_mov_rr(c, 1, HR_RDI, HR_ENV);
+@@ -30,6 +63,7 @@ void macl_exit_goto_tb(MaclCtx *c, uint64_t dest)
+ {
+     bool same_page;
+ 
++    macl_dispatch_btype_reset(c);
+     macl_sync(c);
+     set_pc(c, dest);
+ #ifdef CONFIG_USER_ONLY
+@@ -56,6 +90,7 @@ void macl_exit_goto_tb(MaclCtx *c, uint64_t dest)
+ 
+ void macl_exit_indirect(MaclCtx *c, int hr_pc)
+ {
++    macl_dispatch_btype_reset(c);
+     x_st(c, 1, hr_pc, HR_ENV, MOFF_PC);
+     macl_sync(c);
+     emit_lookup_and_jump(c);
+@@ -67,6 +102,7 @@ void macl_exit_cc(MaclCtx *c, int xcc, uint64_t taken, uint64_t not_taken)
+ {
+     int j;
+ 
++    macl_dispatch_btype_reset(c);     /* mov to memory: EFLAGS survive */
+     if (xcc == XC_ALWAYS) {
+         macl_exit_goto_tb(c, taken);
+         return;
+diff --git a/target/arm/tcg/macl/macl.h b/target/arm/tcg/macl/macl.h
+index b8bde61..ef33d43 100644
+--- a/target/arm/tcg/macl/macl.h
++++ b/target/arm/tcg/macl/macl.h
+@@ -136,6 +136,9 @@ bool macl_tr_pac(MaclCtx *c);     /* a64-pac.c: PACIA..XPACD (0xdac1xxxx) */
+ bool macl_tr_simd_ldst(MaclCtx *c);  /* a64-simd.c: LD1..ST4 structure forms */
+ bool macl_tr_simd_fp(MaclCtx *c); /* a64-simd-fp.c: tried when macl_tr_simd declines */
+ void macl_dispatch_init(void);    /* macl-dispatch.c */
++/* PSTATE.BTYPE != 0 at TB entry: BTI landing check before insn 0, BTYPE reset after it */
++void macl_dispatch_btype_entry(MaclCtx *c);
++void macl_dispatch_btype_reset(MaclCtx *c);
+ 
+ /* ---- macl-rt.c (seam: core) ---- */
+ extern bool macl_stats_on;
+-- 
+2.56.1
+

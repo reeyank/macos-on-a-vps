@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:58:23 +0000
+Subject: [PATCH 211/225] hle: per-entry signatures and
+ QEMU_MACL_HLE_SLIDE=auto
+
+A table entry may carry sig=<hex> (up to 32 bytes): the expected first bytes of the routine.
+Every hit checks it against the block's code, so other code at a listed address (another shared
+cache such as DriverKit's, a different OS build) is never replaced.  With
+QEMU_MACL_HLE_SLIDE=auto the table stays unslid and a block whose pc is congruent to an entry
+modulo the 16 KiB slide granule, at most 8 GiB above it, and matches its full signature teaches
+slide = pc - addr; up to 8 slides are kept (per-process-class shared regions).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-hle.c | 142 +++++++++++++++++++++++++++++++---
+ 1 file changed, 131 insertions(+), 11 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-hle.c b/target/arm/tcg/macl/a64-hle.c
+index 7ae3e7d..ef52bb6 100644
+--- a/target/arm/tcg/macl/a64-hle.c
++++ b/target/arm/tcg/macl/a64-hle.c
+@@ -56,9 +56,13 @@ static const HleImpl hle_impls[] = {
+ };
+ #undef HLE
+ 
++#define HLE_SIG_MAX 32
++
+ typedef struct HleEnt {
+     uint64_t addr;
+     const HleImpl *impl;
++    uint8_t siglen;                 /* 0: no signature, entry matched by address alone */
++    uint8_t sig[HLE_SIG_MAX];       /* expected first bytes of the routine at addr */
+ } HleEnt;
+ 
+ static HleEnt *hle_tab;
+@@ -83,6 +87,23 @@ void macl_hle_stats_dump(void)
+ 
+ static uint64_t hle_slide;
+ 
++/*
++ * QEMU_MACL_HLE_SLIDE=auto: table addresses stay unslid and the slide is learned at run time.
++ * A translated block whose start pc has the same offset modulo the 16 KiB slide granule as a
++ * table entry, lies at most 8 GiB above it, and whose first bytes equal that entry's signature
++ * (sig=<hex> in the table) adds slide = pc - addr.  Several slides are kept, since a shared
++ * region may be slid per process class (DriverKit, reslid regions).  With signatures present,
++ * every hit (auto or fixed slide) also checks them, so other code that happens to sit at a listed
++ * address (another shared cache, a different build) is never replaced.
++ */
++#define HLE_MAX_SLIDES 8
++#define HLE_SLIDE_GRANULE 0x4000ull
++#define HLE_SLIDE_MAX 0x200000000ull
++static bool hle_auto;
++static uint64_t hle_slides[HLE_MAX_SLIDES];
++static int hle_nslides;
++static GMutex hle_slide_lock;
++
+ static int hle_cmp(const void *a, const void *b)
+ {
+     const HleEnt *x = a, *y = b;
+@@ -103,7 +124,9 @@ static void hle_parse(void)
+     }
+     {
+         const char *sl = getenv("QEMU_MACL_HLE_SLIDE");
+-        if (sl && *sl) {
++        if (sl && !strcmp(sl, "auto")) {
++            hle_auto = true;
++        } else if (sl && *sl) {
+             hle_slide = strtoull(sl, NULL, 16);
+         }
+     }
+@@ -113,7 +136,7 @@ static void hle_parse(void)
+         return;
+     }
+     while (fgets(line, sizeof(line), f)) {
+-        char *p = line, *end, *name;
++        char *p = line, *end, *name, *rest, *sig, *hash;
+         uint64_t addr;
+         int i;
+ 
+@@ -135,6 +158,7 @@ static void hle_parse(void)
+         while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != '#') {
+             p++;
+         }
++        rest = (*p == 0 || *p == '#') ? (char *)"" : p + 1;
+         *p = 0;
+         if (!*name) {
+             continue;
+@@ -155,6 +179,19 @@ static void hle_parse(void)
+         }
+         hle_tab[hle_n].addr = addr + hle_slide;
+         hle_tab[hle_n].impl = &hle_impls[i];
++        hle_tab[hle_n].siglen = 0;
++        hash = strchr(rest, '#');
++        sig = strstr(rest, "sig=");
++        if (sig && (!hash || sig < hash)) {
++            int k = 0;
++
++            for (sig += 4; k < HLE_SIG_MAX && g_ascii_isxdigit(sig[0]) &&
++                 g_ascii_isxdigit(sig[1]); sig += 2) {
++                hle_tab[hle_n].sig[k++] = g_ascii_xdigit_value(sig[0]) << 4 |
++                                          g_ascii_xdigit_value(sig[1]);
++            }
++            hle_tab[hle_n].siglen = k;
++        }
+         hle_n++;
+     }
+     fclose(f);
+@@ -162,7 +199,15 @@ static void hle_parse(void)
+         qsort(hle_tab, hle_n, sizeof(*hle_tab), hle_cmp);
+     }
+     if (hle_n) {
+-        if (hle_slide) {
++        if (hle_auto) {
++            int nsig = 0;
++
++            for (int k = 0; k < hle_n; k++) {
++                nsig += hle_tab[k].siglen >= 16;
++            }
++            fprintf(stderr, "MACL HLE: %d routine addresses from %s (slide auto, %d signatures)\n",
++                    hle_n, path, nsig);
++        } else if (hle_slide) {
+             fprintf(stderr, "MACL HLE: %d routine addresses from %s (slide 0x%" PRIx64 ")\n",
+                     hle_n, path, hle_slide);
+         } else {
+@@ -171,20 +216,41 @@ static void hle_parse(void)
+     }
+ }
+ 
+-static const HleImpl *hle_lookup(uint64_t addr)
++/* bytes of the block's first page are host-addressable; 4 KiB is the smallest page */
++static bool hle_sig_ok(const HleEnt *e, const uint8_t *code, uint64_t pc, bool full)
+ {
+-    int lo, hi;
++    unsigned room = 0x1000 - (pc & 0xfff), n = e->siglen;
+ 
+-    if (!hle_parsed) {
+-        hle_parse();
++    if (!n) {
++        return !full;
+     }
+-    lo = 0;
+-    hi = hle_n - 1;
++    if (n > room) {
++        if (full) {
++            return false;
++        }
++        n = room;
++    }
++    return !memcmp(code, e->sig, n);
++}
++
++static const HleEnt *hle_find(uint64_t addr, const uint8_t *code, uint64_t pc)
++{
++    int lo = 0, hi = hle_n - 1;
++
+     while (lo <= hi) {
+         int mid = lo + ((hi - lo) >> 1);
+ 
+         if (hle_tab[mid].addr == addr) {
+-            return hle_tab[mid].impl;
++            /* duplicates are adjacent after the sort: take the first whose signature fits */
++            while (mid > 0 && hle_tab[mid - 1].addr == addr) {
++                mid--;
++            }
++            for (; mid < hle_n && hle_tab[mid].addr == addr; mid++) {
++                if (hle_sig_ok(&hle_tab[mid], code, pc, false)) {
++                    return &hle_tab[mid];
++                }
++            }
++            return NULL;
+         }
+         if (hle_tab[mid].addr < addr) {
+             lo = mid + 1;
+@@ -195,6 +261,60 @@ static const HleImpl *hle_lookup(uint64_t addr)
+     return NULL;
+ }
+ 
++static void hle_learn_slide(uint64_t sl, const HleEnt *e, uint64_t pc)
++{
++    g_mutex_lock(&hle_slide_lock);
++    for (int i = 0; i < hle_nslides; i++) {
++        if (hle_slides[i] == sl) {
++            g_mutex_unlock(&hle_slide_lock);
++            return;
++        }
++    }
++    if (hle_nslides < HLE_MAX_SLIDES) {
++        hle_slides[hle_nslides] = sl;
++        qatomic_store_release(&hle_nslides, hle_nslides + 1);
++        fprintf(stderr, "MACL HLE: slide 0x%" PRIx64 " learned from %s at pc 0x%" PRIx64 "\n",
++                sl, e->impl->name, pc);
++    }
++    g_mutex_unlock(&hle_slide_lock);
++}
++
++static const HleImpl *hle_lookup(uint64_t pc, const uint8_t *code)
++{
++    const HleEnt *e;
++    int n;
++
++    if (!hle_parsed) {
++        hle_parse();
++    }
++    if (!hle_n) {
++        return NULL;
++    }
++    if (!hle_auto) {
++        e = hle_find(pc, code, pc);
++        return e ? e->impl : NULL;
++    }
++    n = qatomic_load_acquire(&hle_nslides);
++    for (int i = 0; i < n; i++) {
++        e = hle_find(pc - hle_slides[i], code, pc);
++        if (e) {
++            return e->impl;
++        }
++    }
++    if (n == HLE_MAX_SLIDES) {
++        return NULL;
++    }
++    for (int i = 0; i < hle_n; i++) {
++        e = &hle_tab[i];
++        if (e->siglen >= 16 && pc >= e->addr && pc - e->addr < HLE_SLIDE_MAX &&
++            !((pc - e->addr) & (HLE_SLIDE_GRANULE - 1)) && hle_sig_ok(e, code, pc, true)) {
++            hle_learn_slide(pc - e->addr, e, pc);
++            return e->impl;
++        }
++    }
++    return NULL;
++}
++
+ /* ------------------------------------------------------------ accessors */
+ 
+ #ifdef CONFIG_USER_ONLY
+@@ -676,7 +796,7 @@ uint64_t macl_hle_dispatch(CPUARMState *env, const HleImpl *impl, uint32_t meta)
+ /* Emit the call-out TB body; called by tr_insn() at block start. */
+ bool macl_hle_try(MaclCtx *c)
+ {
+-    const HleImpl *impl = hle_lookup(c->pc_first);
++    const HleImpl *impl = hle_lookup(c->pc_first, c->code);
+     uint32_t meta = 0;
+ 
+     if (!impl) {
+-- 
+2.56.1
+

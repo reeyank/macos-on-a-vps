@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:45:25 +0000
+Subject: [PATCH 154/225] tlb: batched small-leaf RAM fill in one lock (16K/64K
+ leaf pages filled together, weak ptw symbols for other targets)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 212 ++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 171 insertions(+), 41 deletions(-)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index f0af3a2..4ca39ef 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -339,8 +339,8 @@ extern uint64_t tlbstat_bswitch, tlbstat_bhit, tlbstat_bstale, tlbstat_bskip,
+          tlbstat_bnotdirty;
+ extern uint64_t tlbstat_asidflush, tlbstat_ngdrop, tlbstat_gshare, tlbstat_nosync, tlbstat_syncwait;
+ /*
+- * Filled in by the arm page-table walker; zero for other targets (weak defaults so generic
+- * cputlb.c links into every softmmu target).
++ * Filled in by the arm page-table walker (strong definitions in target/arm/ptw.c); zero for
++ * other targets, so generic cputlb.c links into every softmmu target.
+  */
+ __attribute__((weak)) uint64_t ptw_fast_hits, ptw_fast_declines;
+ __attribute__((weak)) uint64_t ptw_dbg[64];
+@@ -2091,45 +2091,15 @@ static void tlb_grow_work(CPUState *cpu, run_on_cpu_data d)
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ }
+ 
+-void tlb_set_page_full(CPUState *cpu, int mmu_idx,
+-                       vaddr addr, CPUTLBEntryFull *full)
+-{
+-    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
+-    CPUTLBEntryFull orig;
+-    int lg = full->lg_page_size;
+-
+-    if (!tlb_fix()) {
+-        tlb_set_page_full_1(cpu, mmu_idx, addr, full);
+-        return;
+-    }
+-    orig = *full;
+-    tlb_set_page_full_1(cpu, mmu_idx, addr, full);
+-
+-    if (!desc->grow_pending) {
+-        size_t n = tlb_n_entries(cpu_tlb_fast(cpu, mmu_idx));
+-        if (n < (1u << TLBFIX_GROW_MAX_BITS) && desc->n_used_entries * 10 >= n * 7) {
+-            desc->grow_pending = true;
+-            async_run_on_cpu(cpu, tlb_grow_work, RUN_ON_CPU_HOST_INT(mmu_idx));
+-        }
+-    }
+-
+-    /* Prefill the other TARGET_PAGEs of a small (16K/64K) leaf into empty slots. */
+-    if (lg > TARGET_PAGE_BITS && lg <= TLBFIX_SMALL_MAX && (tlbfix & 2)) {
+-        vaddr leaf = (vaddr)1 << lg;
+-        vaddr vbase = addr & -leaf, me = addr & TARGET_PAGE_MASK;
+-        hwaddr pbase = orig.phys_addr & -(hwaddr)leaf;
+-        for (vaddr v = vbase; v < vbase + leaf; v += TARGET_PAGE_SIZE) {
+-            CPUTLBEntry *te = tlb_entry(cpu, mmu_idx, v);
+-            if (v == me || !tlb_entry_is_empty(te)) {
+-                continue;
+-            }
+-            CPUTLBEntryFull f = orig;
+-            f.phys_addr = pbase + (v - vbase);
+-            tlb_set_page_full_1(cpu, mmu_idx, v, &f);
+-        }
+-    }
+-}
+-
++/*
++ * Install every TARGET_PAGE of a small (16K/64K) leaf that is in the cached
++ * RAM section, in one pass and one lock hold: the requested page always, the
++ * leaf's other 4K pages into empty slots.  The old path ran the whole fill
++ * (section lookup, watchpoints, lock, victim scan) once per 4K page.  Returns
++ * false, touching nothing, when the leaf is not wholly inside the RAM section
++ * (non-RAM, ROMD, a boundary inside the leaf) or the fast path is off; the
++ * caller then runs the generic fill.
++ */
+ /*
+  * MACL tlb2: per-vCPU cache of the last RAM section a fill translated to.
+  * address_space_translate_for_iotlb + memory_region_get_ram_ptr/addr cost
+@@ -2189,6 +2159,166 @@ void *tlb_ram_host_ptw(CPUState *cpu, hwaddr pa)
+     return (void *)(rc->host + pa + rc->delta);
+ }
+ 
++typedef struct TlbLeafRam {
++    MemoryRegionSection *section;
++    uintptr_t host;
++    ram_addr_t ram;
++    hwaddr delta;
++} TlbLeafRam;
++
++static bool tlb_leaf_ram(CPUState *cpu, int asidx, hwaddr pbase, hwaddr leaf,
++                         TlbLeafRam *r)
++{
++    TLBRamCache *rc = &tlb_ramcache[cpu->cpu_index & 255];
++    FlatView *fv = address_space_to_flatview(cpu_get_address_space(cpu, asidx));
++
++    if (rc->fv == fv && rc->asidx == asidx &&
++        pbase >= rc->start && pbase + leaf <= rc->end && pbase + leaf > pbase) {
++        r->section = rc->section;
++        r->host = rc->host;
++        r->ram = rc->ram;
++        r->delta = rc->delta;
++        return true;
++    }
++    return false;
++}
++
++static bool tlb_set_leaf_ram(CPUState *cpu, int mmu_idx, vaddr addr,
++                             CPUTLBEntryFull *full)
++{
++    CPUTLB *tlb = &cpu->neg.tlb;
++    CPUTLBDesc *desc = &tlb->d[mmu_idx];
++    int lg = full->lg_page_size;
++    int asidx, prot = full->prot;
++    unsigned int read_flags = full->tlb_fill_flags;
++    TlbLeafRam r;
++    vaddr leaf, vbase, me = addr & TARGET_PAGE_MASK;
++    hwaddr pbase;
++
++    if (lg <= TARGET_PAGE_BITS || lg > TLBFIX_SMALL_MAX || !(tlb_fix() & 2)) {
++        return false;
++    }
++    leaf = (vaddr)1 << lg;
++    vbase = addr & -leaf;
++    pbase = full->phys_addr & -(hwaddr)leaf;
++    asidx = cpu_asidx_from_attrs(cpu, full->attrs);
++    if (!tlb_leaf_ram(cpu, asidx, pbase, leaf, &r)) {
++        return false;
++    }
++    if (lg > desc->small_bits) {
++        desc->small_bits = lg;
++    }
++    assert_cpu_is_self(cpu);
++    qemu_spin_lock(&tlb->c.lock);
++    tlb->c.dirty |= 1 << mmu_idx;
++    for (vaddr v = vbase; v < vbase + leaf; v += TARGET_PAGE_SIZE) {
++        CPUTLBEntry *te = tlb_entry(cpu, mmu_idx, v);
++        CPUTLBEntryFull f = *full, *dst;
++        CPUTLBEntry tn;
++        unsigned int rf = read_flags, wf, wp_flags;
++        hwaddr paddr = pbase + (v - vbase);
++        hwaddr xlat = paddr + r.delta;
++        ram_addr_t iotlb = r.ram + xlat;
++        uintptr_t addend = r.host + xlat;
++        unsigned int index;
++
++        if (v != me && !tlb_entry_is_empty(te)) {
++            continue;
++        }
++        TLBSTAT(tlbstat_fill[mmu_idx & 15]);
++        assert(!(iotlb & ~TARGET_PAGE_MASK));
++        wf = rf;
++        if (prot & PAGE_WRITE) {
++            if (r.section->readonly) {
++                wf |= TLB_DISCARD_WRITE;
++            } else if (physical_memory_is_clean(iotlb)) {
++                wf |= TLB_NOTDIRTY;
++            }
++        }
++        wp_flags = cpu_watchpoint_address_matches(cpu, v, TARGET_PAGE_SIZE);
++        tlb_flush_vtlb_page_locked(cpu, mmu_idx, v);
++        index = tlb_index(cpu, mmu_idx, v);
++        if (!tlb_hit_page_anyprot(te, v) && !tlb_entry_is_empty(te)) {
++            unsigned vidx = desc->vindex++ % CPU_VTLB_SIZE;
++            CPUTLBEntry *tv = &desc->vtable[vidx];
++
++            copy_tlb_helper_locked(tv, te);
++            desc->vfulltlb[vidx] = desc->fulltlb[index];
++            tlb_n_used_entries_dec(cpu, mmu_idx);
++        }
++        desc->fulltlb[index] = f;
++        dst = &desc->fulltlb[index];
++        if (f.global && !extract64(v, 55, 1)) {
++            desc->user_global = true;
++        }
++        if (!f.global && extract64(v, 55, 1) && mmu_idx < BANK_NIDX &&
++            unlikely(!tlb_kernel_ng[cpu->cpu_index & 255])) {
++            tlb_kernel_ng[cpu->cpu_index & 255] = true;
++        }
++        dst->xlat_offset = iotlb - v;
++        dst->section = r.section;
++        dst->phys_addr = paddr;
++        tn.addend = addend - v;
++        tlb_set_compare(dst, &tn, v, rf, MMU_INST_FETCH, prot & PAGE_EXEC);
++        if (wp_flags & BP_MEM_READ) {
++            rf |= TLB_WATCHPOINT;
++        }
++        tlb_set_compare(dst, &tn, v, rf, MMU_DATA_LOAD, prot & PAGE_READ);
++        if (prot & PAGE_WRITE_INV) {
++            wf |= TLB_INVALID_MASK;
++        }
++        if (wp_flags & BP_MEM_WRITE) {
++            wf |= TLB_WATCHPOINT;
++        }
++        tlb_set_compare(dst, &tn, v, wf, MMU_DATA_STORE, prot & PAGE_WRITE);
++        copy_tlb_helper_locked(te, &tn);
++        tlb_n_used_entries_inc(cpu, mmu_idx);
++    }
++    qemu_spin_unlock(&tlb->c.lock);
++    return true;
++}
++
++void tlb_set_page_full(CPUState *cpu, int mmu_idx,
++                       vaddr addr, CPUTLBEntryFull *full)
++{
++    CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
++    CPUTLBEntryFull orig;
++    int lg = full->lg_page_size;
++
++    if (!tlb_fix()) {
++        tlb_set_page_full_1(cpu, mmu_idx, addr, full);
++        return;
++    }
++    if (!tlb_set_leaf_ram(cpu, mmu_idx, addr, full)) {
++        orig = *full;
++        tlb_set_page_full_1(cpu, mmu_idx, addr, full);
++
++        /* Prefill the other TARGET_PAGEs of a small (16K/64K) leaf into empty slots. */
++        if (lg > TARGET_PAGE_BITS && lg <= TLBFIX_SMALL_MAX && (tlbfix & 2)) {
++            vaddr leaf = (vaddr)1 << lg;
++            vaddr vbase = addr & -leaf, me = addr & TARGET_PAGE_MASK;
++            hwaddr pbase = orig.phys_addr & -(hwaddr)leaf;
++            for (vaddr v = vbase; v < vbase + leaf; v += TARGET_PAGE_SIZE) {
++                CPUTLBEntry *te = tlb_entry(cpu, mmu_idx, v);
++                if (v == me || !tlb_entry_is_empty(te)) {
++                    continue;
++                }
++                CPUTLBEntryFull f = orig;
++                f.phys_addr = pbase + (v - vbase);
++                tlb_set_page_full_1(cpu, mmu_idx, v, &f);
++            }
++        }
++    }
++
++    if (!desc->grow_pending) {
++        size_t n = tlb_n_entries(cpu_tlb_fast(cpu, mmu_idx));
++        if (n < (1u << TLBFIX_GROW_MAX_BITS) && desc->n_used_entries * 10 >= n * 7) {
++            desc->grow_pending = true;
++            async_run_on_cpu(cpu, tlb_grow_work, RUN_ON_CPU_HOST_INT(mmu_idx));
++        }
++    }
++}
++
+ static void tlb_set_page_full_1(CPUState *cpu, int mmu_idx,
+                                 vaddr addr, CPUTLBEntryFull *full)
+ {
+-- 
+2.56.1
+

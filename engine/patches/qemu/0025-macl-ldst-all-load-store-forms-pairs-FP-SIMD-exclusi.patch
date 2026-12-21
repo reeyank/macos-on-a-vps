@@ -1,0 +1,1039 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:25:24 +0000
+Subject: [PATCH 025/225] macl ldst: all load/store forms, pairs, FP/SIMD,
+ exclusives, ordered, CAS/CASP, LSE atomics, LDRA
+
+Mirrors translate-a64.c: same MemOp per access, writeback after the access,
+TCG's data-abort syndrome in insn_start word 2, FEAT_LSE2 16-byte check with
+the arm_unaligned_access helper, TCG's exclusive monitor scheme (exclusive_addr/
+val/high + cmpxchg / cmpxchg16b) so both tiers interoperate.  LSE atomics and
+CAS are lock-prefixed x86 on macl_mem_host's host address; min/max/clr/eor/set
+with a result use a cmpxchg loop.  STLR/STLUR add a trailing store-load barrier
+(RCsc against a later LDAR).  RMW forms decline in serial system-mode TBs
+(MMIO would need cpu_loop_exit_atomic).  CONSTRAINED UNPREDICTABLE register
+overlaps decline to TCG.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-ldst.c | 990 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 976 insertions(+), 14 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-ldst.c b/target/arm/tcg/macl/a64-ldst.c
+index a1ae559..826c31a 100644
+--- a/target/arm/tcg/macl/a64-ldst.c
++++ b/target/arm/tcg/macl/a64-ldst.c
+@@ -1,34 +1,996 @@
+ /*
+- * MACL engine: loads and stores (seam: ldst). Skeleton coverage only; see spec/12-seam-ldst.md.
++ * MACL engine: loads and stores (seam: ldst).
+  * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Mirrors translate-a64.c (trans_LDR*, trans_STR*, trans_LDP*, trans_STP*, LD_lit, exclusives,
++ * LDAR/STLR/LDAPR/LDAPUR/STLUR, CAS/CASP, LSE atomics, LDRA, PRFM) instruction by instruction:
++ * same MemOp, same access count and order, base writeback only after the access, same
++ * data-abort syndrome in insn_start word 2.  Memory goes through the mem seam's entry points.
++ *
++ * Ordering on the x86-TSO host: loads are acquire and stores are release already.  STLR/STLUR
++ * get a trailing "lock or [rsp], 0" so that a later LDAR cannot pass them (RCsc); TCG puts its
++ * barrier before the store, which is weaker.  LSE atomics, CAS and store-exclusive are locked
++ * x86 instructions on the host address, so they are full barriers.  Exclusives use TCG's scheme
++ * (env->exclusive_addr/val/high + cmpxchg) so both tiers interoperate.
+  */
+ #include "macl.h"
++#include "helper.h"
++#include "helper-a64.h"
+ 
+-bool macl_tr_ldst(MaclCtx *c)
++#define MOFF_EXCL_ADDR ((int32_t)offsetof(CPUARMState, exclusive_addr))
++#define MOFF_EXCL_VAL  ((int32_t)offsetof(CPUARMState, exclusive_val))
++#define MOFF_EXCL_HIGH ((int32_t)offsetof(CPUARMState, exclusive_high))
++
++/* ------------------------------------------------------------ encoders */
++
++/* sized r/m op: size 0..3; op8 is the byte form, op the 16/32/64-bit form */
++static void x_sized_rm(MaclCtx *c, int op8, int op, int size, int reg, int base, int32_t disp)
++{
++    switch (size) {
++    case 0: x_rm(c, op8 | X_B8, 0, reg, base, disp); break;
++    case 1: x_rm(c, op | X_66, 0, reg, base, disp); break;
++    case 2: x_rm(c, op, 0, reg, base, disp); break;
++    default: x_rm(c, op, 1, reg, base, disp); break;
++    }
++}
++
++/* r = zero-extended low (8 << size) bits of s */
++static void x_zext(MaclCtx *c, int size, int d, int s)
++{
++    switch (size) {
++    case 0: x_movzx8(c, d, s); break;
++    case 1: x_movzx16(c, d, s); break;
++    case 2: x_mov_rr(c, 0, d, s); break;
++    default: x_mov_rr(c, 1, d, s); break;
++    }
++}
++
++/* r = sign-extended low (8 << size) bits of s, as a 32-bit value for size < 2 */
++static void x_sext32(MaclCtx *c, int size, int d, int s)
++{
++    switch (size) {
++    case 0: x_movsx8(c, 0, d, s); break;
++    case 1: x_movsx16(c, 0, d, s); break;
++    case 2: x_mov_rr(c, 0, d, s); break;
++    default: x_mov_rr(c, 1, d, s); break;
++    }
++}
++
++static void x_push(MaclCtx *c, int r) { x_opc(c, 0x50 + (r & 7), 0, 0, 0, r); }
++static void x_pop(MaclCtx *c, int r) { x_opc(c, 0x58 + (r & 7), 0, 0, 0, r); }
++static void x_push0(MaclCtx *c) { x_e8(c, 0x6a); x_e8(c, 0); }
++
++/* lock or dword [rsp], 0: a store-load barrier, as TCG's tcg_out_mb */
++static void x_mb_st_ld(MaclCtx *c)
++{
++    x_e8(c, 0xf0); x_e8(c, 0x83); x_e8(c, 0x0c); x_e8(c, 0x24); x_e8(c, 0x00);
++}
++
++/* VEX.128 vmovdqu xmm <-> [base+disp], vpxor */
++static void x_vld(MaclCtx *c, int xmm, int base, int32_t disp) { x_vex_rm(c, 2, 1, 0, 0, 0x6f, xmm, 0, base, disp); }
++static void x_vst(MaclCtx *c, int xmm, int base, int32_t disp) { x_vex_rm(c, 2, 1, 0, 0, 0x7f, xmm, 0, base, disp); }
++static void x_vzero(MaclCtx *c, int xmm) { x_vex_rr(c, 1, 1, 0, 0, 0xef, xmm, xmm, xmm); }
++
++/* ------------------------------------------------------------ helpers */
++
++/* host reg holding guest Xg, or -1 for XZR (g == 31 in a non-SP position) */
++static int rx_or_zr(MaclCtx *c, int g)
++{
++    return g == 31 ? -1 : macl_rx(c, g);
++}
++
++static bool ldst_iss_sf(int size, bool sign, bool ext)
++{
++    return sign ? !ext : size == MO_64;
++}
++
++static void set_syn(MaclCtx *c, MemOp mop, bool sign, int rt, bool sf, bool ar)
++{
++    c->syn = syn_data_abort_with_iss(0, mop & MO_SIZE, sign, rt, sf, ar, 0, 0, 0, 0, 0, false);
++}
++
++/*
++ * A code path that leaves the block through a helper (or returns after a helper call) inside an
++ * instruction: everything it does to the register-cache state is undone afterwards, so the
++ * fall-through path keeps the state it had.  Flags must already be in env (macl_flags_clobber).
++ */
++typedef struct { MaclRegState st; } ColdSave;
++
++static void cold_begin(MaclCtx *c, ColdSave *s)
++{
++    s->st = c->st;
++    macl_slow_begin(c);
++}
++
++static void cold_end(MaclCtx *c, ColdSave *s, int keep_hr)
++{
++    macl_slow_end(c, keep_hr);
++    c->st = s->st;
++}
++
++/*
++ * FEAT_LSE2 check for AccType_ATOMIC/ORDERED (translate-a64.c check_lse2_align): an access that
++ * crosses a 16-byte boundary raises an alignment fault.  hn holds Xn (pinned).
++ */
++static void emit_lse2_check(MaclCtx *c, int hn, int imm, bool is_write, MemOp mop)
++{
++    ColdSave s;
++    int j;
++
++    macl_flags_clobber(c);
++    x_mov_rr(c, 0, HR_RCX, hn);
++    x_alu_ri(c, XA_ADD, 0, HR_RCX, imm & 15);
++    x_alu_ri(c, XA_AND, 0, HR_RCX, 15);
++    x_alu_ri(c, XA_ADD, 0, HR_RCX, memop_size(mop));
++    x_alu_ri(c, XA_CMP, 0, HR_RCX, 16);
++    j = x_jcc(c, XC_BE);
++    cold_begin(c, &s);
++    x_lea(c, 1, HR_RSI, hn, imm);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_mov_ri(c, HR_RDX, is_write ? MMU_DATA_STORE : MMU_DATA_LOAD);
++    x_mov_ri(c, HR_RCX, get_mem_index(&c->dc));
++    x_call_abs(c, HELPER(arm_unaligned_access));
++    x_e8(c, 0x0f); x_e8(c, 0x0b);                        /* ud2: does not return */
++    cold_end(c, &s, -1);
++    x_patch_here(c, j);
++}
++
++static MemOp atomic_align(MaclCtx *c, int hn, MemOp mop)
++{
++    MemOp size = mop & MO_SIZE;
++
++    if (size == MO_8) {
++        return mop;
++    }
++    if (size == MO_128) {
++        return finalize_memop_atom(&c->dc, MO_128 | MO_ALIGN, MO_ATOM_IFALIGN_PAIR);
++    }
++    if (c->dc.lse2) {
++        emit_lse2_check(c, hn, 0, true, mop);
++    } else {
++        mop |= MO_ALIGN;
++    }
++    return finalize_memop(&c->dc, mop);
++}
++
++static MemOp ordered_align(MaclCtx *c, int hn, int imm, bool is_write, MemOp mop)
++{
++    MemOp size = mop & MO_SIZE;
++
++    if (size == MO_8) {
++        return mop;
++    }
++    if (!c->dc.lse2) {
++        mop |= MO_ALIGN;
++    } else if (!c->dc.naa) {
++        emit_lse2_check(c, hn, imm, is_write, mop);
++    }
++    return finalize_memop(&c->dc, mop);
++}
++
++/* RAX = clean_data_tbi(RAX) as TCG computes the exclusive monitor address. Trashes EFLAGS, RCX. */
++static void clean_tbi_rax(MaclCtx *c)
++{
++#ifdef CONFIG_USER_ONLY
++    int tbi = c->dc.tbid;
++
++    if (tbi == 0) {
++        return;
++    }
++    x_mov_rr(c, 1, HR_RCX, HR_RAX);
++    x_shift_ri(c, XS_SHL, 1, HR_RCX, 8);
++    if (!regime_has_2_ranges(c->dc.mmu_idx)) {
++        x_shift_ri(c, XS_SHR, 1, HR_RCX, 8);
++        x_mov_rr(c, 1, HR_RAX, HR_RCX);
++        return;
++    }
++    x_shift_ri(c, XS_SAR, 1, HR_RCX, 8);
++    if (tbi == 3) {
++        x_mov_rr(c, 1, HR_RAX, HR_RCX);
++    } else {
++        x_alu_rr(c, tbi == 1 ? XA_AND : XA_OR, 1, HR_RAX, HR_RCX);
++    }
++#endif
++}
++
++/* store XMM0 as the new value of V[rt] (load result already zero-extended to 128) */
++static void write_vreg(MaclCtx *c, int rt)
++{
++    x_vst(c, 0, HR_ENV, MOFF_V(rt));
++    if (c->dc.vl > 16) {
++        x_vzero(c, 1);
++        for (int o = 16; o < c->dc.vl; o += 16) {
++            x_vst(c, 1, HR_ENV, MOFF_V(rt) + o);
++        }
++    }
++}
++
++static void writeback(MaclCtx *c, int rn, int64_t off)
++{
++    int h = macl_rwx(c, rn);
++    x_lea(c, 1, h, h, off);
++}
++
++/* ------------------------------------------------------ single register */
++
++/*
++ * GPR/FP load or store; address = Xn (+ imm unless post-index).  vec: FP/SIMD register.
++ * Returns false to decline.
++ */
++static bool do_ldst_imm(MaclCtx *c, int rt, int rn, int64_t imm, int sz, bool is_load, bool sign,
++                        bool ext, bool vec, bool post, bool wb, bool unpriv)
++{
++    int memidx = unpriv ? macl_mem_index(c, true) : -1;
++    MemOp mop;
++    int hn;
++
++    if (vec && c->dc.fp_excp_el) {
++        return false;
++    }
++    if (wb && is_load && !vec && rt == rn && rn != 31) {
++        return false;                                /* CONSTRAINED UNPREDICTABLE */
++    }
++    hn = macl_rx(c, rn);
++    x_lea(c, 1, HR_RAX, hn, post ? 0 : imm);
++    if (vec) {
++        mop = finalize_memop_asimd(&c->dc, sz);
++        if (is_load) {
++            macl_mem_ldv(c, 0, mop, memidx);
++            write_vreg(c, rt);
++        } else {
++            x_vld(c, 0, HR_ENV, MOFF_V(rt));
++            macl_mem_stv(c, 0, mop, memidx);
++        }
++    } else {
++        mop = finalize_memop(&c->dc, sz | (sign ? MO_SIGN : 0));
++        if (is_load) {
++            macl_mem_ld(c, rt == 31 ? -1 : rt, mop, memidx, !ext);
++        } else {
++            macl_mem_st(c, rx_or_zr(c, rt), mop, memidx);
++        }
++        if (!wb) {
++            set_syn(c, mop, is_load && sign, rt, ldst_iss_sf(sz, sign, ext), false);
++        }
++    }
++    if (wb) {
++        writeback(c, rn, imm);
++    }
++    return true;
++}
++
++/* register offset: address = Xn + ext(Xm) << shift */
++static bool do_ldst_reg(MaclCtx *c, int rt, int rn, int rm, int opt, int shift, int sz,
++                        bool is_load, bool sign, bool ext, bool vec)
++{
++    MemOp mop;
++    int hn, hm, scale = shift;
++
++    if (!(opt & 2) || (vec && c->dc.fp_excp_el)) {
++        return false;
++    }
++    hn = macl_rx(c, rn);
++    if (rm == 31) {
++        x_mov_rr(c, 1, HR_RAX, hn);
++    } else {
++        hm = macl_rx(c, rm);
++        if (opt == 2) {
++            x_mov_rr(c, 0, HR_RCX, hm);
++            hm = HR_RCX;
++        } else if (opt == 6) {
++            x_movsx32(c, HR_RCX, hm);
++            hm = HR_RCX;
++        }
++        if (scale == 4) {
++            x_leax(c, 1, HR_RCX, hm, hm, 0, 0);
++            hm = HR_RCX;
++            scale = 3;
++        }
++        x_leax(c, 1, HR_RAX, hn, hm, scale, 0);
++    }
++    if (vec) {
++        mop = finalize_memop_asimd(&c->dc, sz);
++        if (is_load) {
++            macl_mem_ldv(c, 0, mop, -1);
++            write_vreg(c, rt);
++        } else {
++            x_vld(c, 0, HR_ENV, MOFF_V(rt));
++            macl_mem_stv(c, 0, mop, -1);
++        }
++        return true;
++    }
++    mop = finalize_memop(&c->dc, sz | (sign ? MO_SIGN : 0));
++    if (is_load) {
++        macl_mem_ld(c, rt == 31 ? -1 : rt, mop, -1, !ext);
++    } else {
++        macl_mem_st(c, rx_or_zr(c, rt), mop, -1);
++    }
++    set_syn(c, mop, is_load && sign, rt, ldst_iss_sf(sz, sign, ext), false);
++    return true;
++}
++
++/* Load/store register: bits 29:27 = 111, 25:24 = 0x */
++static bool tr_ldst_reg(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
++    int size = extract32(insn, 30, 2), vec = extract32(insn, 26, 1), opc = extract32(insn, 22, 2);
++    int rn = extract32(insn, 5, 5), rt = extract32(insn, 0, 5);
++    bool uimm = extract32(insn, 24, 1);
++    int sz = size, kind = extract32(insn, 10, 2);
++    bool is_load, sign = false, ext = false;
+ 
+-    if ((insn & 0x3f000000) == 0x39000000) {     /* LDR/STR (unsigned immediate), integer */
+-        int size = extract32(insn, 30, 2), opc = extract32(insn, 22, 2);
+-        int rn = extract32(insn, 5, 5), rt = extract32(insn, 0, 5);
+-        int32_t off = extract32(insn, 10, 12) << size;
++    if (!uimm && extract32(insn, 21, 1) && kind != 2) {
++        return false;                    /* atomics (kind 0) handled elsewhere, LDRA (kind 1/3) */
++    }
++    /* decode size/opc exactly as a64.decode */
++    if (vec) {
++        if (opc & 2) {
++            if (size != 0) {
++                return false;
++            }
++            sz = 4;
++        }
++        is_load = opc & 1;
++    } else {
++        switch (opc) {
++        case 0: is_load = false; break;
++        case 1: is_load = true; ext = size < 3; break;
++        case 2:
++            if (size == 3) {             /* PRFM / PRFUM */
++                if (uimm || (extract32(insn, 21, 1) ? extract32(insn, 14, 1) : kind == 0)) {
++                    return true;         /* NOP */
++                }
++                return false;
++            }
++            is_load = true; sign = true; ext = false;
++            break;
++        default:
++            if (size >= 2) {
++                return false;
++            }
++            is_load = true; sign = true; ext = true;
++            break;
++        }
++    }
++    if (uimm) {
++        return do_ldst_imm(c, rt, rn, (int64_t)extract32(insn, 10, 12) << sz, sz, is_load, sign, ext,
++                           vec, false, false, false);
++    }
++    if (extract32(insn, 21, 1)) {        /* register offset */
++        int opt = extract32(insn, 13, 3), s = extract32(insn, 12, 1);
++        return do_ldst_reg(c, rt, rn, extract32(insn, 16, 5), opt, s ? sz : 0, sz, is_load, sign, ext,
++                           vec);
++    }
++    {
++        int64_t imm9 = sextract32(insn, 12, 9);
++        switch (kind) {
++        case 0: return do_ldst_imm(c, rt, rn, imm9, sz, is_load, sign, ext, vec, false, false, false);
++        case 1: return do_ldst_imm(c, rt, rn, imm9, sz, is_load, sign, ext, vec, true, true, false);
++        case 2:
++            if (vec) {
++                return false;
++            }
++            return do_ldst_imm(c, rt, rn, imm9, sz, is_load, sign, ext, vec, false, false, true);
++        default: return do_ldst_imm(c, rt, rn, imm9, sz, is_load, sign, ext, vec, false, true, false);
++        }
++    }
++}
++
++/* Load register (literal): bits 29:27 = 011, 25:24 = 00 */
++static bool tr_ld_lit(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int opc = extract32(insn, 30, 2), vec = extract32(insn, 26, 1), rt = extract32(insn, 0, 5);
++    uint64_t addr = c->pc + sextract64(insn, 5, 19) * 4;
++    MemOp mop;
++
++    if (vec) {
++        if (opc == 3 || c->dc.fp_excp_el) {
++            return false;
++        }
++        x_mov_ri(c, HR_RAX, addr);
++        macl_mem_ldv(c, 0, finalize_memop_asimd(&c->dc, opc + 2), -1);
++        write_vreg(c, rt);
++        return true;
++    }
++    if (opc == 3) {
++        return true;                     /* PRFM (literal) */
++    }
++    {
++        int sz = opc == 1 ? 3 : 2;
++        bool sign = opc == 2;
++        mop = finalize_memop(&c->dc, sz | (sign ? MO_SIGN : 0));
++        x_mov_ri(c, HR_RAX, addr);
++        macl_mem_ld(c, rt == 31 ? -1 : rt, mop, -1, true);
++        set_syn(c, mop, sign, rt, ldst_iss_sf(sz, sign, false), false);
++    }
++    return true;
++}
++
++/* ------------------------------------------------------------------ pairs */
++
++/* bits 29:27 = 101 */
++static bool tr_ldst_pair(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int opc = extract32(insn, 30, 2), vec = extract32(insn, 26, 1), idx = extract32(insn, 23, 2);
++    bool is_load = extract32(insn, 22, 1);
++    int rt2 = extract32(insn, 10, 5), rn = extract32(insn, 5, 5), rt = extract32(insn, 0, 5);
++    bool post = idx == 1, wb = idx == 1 || idx == 3, sign = false;
++    int sz, hn;
++    int64_t off;
++    MemOp mop;
+ 
+-        if (opc > 1) {
++    if (vec) {
++        if (opc == 3 || c->dc.fp_excp_el) {
+             return false;
+         }
+-        x_lea(c, 1, HR_RAX, macl_rx(c, rn), off);
+-        if (opc == 0) {
+-            int hs = HR_RDX;
+-            if (rt == 31) {
++        sz = opc + 2;
++    } else {
++        switch (opc) {
++        case 0: sz = 2; break;
++        case 1:
++            if (!is_load || idx == 0) {
++                return false;            /* STGP, unallocated LDNPSW */
++            }
++            sz = 2; sign = true;
++            break;
++        case 2: sz = 3; break;
++        default: return false;
++        }
++    }
++    off = (int64_t)sextract32(insn, 15, 7) << sz;
++    if (vec) {
++        mop = finalize_memop_asimd(&c->dc, sz);
++        hn = macl_rx(c, rn);
++        for (int i = 0; i < 2; i++) {
++            int r = i ? rt2 : rt;
++            x_lea(c, 1, HR_RAX, hn, (post ? 0 : off) + (i << sz));
++            if (is_load) {
++                macl_mem_ldv(c, 0, mop, -1);
++                write_vreg(c, r);
++            } else {
++                x_vld(c, 0, HR_ENV, MOFF_V(r));
++                macl_mem_stv(c, 0, mop, -1);
++            }
++            hn = macl_rx(c, rn);
++        }
++    } else {
++        if (is_load && ((rt == rt2 && rt != 31) || (wb && rn != 31 && (rt == rn || rt2 == rn)))) {
++            return false;                /* CONSTRAINED UNPREDICTABLE */
++        }
++        mop = sz + 1;
++        mop |= (sz == 2 ? MO_ALIGN_4 : MO_ALIGN_8);
++        mop |= (c->dc.align_mem ? 0 : MO_ALIGN_TLB_ONLY);
++        mop = finalize_memop_pair(&c->dc, mop);
++        hn = macl_rx(c, rn);
++        x_lea(c, 1, HR_RAX, hn, post ? 0 : off);
++        if (is_load) {
++            macl_mem_ldp(c, rt == 31 ? -1 : rt, rt2 == 31 ? -1 : rt2, mop, -1, sign);
++        } else {
++            macl_mem_stp(c, rx_or_zr(c, rt), rx_or_zr(c, rt2), mop, -1);
++        }
++    }
++    if (wb) {
++        writeback(c, rn, off);
++    }
++    return true;
++}
++
++/* ------------------------------------------------- exclusives and ordered */
++
++/*
++ * Locked read-modify-write on the host address.  In a serial TB (system mode without CF_PARALLEL,
++ * including the one cpu_exec_step_atomic runs after EXCP_ATOMIC) macl_mem_host could reach
++ * cpu_loop_exit_atomic for MMIO, which asserts in serial context; TCG uses a plain ld/op/st there.
++ */
++static bool rmw_ok(MaclCtx *c)
++{
++#ifdef CONFIG_USER_ONLY
++    return true;
++#else
++    return tb_cflags(c->tb) & CF_PARALLEL;
++#endif
++}
++
++static bool tr_load_exclusive(MaclCtx *c, int rt, int rt2, int rn, int sz, bool pair)
++{
++    MemOp mop;
++    int hn, h1, h2;
++
++    if (rt == 31 || rt == rn || (pair && (rt2 == 31 || rt2 == rn || rt2 == rt))) {
++        return false;                    /* need the loaded value / the address after the load */
++    }
++    hn = macl_rx(c, rn);
++    mop = atomic_align(c, hn, sz + pair);
++    x_mov_rr(c, 1, HR_RAX, hn);
++    if (!pair) {
++        macl_mem_ld(c, rt, mop, -1, true);
++        h1 = macl_rx(c, rt);
++        x_st(c, 1, h1, HR_ENV, MOFF_EXCL_VAL);
++    } else if (sz == 2) {
++        /* one 64-bit access: rt = low half, rt2 = high half, exclusive_val = whole */
++        macl_mem_ldp(c, rt, rt2, mop, -1, false);
++        h1 = macl_rx(c, rt);
++        h2 = macl_rx(c, rt2);
++        macl_flags_clobber(c);
++        x_mov_rr(c, 0, HR_RCX, h2);
++        x_shift_ri(c, XS_SHL, 1, HR_RCX, 32);
++        x_mov_rr(c, 0, HR_RDX, h1);
++        x_alu_rr(c, XA_OR, 1, HR_RCX, HR_RDX);
++        x_st(c, 1, HR_RCX, HR_ENV, MOFF_EXCL_VAL);
++    } else {
++        macl_mem_ldp(c, rt, rt2, mop, -1, false);
++        h1 = macl_rx(c, rt);
++        h2 = macl_rx(c, rt2);
++        x_st(c, 1, h1, HR_ENV, MOFF_EXCL_VAL);
++        x_st(c, 1, h2, HR_ENV, MOFF_EXCL_HIGH);
++    }
++    hn = macl_rx(c, rn);
++    x_mov_rr(c, 1, HR_RAX, hn);
++    macl_flags_clobber(c);
++    clean_tbi_rax(c);
++    x_st(c, 1, HR_RAX, HR_ENV, MOFF_EXCL_ADDR);
++    return true;
++}
++
++/*
++ * The 128-bit / paired-32 compare-exchange through cmpxchg16b / cmpxchg8b.
++ * RAX = host address.  Sources are host regs (or -1 for zero): expected lo/hi, new lo/hi;
++ * expected may instead come from env (e_env != 0: offsets of lo/hi).  Leaves RDX:RAX (or
++ * EDX:EAX) = old value and ZF = success.  RBX/RBP are saved and restored around it.
++ */
++static void emit_cmpxchg_dbl(MaclCtx *c, bool is128, int elo, int ehi, int32_t e_env_lo,
++                             int32_t e_env_hi, int nlo, int nhi)
++{
++    /* stack after the pushes: [rsp]=rbp, +8=elo, +16=ehi, +24=nlo, +32=nhi, +40=rbx */
++    x_push(c, HR_RBX);
++    if (nhi < 0) { x_push0(c); } else { x_push(c, nhi); }
++    if (nlo < 0) { x_push0(c); } else { x_push(c, nlo); }
++    if (e_env_lo || e_env_hi) {
++        x_ld(c, 1, HR_RCX, HR_ENV, e_env_hi);
++        x_push(c, HR_RCX);
++        x_ld(c, 1, HR_RCX, HR_ENV, e_env_lo);
++        x_push(c, HR_RCX);
++    } else {
++        if (ehi < 0) { x_push0(c); } else { x_push(c, ehi); }
++        if (elo < 0) { x_push0(c); } else { x_push(c, elo); }
++    }
++    x_push(c, HR_RBP);
++    x_mov_rr(c, 1, HR_RBP, HR_RAX);
++    x_ld(c, 1, HR_RAX, HR_RSP, 8);
++    x_ld(c, 1, HR_RDX, HR_RSP, 16);
++    x_ld(c, 1, HR_RBX, HR_RSP, 24);
++    x_ld(c, 1, HR_RCX, HR_RSP, 32);
++    x_rm(c, 0xc7 | X_0F | X_LOCK, is128, 1, HR_RBP, 0);        /* lock cmpxchg16b/8b [rbp] */
++    x_pop(c, HR_RBP);
++    x_lea(c, 1, HR_RSP, HR_RSP, 32);
++    x_pop(c, HR_RBX);
++}
++
++static bool tr_store_exclusive(MaclCtx *c, int rs, int rt, int rt2, int rn, int sz, bool pair)
++{
++    MaclRegState save;
++    MemOp mop;
++    int hn, h1, h2 = -1, jfail, jdone;
++
++    if (!rmw_ok(c)) {
++        return false;
++    }
++    hn = macl_rx(c, rn);
++    h1 = rx_or_zr(c, rt);
++    if (pair) {
++        h2 = rx_or_zr(c, rt2);
++    }
++    /* everything conditional below must leave the cache state as it is now */
++    macl_flags_clobber(c);
++    save = c->st;
++    mop = sz + pair;
++    if (mop == MO_128 || !c->dc.lse2) {
++        mop |= MO_ALIGN;
++    }
++    mop = finalize_memop(&c->dc, mop);
++    x_mov_rr(c, 1, HR_RAX, hn);
++    clean_tbi_rax(c);
++    x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_ENV, MOFF_EXCL_ADDR);
++    jfail = x_jcc(c, XC_NE);
++    macl_mem_host(c, mop, -1);
++    if (pair && sz == 3) {
++        emit_cmpxchg_dbl(c, true, -1, -1, MOFF_EXCL_VAL, MOFF_EXCL_HIGH, h1, h2);
++        x_setcc(c, XC_NE, HR_RDX);
++        x_movzx8(c, HR_RDX, HR_RDX);
++    } else {
++        x_mov_rr(c, 1, HR_RCX, HR_RAX);
++        if (pair) {
++            /* new = rt2:rt (32 bits each) in RDX */
++            if (h2 < 0) {
+                 x_mov_ri(c, HR_RDX, 0);
+             } else {
+-                hs = macl_rx(c, rt);
++                x_mov_rr(c, 0, HR_RDX, h2);
++            }
++            x_shift_ri(c, XS_SHL, 1, HR_RDX, 32);
++            if (h1 >= 0) {
++                x_mov_rr(c, 0, HR_RAX, h1);
++                x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RAX);
+             }
+-            macl_mem_store(c, hs, size);
++            h1 = HR_RDX;
++        } else if (h1 < 0) {
++            x_mov_ri(c, HR_RDX, 0);
++            h1 = HR_RDX;
++        }
++        x_ld(c, 1, HR_RAX, HR_ENV, MOFF_EXCL_VAL);
++        x_sized_rm(c, 0xb0 | X_0F | X_LOCK, 0xb1 | X_0F | X_LOCK, mop & MO_SIZE, h1, HR_RCX, 0);
++        x_zext(c, mop & MO_SIZE, HR_RAX, HR_RAX);
++        x_alu_rm(c, XA_CMP, 1, HR_RAX, HR_ENV, MOFF_EXCL_VAL);
++        x_setcc(c, XC_NE, HR_RDX);
++        x_movzx8(c, HR_RDX, HR_RDX);
++    }
++    jdone = x_jmp(c);
++    x_patch_here(c, jfail);
++    x_mov_ri(c, HR_RDX, 1);
++    x_patch_here(c, jdone);
++    c->st = save;
++    x_st_i(c, 1, HR_ENV, MOFF_EXCL_ADDR, -1);
++    if (rs != 31) {
++        x_mov_rr(c, 1, macl_wx(c, rs), HR_RDX);
++    }
++    return true;
++}
++
++/* LDAR/STLR family (incl. LDAPR, LDAPUR*, STLUR*): rn + imm, no writeback */
++static bool do_ordered(MaclCtx *c, int rt, int rn, int imm, int sz, bool is_load, bool sign, bool ext)
++{
++    MemOp mop;
++    int hn = macl_rx(c, rn);
++
++    mop = ordered_align(c, hn, imm, !is_load, sz | (sign ? MO_SIGN : 0));
++    x_lea(c, 1, HR_RAX, hn, imm);
++    if (is_load) {
++        macl_mem_ld(c, rt == 31 ? -1 : rt, mop, -1, !ext);
++    } else {
++        macl_mem_st(c, rx_or_zr(c, rt), mop, -1);
++        x_mb_st_ld(c);
++    }
++    set_syn(c, mop, is_load && sign, rt, ldst_iss_sf(sz, sign, ext), true);
++    return true;
++}
++
++/* bits 29:24 = 001000 */
++static bool tr_excl(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int size = extract32(insn, 30, 2), o2 = extract32(insn, 23, 1), L = extract32(insn, 22, 1);
++    int o1 = extract32(insn, 21, 1), rs = extract32(insn, 16, 5), o0 = extract32(insn, 15, 1);
++    int rt2 = extract32(insn, 10, 5), rn = extract32(insn, 5, 5), rt = extract32(insn, 0, 5);
++
++    if (!o2) {
++        if (!o1) {
++            return L ? tr_load_exclusive(c, rt, rt2, rn, size, false)
++                     : tr_store_exclusive(c, rs, rt, rt2, rn, size, false);
++        }
++        if (size & 2) {
++            int sz = (size & 1) + 2;
++            return L ? tr_load_exclusive(c, rt, rt2, rn, sz, true)
++                     : tr_store_exclusive(c, rs, rt, rt2, rn, sz, true);
++        }
++        if (rt2 != 31 || !dc_isar_feature(aa64_lse, &c->dc) || ((rt | rs) & 1) || !rmw_ok(c)) {
++            return false;
++        }
++        /* CASP: single atomic access of 2 * (32 << size) bits */
++        {
++            int sz = size + 2, hn, hs1, hs2, ht1, ht2;
++            MemOp mop;
++            hn = macl_rx(c, rn);
++            mop = atomic_align(c, hn, sz + 1);
++            hs1 = macl_rx(c, rs);
++            hs2 = rx_or_zr(c, rs + 1);
++            ht1 = macl_rx(c, rt);
++            ht2 = rx_or_zr(c, rt + 1);
++            x_mov_rr(c, 1, HR_RAX, hn);
++            macl_mem_host(c, mop, -1);
++            emit_cmpxchg_dbl(c, sz == 3, hs1, hs2, 0, 0, ht1, ht2);
++            x_mov_rr(c, sz == 3, macl_wx(c, rs), HR_RAX);
++            if (rs + 1 != 31) {
++                x_mov_rr(c, sz == 3, macl_wx(c, rs + 1), HR_RDX);
++            }
++        }
++        return true;
++    }
++    if (!o1) {
++        if (rs != 31 || rt2 != 31 || (!o0 && !dc_isar_feature(aa64_lor, &c->dc))) {
++            return false;
++        }
++        return do_ordered(c, rt, rn, 0, size, L, false, false);
++    }
++    if (rt2 != 31 || !dc_isar_feature(aa64_lse, &c->dc) || !rmw_ok(c)) {
++        return false;
++    }
++    /* CAS */
++    {
++        int hn = macl_rx(c, rn), hs, ht;
++        MemOp mop = atomic_align(c, hn, size);
++        hs = rx_or_zr(c, rs);
++        ht = rx_or_zr(c, rt);
++        x_mov_rr(c, 1, HR_RAX, hn);
++        macl_mem_host(c, mop, -1);
++        x_mov_rr(c, 1, HR_RCX, HR_RAX);
++        if (hs < 0) {
++            x_mov_ri(c, HR_RAX, 0);
+         } else {
+-            macl_mem_load(c, rt == 31 ? -1 : rt, size, false, true);
++            x_mov_rr(c, 1, HR_RAX, hs);
++        }
++        if (ht < 0) {
++            x_mov_ri(c, HR_RDX, 0);
++            ht = HR_RDX;
++        }
++        x_sized_rm(c, 0xb0 | X_0F | X_LOCK, 0xb1 | X_0F | X_LOCK, size, ht, HR_RCX, 0);
++        if (rs != 31) {
++            x_zext(c, size, macl_wx(c, rs), HR_RAX);
++        }
++    }
++    return true;
++}
++
++/* ----------------------------------------------------------- LSE atomics */
++
++enum { AT_ADD, AT_CLR, AT_EOR, AT_SET, AT_SMAX, AT_SMIN, AT_UMAX, AT_UMIN, AT_SWP };
++
++static bool tr_atomic(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int size = extract32(insn, 30, 2), rs = extract32(insn, 16, 5), o3 = extract32(insn, 15, 1);
++    int opc = extract32(insn, 12, 3), rn = extract32(insn, 5, 5), rt = extract32(insn, 0, 5);
++    int op, hn, hs, ht;
++    bool sign;
++    MemOp mop;
++
++    if (extract32(insn, 26, 1)) {
++        return false;
++    }
++    if (o3) {
++        if (opc == 4 && rs == 31 && extract32(insn, 22, 2) == 2) {       /* LDAPR */
++            if (!dc_isar_feature(aa64_lse, &c->dc) || !dc_isar_feature(aa64_rcpc_8_3, &c->dc)) {
++                return false;
++            }
++            return do_ordered(c, rt, rn, 0, size, true, false, false);
++        }
++        if (opc != 0) {
++            return false;
++        }
++        op = AT_SWP;
++    } else {
++        op = opc;
++    }
++    if (!dc_isar_feature(aa64_lse, &c->dc) || !rmw_ok(c)) {
++        return false;
++    }
++    sign = op == AT_SMAX || op == AT_SMIN;
++    hn = macl_rx(c, rn);
++    mop = atomic_align(c, hn, size | (sign ? MO_SIGN : 0));
++    hs = rx_or_zr(c, rs);
++    ht = rt == 31 ? -1 : 0;
++    x_mov_rr(c, 1, HR_RAX, hn);
++    macl_mem_host(c, mop, -1);
++    /* EFLAGS are dead here (the mem call consumed the lazy state) */
++    if (op == AT_SWP || op == AT_ADD) {
++        if (hs < 0) {
++            x_mov_ri(c, HR_RDX, 0);
++        } else {
++            x_mov_rr(c, 1, HR_RDX, hs);
++        }
++        if (op == AT_SWP) {
++            x_sized_rm(c, 0x86, 0x87, size, HR_RDX, HR_RAX, 0);           /* xchg */
++        } else {
++            x_sized_rm(c, 0xc0 | X_0F | X_LOCK, 0xc1 | X_0F | X_LOCK, size, HR_RDX, HR_RAX, 0);
++        }
++        if (ht == 0) {
++            x_zext(c, size, macl_wx(c, rt), HR_RDX);
+         }
+         return true;
+     }
++    if (ht < 0 && op <= AT_SET) {
++        /* ST<op>: no result, a single locked read-modify-write */
++        static const int op8[] = { 0, 0x20, 0x30, 0x08 }, opw[] = { 0, 0x21, 0x31, 0x09 };
++        if (hs < 0) {
++            if (op != AT_CLR) {
++                x_mov_ri(c, HR_RDX, 0);
++            } else {
++                x_mov_ri(c, HR_RDX, -1);
++            }
++        } else {
++            x_mov_rr(c, 1, HR_RDX, hs);
++            if (op == AT_CLR) {
++                x_grp3(c, 2, 1, HR_RDX);                               /* not */
++            }
++        }
++        x_sized_rm(c, op8[op] | X_LOCK, opw[op] | X_LOCK, size, HR_RDX, HR_RAX, 0);
++        return true;
++    }
++    /* cmpxchg loop.  RCX = host address, RAX = old (extended for the compare), RDX = new */
++    {
++        int top, jok;
++        static const int mmcc[] = { [AT_SMAX] = XC_G, [AT_SMIN] = XC_L, [AT_UMAX] = XC_A,
++                                    [AT_UMIN] = XC_B };
++        bool cw = size == 3;           /* compare width for min/max: 64 for X, else 32 */
++
++        x_mov_rr(c, 1, HR_RCX, HR_RAX);
++        if (sign) {
++            switch (size) {
++            case 0: x_ldsx8(c, 0, HR_RAX, HR_RCX, 0); break;
++            case 1: x_ldsx16(c, 0, HR_RAX, HR_RCX, 0); break;
++            case 2: x_ld(c, 0, HR_RAX, HR_RCX, 0); break;
++            default: x_ld(c, 1, HR_RAX, HR_RCX, 0); break;
++            }
++        } else {
++            switch (size) {
++            case 0: x_ldzx8(c, HR_RAX, HR_RCX, 0); break;
++            case 1: x_ldzx16(c, HR_RAX, HR_RCX, 0); break;
++            case 2: x_ld(c, 0, HR_RAX, HR_RCX, 0); break;
++            default: x_ld(c, 1, HR_RAX, HR_RCX, 0); break;
++            }
++        }
++        top = c->p - c->buf;
++        if (hs < 0) {
++            x_mov_ri(c, HR_RDX, 0);
++        } else if (sign) {
++            x_sext32(c, size, HR_RDX, hs);
++        } else if (op >= AT_SMAX) {
++            x_zext(c, size, HR_RDX, hs);
++        } else {
++            x_mov_rr(c, 1, HR_RDX, hs);
++        }
++        switch (op) {
++        case AT_CLR:
++            /* rdx = ~rdx & rax (BMI1 andn rdx, rdx, rax) */
++            x_vex_rr(c, 0, 2, 1, 0, 0xf2, HR_RDX, HR_RDX, HR_RAX);
++            break;
++        case AT_EOR: x_alu_rr(c, XA_XOR, 1, HR_RDX, HR_RAX); break;
++        case AT_SET: x_alu_rr(c, XA_OR, 1, HR_RDX, HR_RAX); break;
++        default:
++            x_alu_rr(c, XA_CMP, cw, HR_RAX, HR_RDX);
++            x_cmov(c, mmcc[op], 1, HR_RDX, HR_RAX);
++            break;
++        }
++        x_sized_rm(c, 0xb0 | X_0F | X_LOCK, 0xb1 | X_0F | X_LOCK, size, HR_RDX, HR_RCX, 0);
++        jok = x_jcc(c, XC_E);
++        /* failure: RAX low bits = current memory value; re-extend and retry */
++        if (sign) {
++            x_sext32(c, size, HR_RAX, HR_RAX);
++        } else {
++            x_zext(c, size, HR_RAX, HR_RAX);
++        }
++        x_patch_to(c, x_jmp(c), top);
++        x_patch_here(c, jok);
++        if (ht == 0) {
++            x_zext(c, size, macl_wx(c, rt), HR_RAX);
++        }
++    }
++    return true;
++}
++
++/* LDAPUR/STLUR (RCPC2): bits 29:24 = 011001, bit 21 = 0, bits 11:10 = 00 */
++static bool tr_ldapr_stlr_i(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int size = extract32(insn, 30, 2), opc = extract32(insn, 22, 2);
++    int imm = sextract32(insn, 12, 9), rn = extract32(insn, 5, 5), rt = extract32(insn, 0, 5);
++
++    if (!dc_isar_feature(aa64_rcpc_8_4, &c->dc)) {
++        return false;
++    }
++    switch (opc) {
++    case 0: return do_ordered(c, rt, rn, imm, size, false, false, false);
++    case 1: return do_ordered(c, rt, rn, imm, size, true, false, false);
++    case 2: return size < 3 && do_ordered(c, rt, rn, imm, size, true, true, false);
++    default: return size < 2 && do_ordered(c, rt, rn, imm, size, true, true, true);
++    }
++}
++
++/* ------------------------------------------------------------------ LDRA */
++
++static int pauth_fast_env(void)
++{
++    static int fast = -1;
++    if (fast < 0) {
++        const char *e = getenv("QEMU_PAUTH_FAST");
++        fast = e && *e == '1';
++    }
++    return fast;
++}
++
++/* RAX = Xn authenticated as gen_pauth_auth does under QEMU_PAUTH_FAST (identity when canonical) */
++static void emit_auth_rax(MaclCtx *c, int rn, bool m)
++{
++    int hn = macl_rx(c, rn);
++
++    x_mov_rr(c, 1, HR_RAX, hn);
++    if (c->dc.pauth_active) {
++        ColdSave s;
++        int j;
++        macl_flags_clobber(c);
++        x_mov_rr(c, 1, HR_RCX, HR_RAX);
++        x_shift_ri(c, XS_SHL, 1, HR_RCX, 8);
++        x_shift_ri(c, XS_SAR, 1, HR_RCX, 55);
++        x_alu_ri(c, XA_ADD, 1, HR_RCX, 1);
++        x_alu_ri(c, XA_CMP, 1, HR_RCX, 1);
++        j = x_jcc(c, XC_BE);
++        cold_begin(c, &s);
++        x_mov_rr(c, 1, HR_RSI, hn);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_mov_ri(c, HR_RDX, 0);
++        x_call_abs(c, m ? (void *)HELPER(autdb_combined) : (void *)HELPER(autda_combined));
++        cold_end(c, &s, HR_RAX);
++        x_patch_here(c, j);
++    }
++}
++
++static bool tr_ldra(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    bool m = extract32(insn, 23, 1), w = extract32(insn, 11, 1);
++    int64_t imm = (int64_t)((sextract32(insn, 22, 1) << 9) | extract32(insn, 12, 9)) * 8;
++    int rn = extract32(insn, 5, 5), rt = extract32(insn, 0, 5);
++    MemOp mop;
++
++    if (!dc_isar_feature(aa64_pauth, &c->dc) || (c->dc.pauth_active && !pauth_fast_env())) {
++        return false;
++    }
++    if (w && rt == rn && rn != 31) {
++        return false;
++    }
++    emit_auth_rax(c, rn, m);
++    x_lea(c, 1, HR_RAX, HR_RAX, imm);
++    mop = finalize_memop(&c->dc, MO_64);
++    macl_mem_ld(c, rt == 31 ? -1 : rt, mop, -1, true);
++    if (w) {
++        /* recompute: authentication is a pure function of Xn, which the load did not change */
++        int h;
++        emit_auth_rax(c, rn, m);
++        h = macl_wx(c, rn);
++        x_lea(c, 1, h, HR_RAX, imm);
++    } else {
++        set_syn(c, mop, false, rt, true, false);
++    }
++    return true;
++}
++
++/* ----------------------------------------------------------------- entry */
++
++bool macl_tr_ldst(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++
++    switch (extract32(insn, 27, 3)) {
++    case 1:                                          /* 001: exclusives, ordered, CAS, LDAPUR */
++        if (extract32(insn, 24, 3) == 0 && !extract32(insn, 26, 1)) {
++            return tr_excl(c);
++        }
++        if ((insn & 0x3f200c00) == 0x19000000) {
++            return tr_ldapr_stlr_i(c);
++        }
++        return false;
++    case 3:                                          /* 011: literal */
++        if (extract32(insn, 24, 2) == 0) {
++            return tr_ld_lit(c);
++        }
++        return false;
++    case 5:                                          /* 101: pairs */
++        if (extract32(insn, 25, 1) == 0) {
++            return tr_ldst_pair(c);
++        }
++        return false;
++    case 7:
++        if (extract32(insn, 25, 1)) {
++            return false;
++        }
++        if (!extract32(insn, 24, 1) && extract32(insn, 21, 1)) {
++            switch (extract32(insn, 10, 2)) {
++            case 0: return tr_atomic(c);
++            case 2: return tr_ldst_reg(c);
++            default:
++                return !extract32(insn, 26, 1) && extract32(insn, 30, 2) == 3 && tr_ldra(c);
++            }
++        }
++        return tr_ldst_reg(c);
++    }
+     return false;
+ }
+-- 
+2.56.1
+

@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:58:16 +0000
+Subject: [PATCH 221/225] tcg: DSTATS null-exit histogram keyed by resume pc,
+ not by the preceding insn word
+
+The old table keyed buckets by pc-4's insn word with 64-probe open addressing
+in 4096 slots: the table filled during boot, later exits were dropped, and
+303 different pcs collapsed into one '00000000' bucket.  Key by resume pc (2^18
+slots, 64 probes), read the insn word once for display, print the top 32 as
+'null-exit at pc ... after insn ...'.  DSTATS only.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c | 37 +++++++++++++++++++++----------------
+ 1 file changed, 21 insertions(+), 16 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 8987e7a..8301586 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -371,24 +371,29 @@ static void macl_dstats_print(void)
+     }
+ }
+ 
+-/* insn word before the pc a NULL exit resumes at: what ended the block (stats only) */
+-#define DS_INSN_N 4096
+-static struct { uint32_t insn; uint64_t n; vaddr pc; } macl_ds_insn[DS_INSN_N];
++/*
++ * Main-loop null exits by resume pc (DSTATS only): a loop lookup with no linked predecessor
++ * means the previous TB ended by returning to the main loop (ERET, an exception, an interrupt,
++ * a helper lookup miss, an exit to a TCG TB, ...).  Keyed by pc, with the insn word before it
++ * (pc - 4) read once; open addressing, full table stops counting.
++ */
++#define DS_INSN_N (1u << 18)
++static struct { vaddr pc; uint32_t insn; uint64_t n; } macl_ds_insn[DS_INSN_N];
+ 
+ static void macl_ds_insn_count(CPUState *cpu, vaddr pc)
+ {
+-    uint32_t w = 0;
+-
+-    if (cpu_memory_rw_debug(cpu, pc - 4, &w, 4, false) == 0) {
+-        for (unsigned h = (w * 2654435761u) % DS_INSN_N, k = 0; k < 64; k++, h = (h + 1) % DS_INSN_N) {
+-            if (macl_ds_insn[h].n == 0 || macl_ds_insn[h].insn == w) {
++    for (unsigned h = (uint64_t)(pc * 0x9e3779b97f4a7c15ull) >> (64 - 18), k = 0;
++         k < 64; k++, h = (h + 1) & (DS_INSN_N - 1)) {
++        if (macl_ds_insn[h].n == 0 || macl_ds_insn[h].pc == pc) {
++            if (macl_ds_insn[h].n == 0) {
++                uint32_t w = 0;
++
++                cpu_memory_rw_debug(cpu, pc - 4, &w, 4, false);
++                macl_ds_insn[h].pc = pc;
+                 macl_ds_insn[h].insn = w;
+-                if (macl_ds_insn[h].n == 0) {
+-                    macl_ds_insn[h].pc = pc;      /* one sample, for locating the exit */
+-                }
+-                qatomic_inc(&macl_ds_insn[h].n);
+-                break;
+             }
++            qatomic_inc(&macl_ds_insn[h].n);
++            return;
+         }
+     }
+ }
+@@ -402,9 +407,9 @@ static int macl_ds_insn_cmp(const void *a, const void *b)
+ static void macl_ds_insn_print(void)
+ {
+     qsort(macl_ds_insn, DS_INSN_N, sizeof(macl_ds_insn[0]), macl_ds_insn_cmp);
+-    for (int i = 0; i < 24 && macl_ds_insn[i].n; i++) {
+-        fprintf(stderr, "MACL dstats: null-exit after insn %08x  %12" PRIu64 "  resume pc %016" PRIx64 "\n",
+-                macl_ds_insn[i].insn, macl_ds_insn[i].n, (uint64_t)macl_ds_insn[i].pc);
++    for (int i = 0; i < 32 && macl_ds_insn[i].n; i++) {
++        fprintf(stderr, "MACL dstats: null-exit at pc %016" PRIx64 " after insn %08x  %12" PRIu64 "\n",
++                (uint64_t)macl_ds_insn[i].pc, macl_ds_insn[i].insn, macl_ds_insn[i].n);
+     }
+ }
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,341 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:18:31 +0000
+Subject: [PATCH 019/225] macl branch: full branch class with PAC branch forms,
+ TBI and BTI as TCG
+
+- b.cond also covers BC.cond (FEAT_HBC); CB<cc> register and immediate forms (FEAT_CMPBR).
+- br/blr/ret apply top-byte-ignore to the target exactly like gen_a64_set_pc (was missing).
+- braaz/brabz/blraaz/blrabz/retaa/retab/braa/brab/blraa/blrab with QEMU_PAUTH_FAST identity
+  semantics: inline canonical check of bits [55:47], real AUT helper otherwise; declined when
+  pauth is active without QEMU_PAUTH_FAST.
+- BTYPE as set_btype_for_br/blr; branches that set it mark dc.btype = -1.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-branch.c | 287 +++++++++++++++++++++++++------
+ 1 file changed, 236 insertions(+), 51 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-branch.c b/target/arm/tcg/macl/a64-branch.c
+index b1e7d46..d3c4c2f 100644
+--- a/target/arm/tcg/macl/a64-branch.c
++++ b/target/arm/tcg/macl/a64-branch.c
+@@ -1,11 +1,213 @@
+ /*
+- * MACL engine: branches (seam: branch). Skeleton coverage only; see spec/11-seam-branch.md.
++ * MACL engine: branch instructions (seam: dispatch).
+  * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Reference: translate-a64.c trans_B .. trans_BLRA.  Direct forms end in macl_exit_goto_tb /
++ * macl_exit_cc; indirect forms compute the target in RAX (TBI applied as gen_a64_set_pc does),
++ * set PSTATE.BTYPE as set_btype_for_br/blr do, and end in macl_exit_indirect.
++ * PAC forms (BRAA..RETAB) follow QEMU_PAUTH_FAST=1 (patch 0002): an AUT of a pointer whose bits
++ * [55:47] are all equal returns it unchanged, anything else goes to the real AUT helper.
++ * PSTATE.BTYPE on entry: the core calls macl_dispatch_btype_entry/reset; a branch that sets
++ * BTYPE marks c->dc.btype = -1 so the exits do not clear it again.
+  */
+ #include "macl.h"
+ #include "helper.h"
+ #include "helper-a64.h"
+ 
++static bool pauth_fast(void)
++{
++    static int mode = -1;
++    if (mode < 0) {
++        const char *e = getenv("QEMU_PAUTH_FAST");
++        mode = e && *e == '1';
++    }
++    return mode;
++}
++
++/* rcmp = host register with guest rt (or a zeroed scratch for XZR) */
++static int reg_or_zero(MaclCtx *c, int g, int scratch)
++{
++    if (g == 31) {
++        x_mov_ri(c, scratch, 0);
++        return scratch;
++    }
++    return macl_rx(c, g);
++}
++
++static void tr_cbz(MaclCtx *c, uint32_t insn)
++{
++    int sf = insn >> 31, nz = extract32(insn, 24, 1), rt = extract32(insn, 0, 5);
++    uint64_t dest = c->pc + sextract64(insn, 5, 19) * 4;
++
++    if (rt == 31) {
++        macl_exit_goto_tb(c, nz ? c->pc + 4 : dest);
++        return;
++    }
++    macl_flags_clobber(c);
++    {
++        int h = macl_rx(c, rt);
++        x_test_rr(c, sf, h, h);
++    }
++    macl_exit_cc(c, nz ? XC_NE : XC_E, dest, c->pc + 4);
++}
++
++static void tr_tbz(MaclCtx *c, uint32_t insn)
++{
++    int bit = (extract32(insn, 31, 1) << 5) | extract32(insn, 19, 5);
++    int nz = extract32(insn, 24, 1), rt = extract32(insn, 0, 5);
++    uint64_t dest = c->pc + sextract64(insn, 5, 14) * 4;
++
++    if (rt == 31) {
++        macl_exit_goto_tb(c, nz ? c->pc + 4 : dest);
++        return;
++    }
++    macl_flags_clobber(c);
++    x_bt_ri(c, bit >= 32, macl_rx(c, rt), bit);
++    macl_exit_cc(c, nz ? XC_B : XC_AE, dest, c->pc + 4);
++}
++
++/* FEAT_CMPBR: CB<cc> Rt, Rm and CB<cc> Rt, #imm6 */
++static bool tr_cb(MaclCtx *c, uint32_t insn)
++{
++    /* x86 cc for cc:3, reserved = -1.  CB (register) and CB (imm) differ in slot 1 and 3. */
++    static const int8_t cc_reg[8] = { XC_G, XC_GE, XC_A, XC_AE, -1, -1, XC_E, XC_NE };
++    static const int8_t cc_imm[8] = { XC_G, XC_L, XC_A, XC_B, -1, -1, XC_E, XC_NE };
++    bool imm = extract32(insn, 24, 1);
++    int cc = extract32(insn, 21, 3), rt = extract32(insn, 0, 5);
++    uint64_t dest = c->pc + sextract64(insn, 5, 9) * 4;
++    bool sgn;
++    int xcc;
++
++    if (!dc_isar_feature(aa64_cmpbr, &c->dc)) {
++        return false;
++    }
++    xcc = imm ? cc_imm[cc] : cc_reg[cc];
++    if (xcc < 0) {
++        return false;
++    }
++    sgn = xcc == XC_G || xcc == XC_GE || xcc == XC_L;
++    if (imm) {
++        int sf = insn >> 31;
++        if (extract32(insn, 14, 1)) {
++            return false;
++        }
++        macl_flags_clobber(c);
++        x_alu_ri(c, XA_CMP, sf, reg_or_zero(c, rt, HR_RAX), extract32(insn, 15, 6));
++    } else {
++        int sz = extract32(insn, 14, 2), rm = extract32(insn, 16, 5);
++        int esz, ht, hm;
++        if (sz == 1 || (insn >> 31 && sz != 0)) {
++            return false;
++        }
++        esz = sz == 0 ? (insn >> 31 ? 3 : 2) : sz - 2;
++        macl_flags_clobber(c);
++        ht = reg_or_zero(c, rt, HR_RAX);
++        hm = reg_or_zero(c, rm, HR_RDX);
++        if (esz < 2) {
++            if (esz == 0) {
++                if (sgn) { x_movsx8(c, 0, HR_RAX, ht); x_movsx8(c, 0, HR_RDX, hm); }
++                else { x_movzx8(c, HR_RAX, ht); x_movzx8(c, HR_RDX, hm); }
++            } else {
++                if (sgn) { x_movsx16(c, 0, HR_RAX, ht); x_movsx16(c, 0, HR_RDX, hm); }
++                else { x_movzx16(c, HR_RAX, ht); x_movzx16(c, HR_RDX, hm); }
++            }
++            ht = HR_RAX;
++            hm = HR_RDX;
++        }
++        x_alu_rr(c, XA_CMP, esz == 3, ht, hm);
++    }
++    macl_exit_cc(c, xcc, dest, c->pc + 4);
++    return true;
++}
++
++/* RAX = top_byte_ignore(RAX) with dc.tbii, as gen_a64_set_pc.  EFLAGS must be dead. */
++static void emit_tbi(MaclCtx *c)
++{
++    int tbi = c->dc.tbii;
++
++    if (tbi == 0) {
++        return;
++    }
++    if (!regime_has_2_ranges(c->dc.mmu_idx)) {
++        x_shift_ri(c, XS_SHL, 1, HR_RAX, 8);
++        x_shift_ri(c, XS_SHR, 1, HR_RAX, 8);
++        return;
++    }
++    x_mov_rr(c, 1, HR_RDX, HR_RAX);
++    x_shift_ri(c, XS_SHL, 1, HR_RAX, 8);
++    x_shift_ri(c, XS_SAR, 1, HR_RAX, 8);
++    if (tbi == 1) {
++        x_alu_rr(c, XA_AND, 1, HR_RAX, HR_RDX);
++    } else if (tbi == 2) {
++        x_alu_rr(c, XA_OR, 1, HR_RAX, HR_RDX);
++    }
++}
++
++/*
++ * Indirect branch family.  link: BLR*; ret: RET*; pac: 0 none, 1 key A, 2 key B;
++ * mod: guest register holding the PAC modifier (31 = SP), or -1 for zero.
++ */
++static void tr_indirect(MaclCtx *c, int rn, bool link, bool ret, int pac, int mod)
++{
++    bool bti = dc_isar_feature(aa64_bti, &c->dc);
++
++    macl_flags_clobber(c);
++    if (rn == 31) {
++        x_mov_ri(c, HR_RAX, 0);
++    } else {
++        x_mov_rr(c, 1, HR_RAX, macl_rx(c, rn));
++    }
++    if (pac && c->dc.pauth_active) {
++        int hm = mod < 0 ? -1 : macl_rx(c, mod);
++        int slow, done;
++
++        macl_sync(c);       /* env exact: the AUT helper may raise FPAC */
++        /* fast iff bits [55:47] are all equal: ((x << 8) >>s 55) + 1 <= 1 unsigned */
++        x_mov_rr(c, 1, HR_RDX, HR_RAX);
++        x_shift_ri(c, XS_SHL, 1, HR_RDX, 8);
++        x_shift_ri(c, XS_SAR, 1, HR_RDX, 55);
++        x_alu_ri(c, XA_ADD, 1, HR_RDX, 1);
++        x_alu_ri(c, XA_CMP, 1, HR_RDX, 1);
++        slow = x_jcc(c, XC_A);
++        done = x_jmp(c);
++        x_patch_here(c, slow);
++        macl_slow_begin(c);
++        if (hm < 0) {
++            x_mov_ri(c, HR_RDX, 0);
++        } else {
++            x_mov_rr(c, 1, HR_RDX, hm);
++        }
++        x_mov_rr(c, 1, HR_RSI, HR_RAX);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_call_abs(c, pac == 1 ? (const void *)HELPER(autia_combined)
++                               : (const void *)HELPER(autib_combined));
++        macl_slow_end(c, -1);
++        x_patch_here(c, done);
++    }
++    emit_tbi(c);
++    if (link) {
++        x_mov_ri(c, macl_wx(c, 30), c->pc + 4);
++    }
++    if (bti && !ret) {
++        if (link) {
++            x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 2);
++        } else if (rn == 16 || rn == 17) {
++            x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 1);
++        } else {
++            /* set_btype_for_br: 3 if this pc is on a guarded page, else 1 */
++            x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
++            macl_slow_begin(c);
++            x_mov_rr(c, 1, HR_RDI, HR_ENV);
++            x_mov_ri(c, HR_RSI, c->pc);
++            x_call_abs(c, HELPER(guarded_page_br));
++            macl_slow_end(c, -1);
++            x_ld(c, 1, HR_RAX, HR_ENV, MOFF_PC);
++        }
++        c->dc.btype = -1;
++    }
++    macl_exit_indirect(c, HR_RAX);
++}
++
+ bool macl_tr_branch(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -17,67 +219,50 @@ bool macl_tr_branch(MaclCtx *c)
+         macl_exit_goto_tb(c, c->pc + sextract64(insn, 0, 26) * 4);
+         return true;
+     }
+-    if ((insn & 0xff000010) == 0x54000000) {                 /* b.cond */
+-        int xcc = macl_cond(c, extract32(insn, 0, 4));
+-        macl_exit_cc(c, xcc, c->pc + sextract64(insn, 5, 19) * 4, c->pc + 4);
++    if ((insn & 0xff000000) == 0x54000000) {                 /* b.cond / bc.cond */
++        if (extract32(insn, 4, 1) && !dc_isar_feature(aa64_hbc, &c->dc)) {
++            return false;
++        }
++        macl_exit_cc(c, macl_cond(c, extract32(insn, 0, 4)),
++                     c->pc + sextract64(insn, 5, 19) * 4, c->pc + 4);
+         return true;
+     }
+     if ((insn & 0x7e000000) == 0x34000000) {                 /* cbz / cbnz */
+-        int sf = insn >> 31, nz = extract32(insn, 24, 1), rt = extract32(insn, 0, 5);
+-        uint64_t dest = c->pc + sextract64(insn, 5, 19) * 4;
+-        if (rt == 31) {
+-            macl_exit_goto_tb(c, nz ? c->pc + 4 : dest);
+-            return true;
+-        }
+-        macl_flags_clobber(c);
+-        {
+-            int h = macl_rx(c, rt);
+-            x_test_rr(c, sf, h, h);
+-        }
+-        macl_exit_cc(c, nz ? XC_NE : XC_E, dest, c->pc + 4);
++        tr_cbz(c, insn);
+         return true;
+     }
+     if ((insn & 0x7e000000) == 0x36000000) {                 /* tbz / tbnz */
+-        int bit = (extract32(insn, 31, 1) << 5) | extract32(insn, 19, 5);
+-        int nz = extract32(insn, 24, 1), rt = extract32(insn, 0, 5);
+-        uint64_t dest = c->pc + sextract64(insn, 5, 14) * 4;
+-        if (rt == 31) {
+-            macl_exit_goto_tb(c, nz ? c->pc + 4 : dest);
+-            return true;
+-        }
+-        macl_flags_clobber(c);
+-        x_bt_ri(c, bit >= 32, macl_rx(c, rt), bit);
+-        macl_exit_cc(c, nz ? XC_B : XC_AE, dest, c->pc + 4);
++        tr_tbz(c, insn);
+         return true;
+     }
+-    if ((insn & 0xff9ffc1f) == 0xd61f0000 && extract32(insn, 21, 2) != 3) {  /* br / blr / ret */
+-        int rn = extract32(insn, 5, 5);
+-        if (rn == 31) {
+-            x_mov_ri(c, HR_RAX, 0);
+-        } else {
+-            x_mov_rr(c, 1, HR_RAX, macl_rx(c, rn));
++    if ((insn & 0x7e000000) == 0x74000000) {                 /* CB<cc> (FEAT_CMPBR) */
++        return tr_cb(c, insn);
++    }
++    if ((insn & 0xfe1ff000) == 0xd61f0000) {                 /* unconditional branch (register) */
++        int opc = extract32(insn, 21, 4), op3 = extract32(insn, 10, 6);
++        int rn = extract32(insn, 5, 5), op4 = extract32(insn, 0, 5);
++        int m = extract32(insn, 10, 1);
++
++        if (op3 == 0 && op4 == 0 && opc <= 2) {              /* br / blr / ret */
++            tr_indirect(c, rn, opc == 1, opc == 2, 0, -1);
++            return true;
+         }
+-        if (extract32(insn, 21, 2) == 1) {
+-            x_mov_ri(c, macl_wx(c, 30), c->pc + 4);
++        if ((op3 & ~1) != 2 || !dc_isar_feature(aa64_pauth, &c->dc) ||
++            (c->dc.pauth_active && !pauth_fast())) {
++            return false;
+         }
+-        if (dc_isar_feature(aa64_bti, &c->dc) && extract32(insn, 21, 2) != 2) {
+-            /* BTI: PSTATE.BTYPE for the target, as set_btype_for_br/blr */
+-            if (extract32(insn, 21, 2) == 1) {
+-                x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 2);
+-            } else if (rn == 16 || rn == 17) {
+-                x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 1);
+-            } else {
+-                x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
+-                macl_slow_begin(c);
+-                x_mov_rr(c, 1, HR_RDI, HR_ENV);
+-                x_mov_ri(c, HR_RSI, c->pc);
+-                x_call_abs(c, HELPER(guarded_page_br));
+-                macl_slow_end(c, -1);
+-                x_ld(c, 1, HR_RAX, HR_ENV, MOFF_PC);
+-            }
++        if ((opc == 0 || opc == 1) && op4 == 31) {           /* braaz/brabz, blraaz/blrabz */
++            tr_indirect(c, rn, opc == 1, false, 1 + m, -1);
++            return true;
++        }
++        if (opc == 2 && rn == 31 && op4 == 31) {             /* retaa / retab */
++            tr_indirect(c, 30, false, true, 1 + m, 31);
++            return true;
++        }
++        if (opc == 8 || opc == 9) {                          /* braa/brab, blraa/blrab */
++            tr_indirect(c, rn, opc == 9, false, 1 + m, op4);
++            return true;
+         }
+-        macl_exit_indirect(c, HR_RAX);
+-        return true;
+     }
+     return false;
+ }
+-- 
+2.56.1
+

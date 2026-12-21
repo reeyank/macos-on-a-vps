@@ -1,0 +1,1836 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:56:59 +0000
+Subject: [PATCH 011/225] macl: skeleton arm64->x86-64 compiler tier emitting
+ TBs (QEMU_MACL=1)
+
+New directory target/arm/tcg/macl/. Hooks: tcg_alt_translate in tb_gen_code,
+exported x86 TB epilogue, per-TB exec counters for coverage stats, CF_PCREL
+off under the engine. Declined instructions and regimes fall back to TCG per TB.
+Covers a starter set of integer, branch and LDR/STR forms; boots arm64 Linux
+on virt with ~25% of executed guest instructions on the tier.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/translate-all.c        |  10 +
+ accel/tcg/translator.c           |  20 +
+ include/exec/translation-block.h |   7 +
+ linux-user/exit.c                |   5 +
+ target/arm/cpu.c                 |  18 +-
+ target/arm/tcg/macl/a64-branch.c |  83 +++++
+ target/arm/tcg/macl/a64-fp.c     |  10 +
+ target/arm/tcg/macl/a64-int.c    | 219 +++++++++++
+ target/arm/tcg/macl/a64-ldst.c   |  34 ++
+ target/arm/tcg/macl/a64-simd.c   |  10 +
+ target/arm/tcg/macl/a64-sys.c    |  13 +
+ target/arm/tcg/macl/macl-core.c  | 602 +++++++++++++++++++++++++++++++
+ target/arm/tcg/macl/macl-mem.c   | 104 ++++++
+ target/arm/tcg/macl/macl-rt.c    | 110 ++++++
+ target/arm/tcg/macl/macl-x86.h   | 195 ++++++++++
+ target/arm/tcg/macl/macl.h       | 126 +++++++
+ target/arm/tcg/macl/meson.build  |  11 +
+ target/arm/tcg/meson.build       |   2 +
+ target/arm/tcg/translate-a64.c   |   7 +
+ tcg/x86_64/tcg-target.c.inc      |   2 +
+ 20 files changed, 1586 insertions(+), 2 deletions(-)
+ create mode 100644 target/arm/tcg/macl/a64-branch.c
+ create mode 100644 target/arm/tcg/macl/a64-fp.c
+ create mode 100644 target/arm/tcg/macl/a64-int.c
+ create mode 100644 target/arm/tcg/macl/a64-ldst.c
+ create mode 100644 target/arm/tcg/macl/a64-simd.c
+ create mode 100644 target/arm/tcg/macl/a64-sys.c
+ create mode 100644 target/arm/tcg/macl/macl-core.c
+ create mode 100644 target/arm/tcg/macl/macl-mem.c
+ create mode 100644 target/arm/tcg/macl/macl-rt.c
+ create mode 100644 target/arm/tcg/macl/macl-x86.h
+ create mode 100644 target/arm/tcg/macl/macl.h
+ create mode 100644 target/arm/tcg/macl/meson.build
+
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index ecb88de..ad8b0b1 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -226,6 +226,9 @@ bool cpu_unwind_state_data(CPUState *cpu, uintptr_t host_pc, uint64_t *data)
+     return false;
+ }
+ 
++int (*tcg_alt_translate)(CPUState *cpu, TranslationBlock *tb, vaddr pc,
++                         void *host_pc, int *max_insns);
++
+ void page_init(void)
+ {
+     page_table_config_init();
+@@ -247,6 +250,13 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
+     tcg_func_start(tcg_ctx);
+ 
+     CPUState *cs = env_cpu(env);
++    if (tcg_alt_translate) {
++        /* MACL: an alternative compiler may take the whole TB, or decline. */
++        ret = tcg_alt_translate(cs, tb, pc, host_pc, max_insns);
++        if (ret != INT_MIN) {
++            return ret;
++        }
++    }
+     tcg_ctx->cpu = cs;
+     cs->cc->tcg_ops->translate_code(cs, tb, max_insns, pc, host_pc);
+ 
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 2083f42..7494c0b 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -45,11 +45,26 @@ bool translator_io_start(DisasContextBase *db)
+     return true;
+ }
+ 
++/* MACL stats: when set, the next translated TB adds its icount to *counter per execution. */
++__thread uint64_t *translator_exec_counter;
++static __thread TCGOp *exec_counter_op;
++
+ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
+ {
+     TCGv_i32 count = NULL;
+     TCGOp *icount_start_insn = NULL;
+ 
++    exec_counter_op = NULL;
++    if (translator_exec_counter) {
++        TCGv_ptr p = tcg_constant_ptr(translator_exec_counter);
++        TCGv_i64 t = tcg_temp_new_i64();
++        tcg_gen_ld_i64(t, p, 0);
++        tcg_gen_add_i64(t, t, tcg_constant_i64(0));
++        exec_counter_op = tcg_last_op();
++        tcg_gen_st_i64(t, p, 0);
++        translator_exec_counter = NULL;
++    }
++
+     if ((cflags & CF_USE_ICOUNT) || !(cflags & CF_NOIRQ)) {
+         count = tcg_temp_new_i32();
+         tcg_gen_ld_i32(count, tcg_env,
+@@ -93,6 +108,11 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
+ static void gen_tb_end(const TranslationBlock *tb, uint32_t cflags,
+                        TCGOp *icount_start_insn, int num_insns)
+ {
++    if (exec_counter_op) {
++        tcg_set_insn_param(exec_counter_op, 2,
++                           tcgv_i64_arg(tcg_constant_i64(num_insns)));
++        exec_counter_op = NULL;
++    }
+     if (cflags & CF_USE_ICOUNT) {
+         /*
+          * Update the num_insn immediate parameter now that we know
+diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
+index 5a7a638..e422c8f 100644
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -215,4 +215,11 @@ static inline void tb_set_page_addr1(TranslationBlock *tb,
+ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
+                               tb_page_addr_t last);
+ 
++/*
++ * MACL: optional alternative TB compiler. Returns the generated code size,
++ * -1 for code buffer overflow, or INT_MIN to decline (TCG translates the TB).
++ */
++extern int (*tcg_alt_translate)(CPUState *cpu, TranslationBlock *tb, vaddr pc,
++                                void *host_pc, int *max_insns);
++
+ #endif /* EXEC_TRANSLATION_BLOCK_H */
+diff --git a/linux-user/exit.c b/linux-user/exit.c
+index 1ff8fe4..88aee88 100644
+--- a/linux-user/exit.c
++++ b/linux-user/exit.c
+@@ -27,8 +27,13 @@
+ extern void __gcov_dump(void);
+ #endif
+ 
++void macl_stats_exit(void) __attribute__((weak));
++
+ void preexit_cleanup(CPUArchState *env, int code)
+ {
++    if (macl_stats_exit) {
++        macl_stats_exit();
++    }
+ #ifdef CONFIG_GCOV
+         __gcov_dump();
+ #endif
+diff --git a/target/arm/cpu.c b/target/arm/cpu.c
+index 91a1a75..bec210e 100644
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "exec/translation-block.h"
+ #include "qemu/qemu-print.h"
+ #include "qemu/timer.h"
+ #include "qemu/log.h"
+@@ -1838,6 +1839,9 @@ static void arm_clear_aarch64_idregs(ARMCPU *cpu)
+     SET_IDREG(&cpu->isar, ID_AA64FPFR0, 0);
+ }
+ 
++bool macl_enabled(void);
++int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc, int *max_insns);
++
+ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
+ {
+     CPUState *cs = CPU(dev);
+@@ -1848,8 +1852,18 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
+     Error *local_err = NULL;
+ 
+ #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+-    /* Use pc-relative instructions in system-mode */
+-    tcg_cflags_set(cs, CF_PCREL);
++    /*
++     * Use pc-relative instructions in system-mode, except under the MACL
++     * engine, whose blocks embed absolute guest PCs.
++     */
++    if (!macl_enabled()) {
++        tcg_cflags_set(cs, CF_PCREL);
++    }
++#endif
++#ifdef CONFIG_TCG
++    if (macl_enabled()) {
++        tcg_alt_translate = macl_translate;
++    }
+ #endif
+ 
+     /* If we needed to query the host kernel for the CPU features
+diff --git a/target/arm/tcg/macl/a64-branch.c b/target/arm/tcg/macl/a64-branch.c
+new file mode 100644
+index 0000000..b1e7d46
+--- /dev/null
++++ b/target/arm/tcg/macl/a64-branch.c
+@@ -0,0 +1,83 @@
++/*
++ * MACL engine: branches (seam: branch). Skeleton coverage only; see spec/11-seam-branch.md.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++#include "helper.h"
++#include "helper-a64.h"
++
++bool macl_tr_branch(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++
++    if ((insn & 0x7c000000) == 0x14000000) {                 /* b / bl */
++        if (insn >> 31) {
++            x_mov_ri(c, macl_wx(c, 30), c->pc + 4);
++        }
++        macl_exit_goto_tb(c, c->pc + sextract64(insn, 0, 26) * 4);
++        return true;
++    }
++    if ((insn & 0xff000010) == 0x54000000) {                 /* b.cond */
++        int xcc = macl_cond(c, extract32(insn, 0, 4));
++        macl_exit_cc(c, xcc, c->pc + sextract64(insn, 5, 19) * 4, c->pc + 4);
++        return true;
++    }
++    if ((insn & 0x7e000000) == 0x34000000) {                 /* cbz / cbnz */
++        int sf = insn >> 31, nz = extract32(insn, 24, 1), rt = extract32(insn, 0, 5);
++        uint64_t dest = c->pc + sextract64(insn, 5, 19) * 4;
++        if (rt == 31) {
++            macl_exit_goto_tb(c, nz ? c->pc + 4 : dest);
++            return true;
++        }
++        macl_flags_clobber(c);
++        {
++            int h = macl_rx(c, rt);
++            x_test_rr(c, sf, h, h);
++        }
++        macl_exit_cc(c, nz ? XC_NE : XC_E, dest, c->pc + 4);
++        return true;
++    }
++    if ((insn & 0x7e000000) == 0x36000000) {                 /* tbz / tbnz */
++        int bit = (extract32(insn, 31, 1) << 5) | extract32(insn, 19, 5);
++        int nz = extract32(insn, 24, 1), rt = extract32(insn, 0, 5);
++        uint64_t dest = c->pc + sextract64(insn, 5, 14) * 4;
++        if (rt == 31) {
++            macl_exit_goto_tb(c, nz ? c->pc + 4 : dest);
++            return true;
++        }
++        macl_flags_clobber(c);
++        x_bt_ri(c, bit >= 32, macl_rx(c, rt), bit);
++        macl_exit_cc(c, nz ? XC_B : XC_AE, dest, c->pc + 4);
++        return true;
++    }
++    if ((insn & 0xff9ffc1f) == 0xd61f0000 && extract32(insn, 21, 2) != 3) {  /* br / blr / ret */
++        int rn = extract32(insn, 5, 5);
++        if (rn == 31) {
++            x_mov_ri(c, HR_RAX, 0);
++        } else {
++            x_mov_rr(c, 1, HR_RAX, macl_rx(c, rn));
++        }
++        if (extract32(insn, 21, 2) == 1) {
++            x_mov_ri(c, macl_wx(c, 30), c->pc + 4);
++        }
++        if (dc_isar_feature(aa64_bti, &c->dc) && extract32(insn, 21, 2) != 2) {
++            /* BTI: PSTATE.BTYPE for the target, as set_btype_for_br/blr */
++            if (extract32(insn, 21, 2) == 1) {
++                x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 2);
++            } else if (rn == 16 || rn == 17) {
++                x_st_i(c, 0, HR_ENV, offsetof(CPUARMState, btype), 1);
++            } else {
++                x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
++                macl_slow_begin(c);
++                x_mov_rr(c, 1, HR_RDI, HR_ENV);
++                x_mov_ri(c, HR_RSI, c->pc);
++                x_call_abs(c, HELPER(guarded_page_br));
++                macl_slow_end(c, -1);
++                x_ld(c, 1, HR_RAX, HR_ENV, MOFF_PC);
++            }
++        }
++        macl_exit_indirect(c, HR_RAX);
++        return true;
++    }
++    return false;
++}
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+new file mode 100644
+index 0000000..70b3474
+--- /dev/null
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -0,0 +1,10 @@
++/*
++ * MACL engine: scalar floating point (seam: fp). Empty in the skeleton; see spec/13-seam-fp.md.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++
++bool macl_tr_fp(MaclCtx *c)
++{
++    return false;
++}
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+new file mode 100644
+index 0000000..7b2711b
+--- /dev/null
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -0,0 +1,219 @@
++/*
++ * MACL engine: integer data processing (seam: int). Skeleton coverage only; see spec/10-seam-int.md.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++
++/* flag-neutral rotate right (BMI2 rorx) */
++static void x_rorx(MaclCtx *c, int w, int d, int s, int n)
++{
++    x_vex_rr(c, 3, 3, w, 0, 0xf0, d, 0, s);
++    x_e8(c, n);
++}
++
++static bool tr_addsub_imm(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), sub = extract32(insn, 30, 1), S = extract32(insn, 29, 1);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int32_t imm = extract32(insn, 10, 12) << (extract32(insn, 22, 1) ? 12 : 0);
++    int hn, hd;
++
++    if (extract32(insn, 23, 1)) {
++        return false;                    /* addg/subg */
++    }
++    hn = macl_rx(c, rn);
++    if (!S) {
++        hd = macl_wx(c, rd);
++        x_lea(c, sf, hd, hn, sub ? -imm : imm);
++        return true;
++    }
++    if (rd == 31) {
++        if (sub) {
++            x_alu_ri(c, XA_CMP, sf, hn, imm);
++        } else {
++            x_mov_rr(c, sf, HR_RAX, hn);
++            x_alu_ri(c, XA_ADD, sf, HR_RAX, imm);
++        }
++    } else {
++        hd = macl_wx(c, rd);
++        x_mov_rr(c, sf, hd, hn);
++        x_alu_ri(c, sub ? XA_SUB : XA_ADD, sf, hd, imm);
++    }
++    macl_flags_set(c, sub ? MFK_SUB : MFK_ADD);
++    return true;
++}
++
++static bool tr_movw(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), opc = extract32(insn, 29, 2);
++    int hw = extract32(insn, 21, 2), rd = extract32(insn, 0, 5);
++    uint64_t imm = extract32(insn, 5, 16);
++    int hd;
++
++    if (opc == 1 || (!sf && hw > 1)) {
++        return false;
++    }
++    if (rd == 31) {
++        return true;
++    }
++    if (opc == 3) {                      /* movk: flag-neutral insert */
++        hd = macl_rwx(c, rd);
++        if (hw) {
++            x_rorx(c, sf, hd, hd, hw * 16);
++        }
++        x_opc(c, 0xc7 | X_66, 0, 0, 0, hd);
++        x_e8(c, 0xc0 | (hd & 7));
++        x_e8(c, imm);
++        x_e8(c, imm >> 8);
++        if (hw) {
++            x_rorx(c, sf, hd, hd, (sf ? 64 : 32) - hw * 16);
++        } else if (!sf) {
++            x_mov_rr(c, 0, hd, hd);
++        }
++        return true;
++    }
++    imm <<= hw * 16;
++    if (opc == 0) {
++        imm = ~imm;
++    }
++    if (!sf) {
++        imm = (uint32_t)imm;
++    }
++    hd = macl_wx(c, rd);
++    x_mov_ri(c, hd, imm);
++    return true;
++}
++
++static bool tr_adr(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int rd = extract32(insn, 0, 5);
++    int64_t off = (sextract64(insn, 5, 19) << 2) | extract32(insn, 29, 2);
++    uint64_t v = extract32(insn, 31, 1) ? (c->pc & ~0xfffull) + (off << 12) : c->pc + off;
++
++    if (rd != 31) {
++        x_mov_ri(c, macl_wx(c, rd), v);
++    }
++    return true;
++}
++
++/* RAX = Rm shifted (ZR aware).  Caller has dealt with EFLAGS. */
++static void shifted_rm_to_rax(MaclCtx *c, int sf, int rm, int type, int amount)
++{
++    static const int xs[] = { XS_SHL, XS_SHR, XS_SAR, XS_ROR };
++    if (rm == 31) {
++        x_mov_ri(c, HR_RAX, 0);
++        return;
++    }
++    x_mov_rr(c, sf, HR_RAX, macl_rx(c, rm));
++    if (amount) {
++        x_shift_ri(c, xs[type], sf, HR_RAX, amount);
++    }
++}
++
++static bool tr_logic_reg(MaclCtx *c)
++{
++    static const int xa[] = { XA_AND, XA_OR, XA_XOR, XA_AND };
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), opc = extract32(insn, 29, 2);
++    int type = extract32(insn, 22, 2), N = extract32(insn, 21, 1);
++    int rm = extract32(insn, 16, 5), amount = extract32(insn, 10, 6);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++
++    if (!sf && amount >= 32) {
++        return false;
++    }
++    if (opc == 1 && rn == 31 && !amount && !N && rm != 31) {    /* mov rd, rm */
++        if (rd != 31) {
++            int hm = macl_rx(c, rm);
++            x_mov_rr(c, sf, macl_wx(c, rd), hm);
++        }
++        return true;
++    }
++    if (opc != 3) {
++        macl_flags_clobber(c);
++    }
++    shifted_rm_to_rax(c, sf, rm, type, amount);
++    if (N) {
++        x_grp3(c, 2, sf, HR_RAX);
++    }
++    if (rn == 31) {
++        x_mov_ri(c, HR_RCX, 0);
++        x_alu_rr(c, xa[opc], sf, HR_RAX, HR_RCX);
++    } else {
++        x_alu_rr(c, xa[opc], sf, HR_RAX, macl_rx(c, rn));
++    }
++    if (opc == 3) {
++        macl_flags_set(c, MFK_LOGIC);
++    }
++    if (rd != 31) {
++        x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
++    }
++    return true;
++}
++
++static bool tr_addsub_reg(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), sub = extract32(insn, 30, 1), S = extract32(insn, 29, 1);
++    int type = extract32(insn, 22, 2), rm = extract32(insn, 16, 5), amount = extract32(insn, 10, 6);
++    int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++
++    if (extract32(insn, 21, 1) || type == 3 || (!sf && amount >= 32)) {
++        return false;                    /* extended-register form: not in the skeleton */
++    }
++    if (!S && !sub && !amount && rm != 31 && rn != 31) {
++        if (rd != 31) {
++            int hn = macl_rx(c, rn), hm = macl_rx(c, rm);
++            x_leax(c, sf, macl_wx(c, rd), hn, hm, 0, 0);
++        }
++        return true;
++    }
++    if (S && sub && rd == 31 && !amount && rm != 31 && rn != 31) {
++        int hn = macl_rx(c, rn), hm = macl_rx(c, rm);
++        x_alu_rr(c, XA_CMP, sf, hn, hm);
++        macl_flags_set(c, MFK_SUB);
++        return true;
++    }
++    if (!S) {
++        macl_flags_clobber(c);
++    }
++    shifted_rm_to_rax(c, sf, rm, type, amount);
++    if (rn == 31) {
++        x_mov_ri(c, HR_RCX, 0);
++    } else {
++        x_mov_rr(c, sf, HR_RCX, macl_rx(c, rn));
++    }
++    x_alu_rr(c, sub ? XA_SUB : XA_ADD, sf, HR_RCX, HR_RAX);
++    if (S) {
++        macl_flags_set(c, sub ? MFK_SUB : MFK_ADD);
++    }
++    if (rd != 31) {
++        x_mov_rr(c, sf, macl_wx(c, rd), HR_RCX);
++    }
++    return true;
++}
++
++bool macl_tr_int(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++
++    if ((insn & 0x1f000000) == 0x11000000) {
++        return tr_addsub_imm(c);
++    }
++    if ((insn & 0x1f800000) == 0x12800000) {
++        return tr_movw(c);
++    }
++    if ((insn & 0x1f000000) == 0x10000000) {
++        return tr_adr(c);
++    }
++    if ((insn & 0x1f000000) == 0x0a000000) {
++        return tr_logic_reg(c);
++    }
++    if ((insn & 0x1f000000) == 0x0b000000) {
++        return tr_addsub_reg(c);
++    }
++    return false;
++}
+diff --git a/target/arm/tcg/macl/a64-ldst.c b/target/arm/tcg/macl/a64-ldst.c
+new file mode 100644
+index 0000000..a1ae559
+--- /dev/null
++++ b/target/arm/tcg/macl/a64-ldst.c
+@@ -0,0 +1,34 @@
++/*
++ * MACL engine: loads and stores (seam: ldst). Skeleton coverage only; see spec/12-seam-ldst.md.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++
++bool macl_tr_ldst(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++
++    if ((insn & 0x3f000000) == 0x39000000) {     /* LDR/STR (unsigned immediate), integer */
++        int size = extract32(insn, 30, 2), opc = extract32(insn, 22, 2);
++        int rn = extract32(insn, 5, 5), rt = extract32(insn, 0, 5);
++        int32_t off = extract32(insn, 10, 12) << size;
++
++        if (opc > 1) {
++            return false;
++        }
++        x_lea(c, 1, HR_RAX, macl_rx(c, rn), off);
++        if (opc == 0) {
++            int hs = HR_RDX;
++            if (rt == 31) {
++                x_mov_ri(c, HR_RDX, 0);
++            } else {
++                hs = macl_rx(c, rt);
++            }
++            macl_mem_store(c, hs, size);
++        } else {
++            macl_mem_load(c, rt == 31 ? -1 : rt, size, false, true);
++        }
++        return true;
++    }
++    return false;
++}
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+new file mode 100644
+index 0000000..1518f95
+--- /dev/null
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -0,0 +1,10 @@
++/*
++ * MACL engine: AdvSIMD and crypto (seam: simd). Empty in the skeleton; see spec/14-seam-simd.md.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++
++bool macl_tr_simd(MaclCtx *c)
++{
++    return false;
++}
+diff --git a/target/arm/tcg/macl/a64-sys.c b/target/arm/tcg/macl/a64-sys.c
+new file mode 100644
+index 0000000..79da5cd
+--- /dev/null
++++ b/target/arm/tcg/macl/a64-sys.c
+@@ -0,0 +1,13 @@
++/*
++ * MACL engine: system instructions, sysregs, exceptions (seam: sys). Skeleton: NOP only; see spec/15-seam-sys.md.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++
++bool macl_tr_sys(MaclCtx *c)
++{
++    if (c->insn == 0xd503201f) {
++        return true;                     /* nop */
++    }
++    return false;
++}
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+new file mode 100644
+index 0000000..3c7fa96
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -0,0 +1,602 @@
++/*
++ * MACL engine core: block driver, guest register cache, NZCV tracking, block exits.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++#include "exec/helper-proto-common.h"
++#include "accel/tcg/tb-cpu-state.h"
++
++/* Allocation order: callee-saved first so helper calls reload as little as possible. */
++static const int8_t alloc_order[] = {
++    HR_RBX, HR_R13, HR_R14, HR_R15,
++#ifndef CONFIG_USER_ONLY
++    HR_R12,             /* in user mode TCG TBs may keep guest_base in r12 */
++#endif
++    HR_RSI, HR_RDI, HR_R8, HR_R9, HR_R10, HR_R11,
++};
++#define CALLER_SAVED ((1 << HR_RSI) | (1 << HR_RDI) | (1 << HR_R8) | (1 << HR_R9) | \
++                      (1 << HR_R10) | (1 << HR_R11))
++
++/* ------------------------------------------------------------------ regs */
++
++static int reg_alloc(MaclCtx *c, int g)
++{
++    MaclRegState *s = &c->st;
++    int i, h, victim = -1;
++
++    for (i = 0; i < ARRAY_SIZE(alloc_order); i++) {
++        h = alloc_order[i];
++        if (s->h2g[h] < 0) {
++            goto got;
++        }
++        if (!(c->pinned & (1 << h)) && (victim < 0 || s->stamp[h] < s->stamp[victim])) {
++            victim = h;
++        }
++    }
++    h = victim;
++    g_assert(h >= 0);
++    {
++        int og = s->h2g[h];
++        if (s->dirty & (1u << og)) {
++            x_st(c, 1, h, HR_ENV, MOFF_X(og));
++            s->dirty &= ~(1u << og);
++        }
++        s->g2h[og] = -1;
++    }
++got:
++    s->h2g[h] = g;
++    s->g2h[g] = h;
++    return h;
++}
++
++static int reg_touch(MaclCtx *c, int h)
++{
++    c->pinned |= 1 << h;
++    c->st.stamp[h] = ++c->st.clock;
++    return h;
++}
++
++int macl_rx(MaclCtx *c, int g)
++{
++    int h = c->st.g2h[g];
++    if (h < 0) {
++        h = reg_alloc(c, g);
++        x_ld(c, 1, h, HR_ENV, MOFF_X(g));
++    }
++    return reg_touch(c, h);
++}
++
++int macl_wx(MaclCtx *c, int g)
++{
++    int h = c->st.g2h[g];
++    if (h < 0) {
++        h = reg_alloc(c, g);
++    }
++    c->st.dirty |= 1u << g;
++    return reg_touch(c, h);
++}
++
++int macl_rwx(MaclCtx *c, int g)
++{
++    int h = macl_rx(c, g);
++    c->st.dirty |= 1u << g;
++    return h;
++}
++
++static void regs_store_dirty(MaclCtx *c)
++{
++    MaclRegState *s = &c->st;
++    for (int g = 0; g < 32; g++) {
++        if (s->dirty & (1u << g)) {
++            x_st(c, 1, s->g2h[g], HR_ENV, MOFF_X(g));
++        }
++    }
++    s->dirty = 0;
++}
++
++/* ----------------------------------------------------------------- flags */
++
++/* flag-neutral: reg = (cc ? 1 : 0) << 31 */
++static void setcc_bit31(MaclCtx *c, int cc, int r)
++{
++    x_setcc(c, cc, r);
++    x_movzx8(c, r, r);
++    x_vex_rr(c, 3, 3, 0, 0, 0xf0, r, 0, r);     /* rorx r32, r32, 1 */
++    x_e8(c, 1);
++}
++
++/* Uses only mov/setcc/rorx: host EFLAGS survive. Clobbers RCX only. */
++static void flags_materialize(MaclCtx *c)
++{
++    MaclRegState *s = &c->st;
++    if (s->fl_state != MFL_HOST || s->fl_env_valid) {
++        return;
++    }
++    setcc_bit31(c, XC_S, HR_RCX);
++    x_st(c, 0, HR_RCX, HR_ENV, MOFF_NF);
++    if (s->fl_kind == MFK_LOGIC) {
++        x_st_i(c, 0, HR_ENV, MOFF_VF, 0);
++        x_st_i(c, 0, HR_ENV, MOFF_CF, 0);
++    } else {
++        setcc_bit31(c, XC_O, HR_RCX);
++        x_st(c, 0, HR_RCX, HR_ENV, MOFF_VF);
++        x_setcc(c, s->fl_kind == MFK_SUB ? XC_AE : XC_B, HR_RCX);
++        x_movzx8(c, HR_RCX, HR_RCX);
++        x_st(c, 0, HR_RCX, HR_ENV, MOFF_CF);
++    }
++    x_setcc(c, XC_NE, HR_RCX);
++    x_movzx8(c, HR_RCX, HR_RCX);
++    x_st(c, 0, HR_RCX, HR_ENV, MOFF_ZF);
++    s->fl_env_valid = true;
++}
++
++void macl_flags_set(MaclCtx *c, int kind)
++{
++    c->st.fl_state = MFL_HOST;
++    c->st.fl_kind = kind;
++    c->st.fl_env_valid = false;
++}
++
++void macl_flags_to_env(MaclCtx *c)
++{
++    flags_materialize(c);
++}
++
++void macl_flags_clobber(MaclCtx *c)
++{
++    if (c->st.fl_state == MFL_HOST) {
++        if (c->fl_live_after) {
++            flags_materialize(c);
++        }
++        c->st.fl_state = MFL_ENV;
++    }
++}
++
++int macl_cond(MaclCtx *c, int cond)
++{
++    MaclRegState *s = &c->st;
++    int base = cond & ~1, inv = cond & 1, xc = -1;
++
++    if (cond >= 14) {
++        return XC_ALWAYS;
++    }
++    if (s->fl_state == MFL_HOST) {
++        int k = s->fl_kind;
++        switch (base) {
++        case 0: xc = XC_E; break;                                   /* EQ */
++        case 2: xc = k == MFK_SUB ? XC_AE : k == MFK_ADD ? XC_B : XC_NEVER; break;  /* CS */
++        case 4: xc = XC_S; break;                                   /* MI */
++        case 6: xc = k == MFK_LOGIC ? XC_NEVER : XC_O; break;       /* VS */
++        case 8: xc = k == MFK_SUB ? XC_A : k == MFK_LOGIC ? XC_NEVER : -1; break;   /* HI */
++        case 10: xc = k == MFK_LOGIC ? XC_NS : XC_GE; break;        /* GE */
++        case 12: xc = XC_G; break;                                  /* GT (OF=0 for logic) */
++        }
++        if (xc >= 0) {
++            goto done;
++        }
++        flags_materialize(c);
++        s->fl_state = MFL_ENV;
++    }
++    /* test the env representation; clobbers RCX and EFLAGS */
++    switch (base) {
++    case 0: x_alu_mi(c, XA_CMP, 0, HR_ENV, MOFF_ZF, 0); xc = XC_E; break;
++    case 2: x_alu_mi(c, XA_CMP, 0, HR_ENV, MOFF_CF, 0); xc = XC_NE; break;
++    case 4: x_alu_mi(c, XA_CMP, 0, HR_ENV, MOFF_NF, 0); xc = XC_S; break;
++    case 6: x_alu_mi(c, XA_CMP, 0, HR_ENV, MOFF_VF, 0); xc = XC_S; break;
++    case 8:
++        x_ld(c, 0, HR_RCX, HR_ENV, MOFF_CF);
++        x_grp3(c, 3, 0, HR_RCX);
++        x_alu_rm(c, XA_AND, 0, HR_RCX, HR_ENV, MOFF_ZF);
++        xc = XC_NE;
++        break;
++    case 10:
++        x_ld(c, 0, HR_RCX, HR_ENV, MOFF_NF);
++        x_alu_rm(c, XA_XOR, 0, HR_RCX, HR_ENV, MOFF_VF);
++        xc = XC_NS;
++        break;
++    case 12:
++        x_ld(c, 0, HR_RCX, HR_ENV, MOFF_NF);
++        x_alu_rm(c, XA_XOR, 0, HR_RCX, HR_ENV, MOFF_VF);
++        x_shift_ri(c, XS_SAR, 0, HR_RCX, 31);
++        x_grp3(c, 2, 0, HR_RCX);
++        x_alu_rm(c, XA_AND, 0, HR_RCX, HR_ENV, MOFF_ZF);
++        xc = XC_NE;
++        break;
++    }
++done:
++    if (xc >= XC_ALWAYS) {
++        return inv ? (xc ^ 1) : xc;   /* ALWAYS=16 <-> NEVER=17 */
++    }
++    return inv ? (xc ^ 1) : xc;
++}
++
++/* ---------------------------------------------------------- helper calls */
++
++void macl_slow_begin(MaclCtx *c)
++{
++    flags_materialize(c);
++    c->st.fl_state = MFL_ENV;
++    regs_store_dirty(c);
++}
++
++void macl_slow_end(MaclCtx *c, int keep_hr)
++{
++    MaclRegState *s = &c->st;
++    for (int h = 0; h < 16; h++) {
++        if ((CALLER_SAVED & (1 << h)) && s->h2g[h] >= 0 && h != keep_hr) {
++            x_ld(c, 1, h, HR_ENV, MOFF_X(s->h2g[h]));
++        }
++    }
++}
++
++void macl_arg_gpr(MaclCtx *c, int argreg, int g)
++{
++    x_ld(c, 1, argreg, HR_ENV, MOFF_X(g));
++}
++
++/* ----------------------------------------------------------------- exits */
++
++void macl_sync(MaclCtx *c)
++{
++    if (c->st.fl_state == MFL_HOST && c->fl_live_after) {
++        flags_materialize(c);
++    }
++    regs_store_dirty(c);
++}
++
++static void set_pc(MaclCtx *c, uint64_t pc)
++{
++    if ((int64_t)pc == (int32_t)pc) {
++        x_st_i(c, 1, HR_ENV, MOFF_PC, pc);
++    } else {
++        x_mov_ri(c, HR_RAX, pc);
++        x_st(c, 1, HR_RAX, HR_ENV, MOFF_PC);
++    }
++}
++
++static void emit_lookup_and_jump(MaclCtx *c)
++{
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_call_abs(c, helper_lookup_tb_ptr);
++    x_jmp_r(c, HR_RAX);
++}
++
++void macl_exit_goto_tb(MaclCtx *c, uint64_t dest)
++{
++    bool same_page;
++
++    macl_sync(c);
++    set_pc(c, dest);
++#ifdef CONFIG_USER_ONLY
++    same_page = true;
++#else
++    same_page = ((dest ^ c->pc_first) & TARGET_PAGE_MASK) == 0;
++#endif
++    if (same_page && c->goto_used < 2 && !(tb_cflags(c->tb) & CF_NO_GOTO_TB)) {
++        int n = c->goto_used++;
++        while (((uintptr_t)c->p + 1) & 3) {
++            x_e8(c, 0x90);
++        }
++        x_e8(c, 0xe9);
++        c->tb->jmp_insn_offset[n] = c->p - c->buf;
++        x_e32(c, 0);
++        c->tb->jmp_reset_offset[n] = c->p - c->buf;
++        x_mov_ri(c, HR_RAX, (uintptr_t)c->tb + n);
++        x_jmp_abs(c, tcg_macl_tb_ret_addr);
++    } else {
++        emit_lookup_and_jump(c);
++    }
++    c->ended = true;
++}
++
++void macl_exit_indirect(MaclCtx *c, int hr_pc)
++{
++    x_st(c, 1, hr_pc, HR_ENV, MOFF_PC);
++    macl_sync(c);
++    emit_lookup_and_jump(c);
++    c->ended = true;
++}
++
++/* Host EFLAGS currently hold the condition xcc.  Nothing emitted here disturbs them. */
++void macl_exit_cc(MaclCtx *c, int xcc, uint64_t taken, uint64_t not_taken)
++{
++    int j;
++
++    if (xcc == XC_ALWAYS) {
++        macl_exit_goto_tb(c, taken);
++        return;
++    }
++    if (xcc == XC_NEVER) {
++        macl_exit_goto_tb(c, not_taken);
++        return;
++    }
++    macl_sync(c);
++    j = x_jcc(c, xcc);
++    macl_exit_goto_tb(c, not_taken);
++    x_patch_here(c, j);
++    macl_exit_goto_tb(c, taken);
++}
++
++/* -------------------------------------------------------- flag liveness */
++
++int macl_flags_effect(uint32_t insn)
++{
++    uint32_t op0 = extract32(insn, 25, 4);
++
++    if ((op0 & 0xe) == 0x8) {                       /* data processing, immediate */
++        uint32_t op = extract32(insn, 23, 3);
++        if (op == 2 || op == 3) {                   /* add/sub imm (and tags) */
++            return extract32(insn, 29, 1) ? MFE_WRITE : 0;
++        }
++        if (op == 4) {                              /* logical imm */
++            return extract32(insn, 29, 2) == 3 ? MFE_WRITE : 0;
++        }
++        return 0;
++    }
++    if ((op0 & 0xe) == 0xa) {                       /* branches, exceptions, system */
++        if ((insn & 0xff000010) == 0x54000000) {
++            return MFE_READ | MFE_END;              /* b.cond */
++        }
++        if ((insn & 0xfffff01f) == 0xd503201f) {
++            return 0;                               /* hint space (nop, pac hints...) */
++        }
++        if ((insn & 0xff000000) == 0xd5000000) {
++            return MFE_READ;                        /* system: conservative, not a block end here */
++        }
++        return MFE_END | (extract32(insn, 24, 8) == 0xd4 ? MFE_READ : 0);
++    }
++    if ((op0 & 0x5) == 0x4) {                       /* loads and stores */
++        return 0;
++    }
++    if ((op0 & 0x7) == 0x5) {                       /* data processing, register */
++        if (extract32(insn, 24, 5) == 0x0a) {       /* logical shifted reg */
++            return extract32(insn, 29, 2) == 3 ? MFE_WRITE : 0;
++        }
++        if (extract32(insn, 24, 5) == 0x0b) {       /* add/sub shifted/extended */
++            return extract32(insn, 29, 1) ? MFE_WRITE : 0;
++        }
++        if (extract32(insn, 21, 8) == 0xd0) {       /* adc/sbc, rmif, setf */
++            if (extract32(insn, 10, 6) == 0) {
++                return MFE_READ | (extract32(insn, 29, 1) ? MFE_WRITE : 0);
++            }
++            return MFE_READ;
++        }
++        if (extract32(insn, 21, 8) == 0xd2) {
++            return MFE_READ | MFE_WRITE;            /* ccmp/ccmn */
++        }
++        if (extract32(insn, 21, 8) == 0xd4) {
++            return MFE_READ;                        /* csel family */
++        }
++        return 0;
++    }
++    if ((op0 & 0x7) == 0x7) {                       /* FP and SIMD */
++        if ((insn & 0x5f200000) == 0x1e200000) {    /* scalar FP */
++            if (extract32(insn, 10, 4) == 8 && extract32(insn, 14, 2) == 0) {
++                return MFE_WRITE;                   /* fcmp/fcmpe */
++            }
++            if (extract32(insn, 10, 2) == 1) {
++                return MFE_READ | MFE_WRITE;        /* fccmp */
++            }
++            if (extract32(insn, 10, 2) == 3) {
++                return MFE_READ;                    /* fcsel */
++            }
++        }
++        return 0;
++    }
++    return MFE_READ;                                /* unallocated / SVE / SME: conservative */
++}
++
++static bool flags_live_at(MaclCtx *c, uint64_t pc)
++{
++    if (macl_precise_flags || ((pc ^ c->pc_first) & TARGET_PAGE_MASK)) {
++        return true;
++    }
++    for (int i = 0; i < 16; i++, pc += 4) {
++        int fe;
++        if ((pc ^ c->pc_first) & TARGET_PAGE_MASK) {
++            return true;
++        }
++        fe = macl_flags_effect(ldl_le_p(c->code + (pc - c->pc_first)));
++        if (fe & (MFE_READ | MFE_END)) {
++            return true;
++        }
++        if (fe & MFE_WRITE) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool exit_flags_live(MaclCtx *c, uint64_t pc, uint32_t insn)
++{
++    if ((insn & 0x7c000000) == 0x14000000) {            /* b / bl */
++        return flags_live_at(c, pc + sextract32(insn, 0, 26) * 4);
++    }
++    if ((insn & 0xff000010) == 0x54000000 ||            /* b.cond */
++        (insn & 0x7e000000) == 0x34000000) {            /* cbz / cbnz */
++        return flags_live_at(c, pc + sextract32(insn, 5, 19) * 4) || flags_live_at(c, pc + 4);
++    }
++    if ((insn & 0x7e000000) == 0x36000000) {            /* tbz / tbnz */
++        return flags_live_at(c, pc + sextract32(insn, 5, 14) * 4) || flags_live_at(c, pc + 4);
++    }
++    return true;
++}
++
++/* --------------------------------------------------------------- driver */
++
++static bool tr_insn(MaclCtx *c)
++{
++    uint32_t op0 = extract32(c->insn, 25, 4);
++
++    if ((op0 & 0xe) == 0x8) {
++        return macl_tr_int(c);
++    }
++    if ((op0 & 0xe) == 0xa) {
++        return (c->insn & 0xff000000) == 0xd5000000 ? macl_tr_sys(c) : macl_tr_branch(c);
++    }
++    if ((op0 & 0x5) == 0x4) {
++        return macl_tr_ldst(c);
++    }
++    if ((op0 & 0x7) == 0x5) {
++        return macl_tr_int(c);
++    }
++    if ((op0 & 0x7) == 0x7) {
++        return (c->insn & 0x5f000000) == 0x1e000000 || (c->insn & 0x5f000000) == 0x1f000000
++               ? macl_tr_fp(c) : macl_tr_simd(c);
++    }
++    return false;
++}
++
++int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc, int *max_insns)
++{
++    MaclCtx ctx, *c = &ctx;
++    DisasContext *dc = &c->dc;
++    uint32_t cflags = tb_cflags(tb);
++    uint8_t *highwater = tcg_ctx->code_gen_highwater;
++    bool live_after[TCG_MAX_INSNS];
++    int n_max, n, exitreq;
++
++    if (!is_a64(cpu_env(cpu))) {
++        return MACL_DECLINE;
++    }
++    if (!host_pc || (cflags & (CF_USE_ICOUNT | CF_SINGLE_STEP | CF_MEMI_ONLY | CF_PCREL |
++                               CF_BP_PAGE))) {
++        macl_stats_decline(0);
++        return MACL_DECLINE;
++    }
++    memset(c, 0, sizeof(*c));
++    c->cpu = cpu;
++    c->env = cpu_env(cpu);
++    c->tb = tb;
++    dc->base.tb = tb;
++    dc->base.pc_first = pc;
++    dc->base.pc_next = pc;
++    dc->base.pc_second_page = -1;
++    dc->base.is_jmp = DISAS_NEXT;
++    dc->base.max_insns = *max_insns;
++    dc->base.host_addr[0] = host_pc;
++    dc->base.code_mmuidx = cpu_mmu_index(cpu, true);
++    macl_a64_init_dc(dc, cpu);
++    /* Regimes the tier does not model yet run on TCG. See spec/00-architecture.md "decline". */
++    if (dc->ss_active || dc->pstate_il || dc->pstate_uinj || dc->be_data != MO_LE ||
++        dc->btype != 0 || dc->mte_active[0] || dc->mte_active[1] || dc->pstate_sm || dc->pstate_za ||
++        dc->align_mem || dc->nv || dc->gcs_en || dc->fgt_active || cpu->neg.plugin_mem_cbs) {
++        if (getenv("QEMU_MACL_DEBUG")) {
++            fprintf(stderr, "macl regime decline pc=%" PRIx64 " ss=%d il=%d uinj=%d be=%d bt=%d mte=%d/%d sm=%d za=%d "
++                    "align=%d nv=%d gcs=%d fgt=%d plug=%d\n", (uint64_t)pc, dc->ss_active, dc->pstate_il, dc->pstate_uinj,
++                    dc->be_data != MO_LE, dc->bt, dc->mte_active[0], dc->mte_active[1], dc->pstate_sm,
++                    dc->pstate_za, dc->align_mem, dc->nv, dc->gcs_en, dc->fgt_active, !!cpu->neg.plugin_mem_cbs);
++        }
++        macl_stats_decline(0);
++        return MACL_DECLINE;
++    }
++
++    n_max = dc->base.max_insns;
++    c->pc_first = pc;
++    c->code = host_pc;
++    c->buf = c->p = (uint8_t *)tcg_ctx->code_gen_ptr;
++    memset(c->st.g2h, -1, sizeof(c->st.g2h));
++    memset(c->st.h2g, -1, sizeof(c->st.h2g));
++
++    /* backward NZCV liveness over the straight-line code */
++    {
++        bool live = true;
++        for (int i = n_max - 1; i >= 0; i--) {
++            uint32_t insn = ldl_le_p(c->code + i * 4);
++            int fe = macl_flags_effect(insn);
++            if (fe & MFE_END) {
++                live_after[i] = macl_precise_flags || exit_flags_live(c, pc + i * 4, insn);
++                live = (fe & MFE_READ) || live_after[i];
++            } else {
++                live_after[i] = live || macl_precise_flags;
++                live = (fe & MFE_READ) || (!(fe & MFE_WRITE) && live);
++            }
++        }
++    }
++
++    tb->jmp_reset_offset[0] = TB_JMP_OFFSET_INVALID;
++    tb->jmp_reset_offset[1] = TB_JMP_OFFSET_INVALID;
++    tcg_ctx->gen_insn_data = tcg_malloc(sizeof(uint64_t) * n_max * INSN_START_WORDS);
++    tcg_ctx->data_gen_ptr = NULL;
++
++    if (c->p + 256 > highwater) {
++        return -1;
++    }
++    if (macl_stats_on) {
++        /* patched below with the instruction count */
++        x_e8(c, 0x48); x_e8(c, 0xb8); x_e64(c, (uintptr_t)macl_stats_macl_counter());
++        x_alu_mi(c, XA_ADD, 1, HR_RAX, 0, 0x7fffffff);
++    }
++    exitreq = -1;
++    if (!(cflags & CF_NOIRQ)) {
++        x_alu_mi(c, XA_CMP, 0, HR_ENV,
++                 (int32_t)offsetof(CPUState, neg.icount_decr.u32) - (int32_t)sizeof(CPUState), 0);
++        exitreq = x_jcc(c, XC_L);
++    }
++    {
++        int stats_imm_off = macl_stats_on ? 10 + 3 : 0;   /* movabs(10) + REX,81,modrm */
++
++        for (n = 0; n < n_max; n++) {
++            MaclRegState save = c->st;
++            uint8_t *p0 = c->p;
++            uint8_t goto0 = c->goto_used;
++
++            if (c->p + 2048 > highwater) {
++                return -1;
++            }
++            if (c->p - c->buf > 0xe000) {
++                break;
++            }
++            c->idx = n;
++            c->pc = pc + n * 4;
++            c->insn = ldl_le_p(c->code + n * 4);
++            c->pinned = 0;
++            c->fl_live_after = live_after[n];
++            if (!tr_insn(c)) {
++                c->st = save;
++                c->p = p0;
++                c->goto_used = goto0;
++                c->ended = false;
++                if (n == 0) {
++                    macl_stats_decline(c->insn);
++                    return MACL_DECLINE;
++                }
++                break;
++            }
++            tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 0] = c->pc;
++            tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 1] = 0;
++            tcg_ctx->gen_insn_data[n * INSN_START_WORDS + 2] = 0;
++            tcg_ctx->gen_insn_end_off[n] = c->p - c->buf;
++            if (c->ended) {
++                n++;
++                break;
++            }
++        }
++        if (!c->ended) {
++            c->fl_live_after = true;
++            c->pc = pc + n * 4;
++            macl_exit_goto_tb(c, pc + n * 4);
++        }
++        if (macl_stats_on) {
++            uint32_t v = n;
++            memcpy(c->buf + stats_imm_off, &v, 4);
++        }
++    }
++    if (exitreq >= 0) {
++        x_patch_here(c, exitreq);
++        x_mov_ri(c, HR_RAX, (uintptr_t)tb + TB_EXIT_REQUESTED);
++        x_jmp_abs(c, tcg_macl_tb_ret_addr);
++    }
++    if (getenv("QEMU_MACL_DEBUG")) {
++        fprintf(stderr, "macl tb pc=%" PRIx64 " n=%d:", (uint64_t)pc, n);
++        for (int i = 0; i < n; i++) {
++            fprintf(stderr, " %08x", ldl_le_p(c->code + i * 4));
++        }
++        fprintf(stderr, "\n");
++    }
++    tb->size = n * 4;
++    tb->icount = n;
++    *max_insns = n;
++    qatomic_inc(&macl_stat_tb_macl);
++    return c->p - c->buf;
++}
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+new file mode 100644
+index 0000000..9ad22d6
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -0,0 +1,104 @@
++/*
++ * MACL engine: guest memory access (seam: mem). Skeleton: helper call per access in system mode, guest_base in user mode. See spec/20-seam-mem.md.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++#include "tcg/tcg-ldst.h"
++#include "accel/tcg/cpu-ldst.h"
++#ifdef CONFIG_USER_ONLY
++#include "user/guest-base.h"
++#endif
++
++#ifndef CONFIG_USER_ONLY
++/* Clean the address in RAX as QEMU's gen_top_byte_ignore does.  EFLAGS are dead here. */
++static void clean_tbi(MaclCtx *c)
++{
++    int tbi = c->dc.tbid;
++
++    if (tbi == 0) {
++        return;
++    }
++    x_mov_rr(c, 1, HR_RCX, HR_RAX);
++    x_shift_ri(c, XS_SHL, 1, HR_RCX, 8);
++    x_shift_ri(c, XS_SAR, 1, HR_RCX, 8);
++    if (tbi == 3) {
++        x_mov_rr(c, 1, HR_RAX, HR_RCX);
++    } else {
++        x_alu_rr(c, tbi == 1 ? XA_AND : XA_OR, 1, HR_RAX, HR_RCX);
++    }
++}
++
++static MemOpIdx oi_for(MaclCtx *c, int size)
++{
++    return make_memop_idx(size | MO_LE, arm_to_core_mmu_idx(c->dc.mmu_idx));
++}
++#else
++static void user_addr(MaclCtx *c)
++{
++    /* linux-user runs with TBI0: drop the tag byte without touching EFLAGS (BMI2) */
++    x_mov_ri(c, HR_RCX, 8);
++    x_vex_rr(c, 1, 2, 1, 0, 0xf7, HR_RAX, HR_RCX, HR_RAX);   /* shlx rax, rax, rcx */
++    x_vex_rr(c, 3, 2, 1, 0, 0xf7, HR_RAX, HR_RCX, HR_RAX);   /* shrx rax, rax, rcx */
++    x_mov_ri(c, HR_RCX, guest_base);
++}
++#endif
++
++void macl_mem_load(MaclCtx *c, int rt, int size, bool sign, bool ext64)
++{
++    int dst;
++#ifdef CONFIG_USER_ONLY
++    static const int zx[] = { 0xb6 | X_0F, 0xb7 | X_0F, 0x8b, 0x8b };
++    static const int sx[] = { 0xbe | X_0F, 0xbf | X_0F, 0x63, 0x8b };
++    user_addr(c);
++    dst = rt < 0 ? HR_RDX : macl_wx(c, rt);
++    if (sign) {
++        x_rmx(c, sx[size], ext64 || size == 3, dst, HR_RCX, HR_RAX, 0, 0);
++    } else {
++        x_rmx(c, zx[size], size == 3, dst, HR_RCX, HR_RAX, 0, 0);
++    }
++#else
++    static void *const fn[] = { helper_ldub_mmu, helper_lduw_mmu, helper_ldul_mmu, helper_ldq_mmu };
++    macl_slow_begin(c);
++    clean_tbi(c);
++    x_mov_rr(c, 1, HR_RSI, HR_RAX);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_mov_ri(c, HR_RDX, oi_for(c, size));
++    x_e8(c, 0x48); x_e8(c, 0x8d); x_e8(c, 0x0d); x_e32(c, 0);     /* lea rcx, [rip] = retaddr */
++    x_call_abs(c, fn[size]);
++    macl_slow_end(c, -1);
++    /* allocate the destination only now: slow_begin must not see it as dirty */
++    dst = rt < 0 ? HR_RDX : macl_wx(c, rt);
++    if (sign) {
++        switch (size) {
++        case 0: x_movsx8(c, ext64, dst, HR_RAX); break;
++        case 1: x_movsx16(c, ext64, dst, HR_RAX); break;
++        case 2: if (ext64) { x_movsx32(c, dst, HR_RAX); } else { x_mov_rr(c, 0, dst, HR_RAX); } break;
++        default: x_mov_rr(c, 1, dst, HR_RAX); break;
++        }
++    } else {
++        x_mov_rr(c, 1, dst, HR_RAX);
++    }
++#endif
++}
++
++void macl_mem_store(MaclCtx *c, int src, int size)
++{
++#ifdef CONFIG_USER_ONLY
++    static const int st[] = { 0x88 | X_B8, 0x89 | X_66, 0x89, 0x89 };
++    g_assert(src != HR_RCX && src != HR_RAX);
++    user_addr(c);
++    x_rmx(c, st[size], size == 3, src, HR_RCX, HR_RAX, 0, 0);
++#else
++    static void *const fn[] = { helper_stb_mmu, helper_stw_mmu, helper_stl_mmu, helper_stq_mmu };
++    g_assert(src != HR_RCX && src != HR_RAX);
++    macl_slow_begin(c);
++    clean_tbi(c);
++    x_mov_rr(c, 1, HR_RDX, src);
++    x_mov_rr(c, 1, HR_RSI, HR_RAX);
++    x_mov_rr(c, 1, HR_RDI, HR_ENV);
++    x_mov_ri(c, HR_RCX, oi_for(c, size));
++    x_e8(c, 0x4c); x_e8(c, 0x8d); x_e8(c, 0x05); x_e32(c, 0);     /* lea r8, [rip] = retaddr */
++    x_call_abs(c, fn[size]);
++    macl_slow_end(c, -1);
++#endif
++}
+diff --git a/target/arm/tcg/macl/macl-rt.c b/target/arm/tcg/macl/macl-rt.c
+new file mode 100644
+index 0000000..0e7a4ef
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-rt.c
+@@ -0,0 +1,110 @@
++/*
++ * MACL engine: runtime: enable switch, statistics (seam: core).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "macl.h"
++#include "qemu/atomic.h"
++
++bool macl_stats_on;
++bool macl_precise_flags;
++uint64_t macl_stat_insns_macl, macl_stat_insns_tcg;
++uint64_t macl_stat_tb_macl, macl_stat_tb_tcg;
++
++typedef struct { uint64_t exec; uint32_t tbs; uint32_t sample; } MaclBucket;
++static MaclBucket buckets[2048];
++static uint64_t regime_exec, regime_tbs;
++static int enabled = -1;
++
++static int cmp_bucket(const void *a, const void *b)
++{
++    const MaclBucket *x = *(MaclBucket *const *)a, *y = *(MaclBucket *const *)b;
++    uint64_t kx = x->exec ? x->exec : x->tbs, ky = y->exec ? y->exec : y->tbs;
++    return kx < ky ? 1 : kx > ky ? -1 : 0;
++}
++
++static void macl_stats_dump(void)
++{
++    MaclBucket *order[2048];
++    uint64_t tcg = regime_exec, m = macl_stat_insns_macl;
++    int i;
++
++    for (i = 0; i < 2048; i++) {
++        order[i] = &buckets[i];
++        tcg += buckets[i].exec;
++    }
++    qsort(order, 2048, sizeof(order[0]), cmp_bucket);
++    fprintf(stderr, "MACL stats: tbs macl=%" PRIu64 " tcg=%" PRIu64 " (regime-declined %" PRIu64 ")\n",
++            macl_stat_tb_macl, macl_stat_tb_tcg, regime_tbs);
++    fprintf(stderr, "MACL stats: guest insns macl=%" PRIu64 " tcg-fallback=%" PRIu64
++            " coverage=%.2f%%\n", m, tcg, m + tcg ? 100.0 * m / (m + tcg) : 0.0);
++    fprintf(stderr, "MACL stats: regime-declined insns=%" PRIu64 "\n", regime_exec);
++    fprintf(stderr, "MACL stats: top declined opcodes (insn>>21 bucket, sample word, TBs, executed insns in those TBs)\n");
++    for (i = 0; i < 30 && (order[i]->exec || order[i]->tbs); i++) {
++        fprintf(stderr, "  %03x %08x tbs=%u exec=%" PRIu64 "\n",
++                (unsigned)(order[i] - buckets), order[i]->sample, order[i]->tbs, order[i]->exec);
++    }
++}
++
++void macl_stats_exit(void);
++void macl_stats_exit(void)
++{
++    if (macl_stats_on) {
++        macl_stats_dump();
++    }
++}
++
++static void *stats_thread(void *arg)
++{
++    int period = (intptr_t)arg;
++    for (;;) {
++        sleep(period);
++        macl_stats_dump();
++    }
++    return NULL;
++}
++
++bool macl_enabled(void)
++{
++    if (enabled < 0) {
++        const char *e = getenv("QEMU_MACL");
++        const char *s = getenv("QEMU_MACL_STATS");
++        const char *p = getenv("QEMU_MACL_PRECISE_FLAGS");
++        enabled = e && *e == '1';
++        macl_precise_flags = p && *p == '1';
++        if (enabled && s && atoi(s) > 0) {
++            macl_stats_on = true;
++#ifndef CONFIG_USER_ONLY
++            atexit(macl_stats_dump);
++#endif
++            if (atoi(s) > 1) {
++                pthread_t t;
++                pthread_create(&t, NULL, stats_thread, (void *)(intptr_t)atoi(s));
++            }
++        }
++    }
++    return enabled;
++}
++
++uint64_t *macl_stats_macl_counter(void)
++{
++    return &macl_stat_insns_macl;
++}
++
++/* insn == 0: declined because of the CPU regime, not an instruction */
++void macl_stats_decline(uint32_t insn)
++{
++    qatomic_inc(&macl_stat_tb_tcg);
++    if (!insn) {
++        regime_tbs++;
++        if (macl_stats_on) {
++            translator_exec_counter = &regime_exec;
++        }
++        return;
++    }
++    MaclBucket *b = &buckets[insn >> 21];
++    b->tbs++;
++    b->sample = insn;
++    if (macl_stats_on) {
++        translator_exec_counter = &b->exec;
++    }
++}
+diff --git a/target/arm/tcg/macl/macl-x86.h b/target/arm/tcg/macl/macl-x86.h
+new file mode 100644
+index 0000000..f04efae
+--- /dev/null
++++ b/target/arm/tcg/macl/macl-x86.h
+@@ -0,0 +1,195 @@
++/*
++ * MACL engine: minimal x86-64 encoder (host baseline: x86-64-v3 = AVX2, BMI1/2, FMA, LZCNT).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * All emitters append at c->p.  Register numbers are the hardware numbers.
++ * Operand size: w=1 -> 64-bit, w=0 -> 32-bit (upper half zeroed, like A64 W regs).
++ */
++#ifndef MACL_X86_H
++#define MACL_X86_H
++
++enum {
++    HR_RAX, HR_RCX, HR_RDX, HR_RBX, HR_RSP, HR_RBP, HR_RSI, HR_RDI,
++    HR_R8, HR_R9, HR_R10, HR_R11, HR_R12, HR_R13, HR_R14, HR_R15,
++};
++#define HR_ENV HR_RBP   /* CPUARMState *, same as TCG_AREG0 */
++
++/* x86 condition codes */
++enum {
++    XC_O, XC_NO, XC_B, XC_AE, XC_E, XC_NE, XC_BE, XC_A,
++    XC_S, XC_NS, XC_P, XC_NP, XC_L, XC_GE, XC_LE, XC_G,
++    XC_ALWAYS = 16, XC_NEVER = 17,
++};
++/* ALU group numbers */
++enum { XA_ADD, XA_OR, XA_ADC, XA_SBB, XA_AND, XA_SUB, XA_XOR, XA_CMP };
++/* shift group numbers */
++enum { XS_ROL, XS_ROR, XS_RCL, XS_RCR, XS_SHL, XS_SHR, XS_SAL_, XS_SAR };
++
++/* opcode flag bits */
++#define X_0F   0x0100
++#define X_66   0x0200
++#define X_F3   0x0400
++#define X_F2   0x0800
++#define X_B8   0x1000   /* byte-register operands: force REX for spl/bpl/sil/dil */
++#define X_0F38 0x2000
++#define X_0F3A 0x4000
++#define X_LOCK 0x8000
++
++static inline void x_e8(MaclCtx *c, uint8_t v) { *c->p++ = v; }
++static inline void x_e32(MaclCtx *c, uint32_t v) { memcpy(c->p, &v, 4); c->p += 4; }
++static inline void x_e64(MaclCtx *c, uint64_t v) { memcpy(c->p, &v, 8); c->p += 8; }
++
++static inline void x_opc(MaclCtx *c, int opc, int w, int reg, int index, int base)
++{
++    int rex = 0x40 | (w << 3) | ((reg >> 3) << 2) | ((index >> 3) << 1) | (base >> 3);
++    if (opc & X_LOCK) x_e8(c, 0xf0);
++    if (opc & X_66) x_e8(c, 0x66);
++    if (opc & X_F3) x_e8(c, 0xf3);
++    if (opc & X_F2) x_e8(c, 0xf2);
++    if (rex != 0x40 || ((opc & X_B8) && ((reg & 15) >= 4 || (base & 15) >= 4))) {
++        x_e8(c, rex);
++    }
++    if (opc & (X_0F | X_0F38 | X_0F3A)) x_e8(c, 0x0f);
++    if (opc & X_0F38) x_e8(c, 0x38);
++    if (opc & X_0F3A) x_e8(c, 0x3a);
++    x_e8(c, opc & 0xff);
++}
++
++/* ModRM for [base + disp] */
++static inline void x_mem(MaclCtx *c, int reg, int base, int32_t disp)
++{
++    int mod = (disp == 0 && (base & 7) != 5) ? 0 : (disp == (int8_t)disp ? 1 : 2);
++    x_e8(c, (mod << 6) | ((reg & 7) << 3) | (base & 7));
++    if ((base & 7) == 4) x_e8(c, 0x24);
++    if (mod == 1) x_e8(c, disp); else if (mod == 2) x_e32(c, disp);
++}
++/* ModRM+SIB for [base + index*(1<<shift) + disp]; index must not be RSP */
++static inline void x_memx(MaclCtx *c, int reg, int base, int index, int shift, int32_t disp)
++{
++    int mod = (disp == 0 && (base & 7) != 5) ? 0 : (disp == (int8_t)disp ? 1 : 2);
++    x_e8(c, (mod << 6) | ((reg & 7) << 3) | 4);
++    x_e8(c, (shift << 6) | ((index & 7) << 3) | (base & 7));
++    if (mod == 1) x_e8(c, disp); else if (mod == 2) x_e32(c, disp);
++}
++
++/* generic forms */
++static inline void x_rr(MaclCtx *c, int opc, int w, int reg, int rm)
++{ x_opc(c, opc, w, reg, 0, rm); x_e8(c, 0xc0 | ((reg & 7) << 3) | (rm & 7)); }
++static inline void x_rm(MaclCtx *c, int opc, int w, int reg, int base, int32_t disp)
++{ x_opc(c, opc, w, reg, 0, base); x_mem(c, reg, base, disp); }
++static inline void x_rmx(MaclCtx *c, int opc, int w, int reg, int base, int index, int shift, int32_t disp)
++{ x_opc(c, opc, w, reg, index, base); x_memx(c, reg, base, index, shift, disp); }
++
++/* moves */
++static inline void x_mov_rr(MaclCtx *c, int w, int d, int s) { if (d != s || !w) x_rr(c, 0x8b, w, d, s); }
++static inline void x_ld(MaclCtx *c, int w, int d, int base, int32_t disp) { x_rm(c, 0x8b, w, d, base, disp); }
++static inline void x_st(MaclCtx *c, int w, int s, int base, int32_t disp) { x_rm(c, 0x89, w, s, base, disp); }
++static inline void x_st8(MaclCtx *c, int s, int base, int32_t disp) { x_rm(c, 0x88 | X_B8, 0, s, base, disp); }
++static inline void x_st16(MaclCtx *c, int s, int base, int32_t disp) { x_rm(c, 0x89 | X_66, 0, s, base, disp); }
++static inline void x_ldzx8(MaclCtx *c, int d, int base, int32_t disp) { x_rm(c, 0xb6 | X_0F, 0, d, base, disp); }
++static inline void x_ldzx16(MaclCtx *c, int d, int base, int32_t disp) { x_rm(c, 0xb7 | X_0F, 0, d, base, disp); }
++static inline void x_ldsx8(MaclCtx *c, int w, int d, int base, int32_t disp) { x_rm(c, 0xbe | X_0F, w, d, base, disp); }
++static inline void x_ldsx16(MaclCtx *c, int w, int d, int base, int32_t disp) { x_rm(c, 0xbf | X_0F, w, d, base, disp); }
++static inline void x_ldsx32(MaclCtx *c, int d, int base, int32_t disp) { x_rm(c, 0x63, 1, d, base, disp); }
++static inline void x_movzx8(MaclCtx *c, int d, int s) { x_rr(c, 0xb6 | X_0F | X_B8, 0, d, s); }
++static inline void x_movzx16(MaclCtx *c, int d, int s) { x_rr(c, 0xb7 | X_0F, 0, d, s); }
++static inline void x_movsx8(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xbe | X_0F | X_B8, w, d, s); }
++static inline void x_movsx16(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xbf | X_0F, w, d, s); }
++static inline void x_movsx32(MaclCtx *c, int d, int s) { x_rr(c, 0x63, 1, d, s); }
++/* mov reg, imm: never touches EFLAGS */
++static inline void x_mov_ri(MaclCtx *c, int d, uint64_t imm)
++{
++    if (imm == (uint32_t)imm) {
++        x_opc(c, 0xb8 + (d & 7), 0, 0, 0, d); x_e32(c, imm);
++    } else if ((int64_t)imm == (int32_t)imm) {
++        x_opc(c, 0xc7, 1, 0, 0, d); x_e8(c, 0xc0 | (d & 7)); x_e32(c, imm);
++    } else {
++        x_opc(c, 0xb8 + (d & 7), 1, 0, 0, d); x_e64(c, imm);
++    }
++}
++/* mov dword/qword [base+disp], simm32 */
++static inline void x_st_i(MaclCtx *c, int w, int base, int32_t disp, int32_t imm)
++{ x_opc(c, 0xc7, w, 0, 0, base); x_mem(c, 0, base, disp); x_e32(c, imm); }
++static inline void x_lea(MaclCtx *c, int w, int d, int base, int32_t disp) { x_rm(c, 0x8d, w, d, base, disp); }
++static inline void x_leax(MaclCtx *c, int w, int d, int base, int index, int shift, int32_t disp)
++{ x_rmx(c, 0x8d, w, d, base, index, shift, disp); }
++
++/* ALU: d = d op s (sets EFLAGS) */
++static inline void x_alu_rr(MaclCtx *c, int op, int w, int d, int s) { x_rr(c, 0x03 + (op << 3), w, d, s); }
++static inline void x_alu_rm(MaclCtx *c, int op, int w, int d, int base, int32_t disp) { x_rm(c, 0x03 + (op << 3), w, d, base, disp); }
++static inline void x_alu_mr(MaclCtx *c, int op, int w, int base, int32_t disp, int s) { x_rm(c, 0x01 + (op << 3), w, s, base, disp); }
++static inline void x_alu_ri(MaclCtx *c, int op, int w, int d, int32_t imm)
++{
++    if (imm == (int8_t)imm) { x_opc(c, 0x83, w, 0, 0, d); x_e8(c, 0xc0 | (op << 3) | (d & 7)); x_e8(c, imm); }
++    else { x_opc(c, 0x81, w, 0, 0, d); x_e8(c, 0xc0 | (op << 3) | (d & 7)); x_e32(c, imm); }
++}
++static inline void x_alu_mi(MaclCtx *c, int op, int w, int base, int32_t disp, int32_t imm)
++{
++    if (imm == (int8_t)imm) { x_opc(c, 0x83, w, 0, 0, base); x_mem(c, op, base, disp); x_e8(c, imm); }
++    else { x_opc(c, 0x81, w, 0, 0, base); x_mem(c, op, base, disp); x_e32(c, imm); }
++}
++static inline void x_test_rr(MaclCtx *c, int w, int a, int b) { x_rr(c, 0x85, w, b, a); }
++static inline void x_test_ri(MaclCtx *c, int w, int a, int32_t imm)
++{ x_opc(c, 0xf7, w, 0, 0, a); x_e8(c, 0xc0 | (a & 7)); x_e32(c, imm); }
++static inline void x_bt_ri(MaclCtx *c, int w, int a, int bit)
++{ x_opc(c, 0xba | X_0F, w, 0, 0, a); x_e8(c, 0xe0 | (a & 7)); x_e8(c, bit); }
++/* shifts (set EFLAGS) */
++static inline void x_shift_ri(MaclCtx *c, int op, int w, int d, int n)
++{ x_opc(c, 0xc1, w, 0, 0, d); x_e8(c, 0xc0 | (op << 3) | (d & 7)); x_e8(c, n); }
++static inline void x_shift_cl(MaclCtx *c, int op, int w, int d)
++{ x_opc(c, 0xd3, w, 0, 0, d); x_e8(c, 0xc0 | (op << 3) | (d & 7)); }
++/* group 3: 2=not 3=neg 4=mul 5=imul 6=div 7=idiv (rdx:rax) */
++static inline void x_grp3(MaclCtx *c, int op, int w, int r)
++{ x_opc(c, 0xf7, w, 0, 0, r); x_e8(c, 0xc0 | (op << 3) | (r & 7)); }
++static inline void x_imul_rr(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xaf | X_0F, w, d, s); }
++static inline void x_setcc(MaclCtx *c, int cc, int r) { x_rr(c, (0x90 + cc) | X_0F | X_B8, 0, 0, r); }
++static inline void x_cmov(MaclCtx *c, int cc, int w, int d, int s) { x_rr(c, (0x40 + cc) | X_0F, w, d, s); }
++static inline void x_bswap(MaclCtx *c, int w, int r) { x_opc(c, (0xc8 + (r & 7)) | X_0F, w, 0, 0, r); }
++static inline void x_lzcnt(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xbd | X_0F | X_F3, w, d, s); }
++static inline void x_tzcnt(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xbc | X_0F | X_F3, w, d, s); }
++static inline void x_popcnt(MaclCtx *c, int w, int d, int s) { x_rr(c, 0xb8 | X_0F | X_F3, w, d, s); }
++
++/* control flow.  Returns the offset (from c->buf) of the rel32 to patch. */
++static inline int x_jcc(MaclCtx *c, int cc)
++{ x_e8(c, 0x0f); x_e8(c, 0x80 + cc); x_e32(c, 0); return c->p - c->buf - 4; }
++static inline int x_jmp(MaclCtx *c) { x_e8(c, 0xe9); x_e32(c, 0); return c->p - c->buf - 4; }
++/* make the rel32 at 'off' point to the current position */
++static inline void x_patch_here(MaclCtx *c, int off)
++{ int32_t rel = (c->p - c->buf) - (off + 4); memcpy(c->buf + off, &rel, 4); }
++static inline void x_patch_to(MaclCtx *c, int off, int target_off)
++{ int32_t rel = target_off - (off + 4); memcpy(c->buf + off, &rel, 4); }
++static inline void x_jmp_abs(MaclCtx *c, const void *target)
++{
++    int64_t rel = (const uint8_t *)target - (c->p + 5);
++    if (rel == (int32_t)rel) { x_e8(c, 0xe9); x_e32(c, rel); }
++    else { x_mov_ri(c, HR_RAX, (uintptr_t)target); x_e8(c, 0xff); x_e8(c, 0xe0); }
++}
++static inline void x_jmp_r(MaclCtx *c, int r) { x_opc(c, 0xff, 0, 0, 0, r); x_e8(c, 0xe0 | (r & 7)); }
++static inline void x_call_abs(MaclCtx *c, const void *target)
++{
++    int64_t rel = (const uint8_t *)target - (c->p + 5);
++    if (rel == (int32_t)rel) { x_e8(c, 0xe8); x_e32(c, rel); }
++    else { x_mov_ri(c, HR_RAX, (uintptr_t)target); x_e8(c, 0xff); x_e8(c, 0xd0); }
++}
++
++/*
++ * Generic VEX encoder for the FP/SIMD seams.
++ * pp: 0=none 1=66 2=F3 3=F2; map: 1=0F 2=0F38 3=0F3A; l: 0=128 1=256.
++ * x_vex_rr: op reg, vvvv, rm(reg);  x_vex_rm: op reg, vvvv, [base+disp]
++ */
++static inline void x_vex(MaclCtx *c, int pp, int map, int w, int l, int reg, int vvvv, int index, int base)
++{
++    int r = !(reg >> 3 & 1), x = !(index >> 3 & 1), b = !(base >> 3 & 1);
++    if (map == 1 && !w && x && b) {
++        x_e8(c, 0xc5); x_e8(c, (r << 7) | ((~vvvv & 15) << 3) | (l << 2) | pp);
++    } else {
++        x_e8(c, 0xc4); x_e8(c, (r << 7) | (x << 6) | (b << 5) | map);
++        x_e8(c, (w << 7) | ((~vvvv & 15) << 3) | (l << 2) | pp);
++    }
++}
++static inline void x_vex_rr(MaclCtx *c, int pp, int map, int w, int l, int opc, int reg, int vvvv, int rm)
++{ x_vex(c, pp, map, w, l, reg, vvvv, 0, rm); x_e8(c, opc); x_e8(c, 0xc0 | ((reg & 7) << 3) | (rm & 7)); }
++static inline void x_vex_rm(MaclCtx *c, int pp, int map, int w, int l, int opc, int reg, int vvvv, int base, int32_t disp)
++{ x_vex(c, pp, map, w, l, reg, vvvv, 0, base); x_e8(c, opc); x_mem(c, reg, base, disp); }
++
++#endif
+diff --git a/target/arm/tcg/macl/macl.h b/target/arm/tcg/macl/macl.h
+new file mode 100644
+index 0000000..7d04f8f
+--- /dev/null
++++ b/target/arm/tcg/macl/macl.h
+@@ -0,0 +1,126 @@
++/*
++ * MACL engine: purpose-built arm64 -> x86-64 compiler tier that emits QEMU TranslationBlocks.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Contract for every seam lives in spec/ (engine/spec). Read it before editing.
++ */
++#ifndef MACL_H
++#define MACL_H
++
++#include "qemu/osdep.h"
++#include "cpu.h"
++#include "internals.h"
++#include "../translate.h"
++#include "exec/translation-block.h"
++#include "tcg/tcg.h"
++#include "exec/target_page.h"
++#include "accel/tcg/cpu-mmu-index.h"
++
++#define MACL_DECLINE INT_MIN
++
++/* flag state */
++enum { MFL_ENV, MFL_HOST };
++/* how host EFLAGS encode NZCV when state == MFL_HOST */
++enum {
++    MFK_SUB,   /* after x86 sub/cmp: N=SF Z=ZF C=!CF V=OF */
++    MFK_ADD,   /* after x86 add:     N=SF Z=ZF C=CF  V=OF */
++    MFK_LOGIC, /* after x86 and/test: N=SF Z=ZF C=0 V=0 (x86 CF=OF=0) */
++};
++
++/* macl_flags_effect() result bits */
++#define MFE_READ  1
++#define MFE_WRITE 2
++#define MFE_END   4   /* control transfer: liveness after it comes from the successors */
++
++typedef struct MaclRegState {
++    int8_t g2h[32];        /* guest X0..X30, 31 = SP -> host reg or -1 */
++    int8_t h2g[16];        /* host reg -> guest reg or -1 */
++    uint32_t dirty;        /* guest regs whose host copy is newer than env */
++    uint32_t stamp[16];
++    uint32_t clock;
++    uint8_t fl_state, fl_kind;
++    bool fl_env_valid;     /* env NF/ZF/CF/VF also hold the current flags */
++} MaclRegState;
++
++typedef struct MaclCtx {
++    DisasContext dc;       /* QEMU's decoded TB flags: mmu_idx, current_el, fp_excp_el, tbid, isar... */
++    CPUState *cpu;
++    CPUARMState *env;
++    TranslationBlock *tb;
++    uint8_t *buf, *p;      /* code start / cursor */
++    const uint8_t *code;   /* host pointer to the guest code at pc_first */
++    uint64_t pc_first;
++    uint64_t pc;           /* pc of the instruction being translated */
++    uint32_t insn;
++    int idx;               /* index of this instruction in the block */
++    MaclRegState st;
++    uint16_t pinned;       /* host regs handed out during this instruction (not evictable) */
++    bool fl_live_after;    /* guest NZCV is read after this instruction before being overwritten */
++    bool ended;            /* an exit was emitted; the block is complete */
++    uint8_t goto_used;     /* goto_tb slots consumed */
++} MaclCtx;
++
++#include "macl-x86.h"
++
++/* env offsets (relative to HR_ENV) */
++#define MOFF_X(n)  ((int32_t)offsetof(CPUARMState, xregs[n]))
++#define MOFF_PC    ((int32_t)offsetof(CPUARMState, pc))
++#define MOFF_NF    ((int32_t)offsetof(CPUARMState, NF))
++#define MOFF_ZF    ((int32_t)offsetof(CPUARMState, ZF))
++#define MOFF_CF    ((int32_t)offsetof(CPUARMState, CF))
++#define MOFF_VF    ((int32_t)offsetof(CPUARMState, VF))
++#define MOFF_V(n)  ((int32_t)offsetof(CPUARMState, vfp.zregs[n]))
++
++/* ---- macl-core.c (seam: core) ---- */
++bool macl_enabled(void);
++int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc, int *max_insns);
++int macl_flags_effect(uint32_t insn);
++
++/* guest GPR cache. g: 0..30 = X0..X30, 31 = SP (never XZR: the caller decides). */
++int macl_rx(MaclCtx *c, int g);    /* host reg holding guest g (loaded, read-only use) */
++int macl_wx(MaclCtx *c, int g);    /* host reg that will be fully overwritten (64 bits) */
++int macl_rwx(MaclCtx *c, int g);   /* loaded and marked dirty */
++
++/* NZCV. These (and macl_sync / macl_slow_begin) clobber RCX only; RAX and RDX survive. */
++void macl_flags_set(MaclCtx *c, int kind);  /* the x86 op just emitted produced guest NZCV */
++void macl_flags_clobber(MaclCtx *c);        /* call BEFORE emitting x86 code that trashes EFLAGS */
++void macl_flags_to_env(MaclCtx *c);         /* force materialisation into env (keeps EFLAGS) */
++int macl_cond(MaclCtx *c, int a64cond);     /* x86 cc (or XC_ALWAYS/XC_NEVER) testing an A64 cond */
++
++/* helper calls that keep the register cache intact; see spec/01-core-abi.md */
++void macl_slow_begin(MaclCtx *c);           /* flags+dirty regs -> env; EFLAGS dead afterwards */
++void macl_slow_end(MaclCtx *c, int keep_hr);/* reload cached regs living in caller-saved hosts.
++                                             * Never hold a macl_wx() result across slow_begin. */
++void macl_arg_gpr(MaclCtx *c, int argreg, int g);  /* after slow_begin: argreg = guest g */
++
++/* block exits (each ends the block) */
++void macl_sync(MaclCtx *c);
++void macl_exit_goto_tb(MaclCtx *c, uint64_t dest);
++void macl_exit_indirect(MaclCtx *c, int hr_pc);
++void macl_exit_cc(MaclCtx *c, int xcc, uint64_t taken, uint64_t not_taken);
++
++/* ---- macl-mem.c (seam: mem) ---- address in RAX; clobbers RAX, RCX, RDX and EFLAGS state */
++void macl_mem_load(MaclCtx *c, int rt, int size, bool sign, bool ext64);  /* rt: guest reg, -1 = discard */
++void macl_mem_store(MaclCtx *c, int src_hr, int size);
++
++/* ---- instruction seams: return false = unsupported, block ends before this insn ---- */
++bool macl_tr_int(MaclCtx *c);     /* a64-int.c    */
++bool macl_tr_branch(MaclCtx *c);  /* a64-branch.c */
++bool macl_tr_ldst(MaclCtx *c);    /* a64-ldst.c   */
++bool macl_tr_fp(MaclCtx *c);      /* a64-fp.c     */
++bool macl_tr_simd(MaclCtx *c);    /* a64-simd.c   */
++bool macl_tr_sys(MaclCtx *c);     /* a64-sys.c    */
++
++/* ---- macl-rt.c (seam: core) ---- */
++extern bool macl_stats_on;
++extern bool macl_precise_flags;
++extern uint64_t macl_stat_insns_macl, macl_stat_insns_tcg;
++extern uint64_t macl_stat_tb_macl, macl_stat_tb_tcg;
++void macl_stats_decline(uint32_t insn);     /* arms the exec counter for the TCG fallback TB */
++uint64_t *macl_stats_macl_counter(void);
++extern const void *tcg_macl_tb_ret_addr;    /* exported from the x86 TCG backend */
++extern __thread uint64_t *translator_exec_counter;
++
++void macl_a64_init_dc(DisasContext *dc, CPUState *cpu);  /* translate-a64.c */
++
++#endif
+diff --git a/target/arm/tcg/macl/meson.build b/target/arm/tcg/macl/meson.build
+new file mode 100644
+index 0000000..d22fd13
+--- /dev/null
++++ b/target/arm/tcg/macl/meson.build
+@@ -0,0 +1,11 @@
++arm_ss.add(when: 'TARGET_AARCH64', if_true: files(
++  'macl-core.c',
++  'macl-rt.c',
++  'macl-mem.c',
++  'a64-int.c',
++  'a64-branch.c',
++  'a64-ldst.c',
++  'a64-fp.c',
++  'a64-simd.c',
++  'a64-sys.c',
++))
+diff --git a/target/arm/tcg/meson.build b/target/arm/tcg/meson.build
+index a3e9d55..50aafdc 100644
+--- a/target/arm/tcg/meson.build
++++ b/target/arm/tcg/meson.build
+@@ -98,3 +98,5 @@ arm_common_system_ss.add(when: 'CONFIG_ARM_GICV5', if_true: files(
+ arm_user_ss.add(files(
+   'tlb_helper.c',
+ ))
++
++subdir('macl')
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index 7af9ac7..e8458c4 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -11194,6 +11194,13 @@ static void aarch64_tr_init_disas_context(DisasContextBase *dcbase,
+     dc->base.max_insns = MIN(dc->base.max_insns, bound);
+ }
+ 
++/* MACL: decode TB flags into a DisasContext without emitting TCG ops. */
++void macl_a64_init_dc(DisasContext *dc, CPUState *cpu);
++void macl_a64_init_dc(DisasContext *dc, CPUState *cpu)
++{
++    aarch64_tr_init_disas_context(&dc->base, cpu);
++}
++
+ static void aarch64_tr_tb_start(DisasContextBase *db, CPUState *cpu)
+ {
+ }
+diff --git a/tcg/x86_64/tcg-target.c.inc b/tcg/x86_64/tcg-target.c.inc
+index 3fca069..83f117b 100644
+--- a/tcg/x86_64/tcg-target.c.inc
++++ b/tcg/x86_64/tcg-target.c.inc
+@@ -141,6 +141,7 @@ static TCGReg tcg_target_call_oarg_reg(TCGCallReturnKind kind, int slot)
+ #define have_lzcnt      (cpuinfo & CPUINFO_LZCNT)
+ 
+ static const tcg_insn_unit *tb_ret_addr;
++const void *tcg_macl_tb_ret_addr;   /* MACL: epilogue entry with RAX = exit value */
+ 
+ static bool patch_reloc(tcg_insn_unit *code_ptr, int type,
+                         intptr_t value, intptr_t addend)
+@@ -4562,6 +4563,7 @@ static void tcg_target_qemu_prologue(TCGContext *s)
+ 
+     /* TB epilogue */
+     tb_ret_addr = tcg_splitwx_to_rx(s->code_ptr);
++    tcg_macl_tb_ret_addr = tb_ret_addr;
+ 
+     tcg_out_addi(s, TCG_REG_CALL_STACK, stack_addend);
+ 
+-- 
+2.56.1
+

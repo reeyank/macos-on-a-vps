@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:19:14 +0000
+Subject: [PATCH 130/225] macl simd: drop helpers and emitters that no call
+ site uses any more
+
+macl_h_reduce/perm/ext/dup_elem/vshift_imm/widen_shift, inline_bitsel_old, gv2i, gv2i_env, my2 and
+five unused local encoders became dead as the inline paths replaced them; no behaviour change.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 196 ---------------------------------
+ 1 file changed, 196 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 57e608a..4f0f02a 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -24,8 +24,6 @@ static void x_vpor(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x
+ static void x_vpand(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xdb, d, a, b); }
+ static void x_vpandn(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xdf, d, a, b); }
+ static void x_vpshufb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x00, d, a, b); }
+-/* packed shift by immediate: ext 2 = psrlw, 4 = psraw, 6 = psllw (word) */
+-static void x_vpsh_i(MaclCtx *c, int ext, int d, int s, int imm) { x_vpsh_imm(c, ext, d, s, imm); }
+ static void x_vpunpcklqdq(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x6c, d, a, b); }
+ static void x_vmovq_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 1, 0, 0x6e, xmm, 0, r); }
+ static void x_vmovd_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 0, 0, 0x6e, xmm, 0, r); }
+@@ -51,7 +49,6 @@ static void x_vpmulhrsw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0,
+ static void x_vpmaddwd(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xf5, d, a, b); }
+ static void x_vpminuw(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x3a, d, a, b); }
+ static void x_vpminud(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x3b, d, a, b); }
+-static void x_vpmovmskb(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 1, 0, 0, 0xd7, d, 0, s); }
+ #define SC_NX 13
+ #define SC_S0 13
+ #define SC_S1 14
+@@ -188,63 +185,8 @@ static void vec_load_elem(MaclCtx *c, int xmm, int vreg, int elem, int size)
+ 
+ /* our own out-of-line helpers are plain C functions with TCG helper-like signatures */
+ 
+-/* broadcast element 'idx' of size 'esz' to V[rd] (q=0: 64 bits, q=1: 128 bits) */
+-static void macl_h_dup_elem(void *vd, const void *vn, uint32_t desc, uint32_t data)
+-{
+-    int esz = data & 3, q = (data >> 2) & 1, idx = data >> 3;
+-    int n = 1 << esz, oprsz = q ? 16 : 8;
+-    uint8_t tmp[16];
+-    for (int i = 0; i < oprsz; i++) {
+-        tmp[i] = ((const uint8_t *)vn)[idx * n + (i % n)];
+-    }
+-    memcpy(vd, tmp, oprsz);
+-    memset((uint8_t *)vd + oprsz, 0, simd_maxsz(desc) - oprsz);
+-}
+-
+-/* UZP/TRN/ZIP: data: esz(2) | q(1)<<2 | part(1)<<3 | kind(2)<<4 */
+-static void macl_h_perm(void *vd, const void *vn, const void *vm, uint32_t desc)
+-{
+-    uint32_t data = simd_data(desc);
+-    int esz = data & 3, q = (data >> 2) & 1, part = (data >> 3) & 1, kind = (data >> 4) & 3;
+-    int n = 1 << esz, elements = (q ? 16 : 8) >> esz;
+-    uint8_t tmp[16];
+ 
+-    for (int i = 0; i < elements; i++) {
+-        int idx, o, w;
+-        if (kind == 0) {                    /* uzp */
+-            idx = 2 * i + part;
+-        } else if (kind == 1) {             /* trn */
+-            idx = (i & 1) * elements + (i & ~1) + part;
+-        } else {                            /* zip */
+-            idx = (i & 1) * elements + ((part * elements + i) >> 1);
+-        }
+-        const uint8_t *src = (idx & elements) ? (const uint8_t *)vm : (const uint8_t *)vn;
+-        int ei = idx & (elements - 1);
+-        o = i << esz;
+-        memcpy(tmp + o, src + (ei << esz), n);
+-        (void)w;
+-    }
+-    memcpy(vd, tmp, q ? 16 : 8);
+-    memset((uint8_t *)vd + (q ? 16 : 8), 0, simd_maxsz(desc) - (q ? 16 : 8));
+-}
+ 
+-/* EXT: concatenation of vn (low) and vm (high) shifted right by 'data' bytes, 8 (q=0) or 16 bytes */
+-static void macl_h_ext(void *vd, const void *vn, const void *vm, uint32_t desc)
+-{
+-    uint32_t data = simd_data(desc);
+-    int q = data >> 8, sh = data & 0xff;
+-    uint8_t n[16], m[16], tmp[16];
+-    int sz = q ? 16 : 8;
+-    memcpy(n, vn, 16);
+-    memcpy(m, vm, 16);
+-    /* EXT result = (Vn:Vm >> sh * 8) low sz bytes: Vn supplies the low part */
+-    for (int i = 0; i < sz; i++) {
+-        int pos = i + sh;
+-        tmp[i] = pos < sz ? n[pos] : m[pos - sz];
+-    }
+-    memcpy(vd, tmp, q ? 16 : 8);
+-    memset((uint8_t *)vd + (q ? 16 : 8), 0, simd_maxsz(desc) - (q ? 16 : 8));
+-}
+ 
+ /* ------------------------------------------------------------ helper-path histogram */
+ 
+@@ -419,43 +361,8 @@ static void gv2p_env(MaclCtx *c, void *fn, int rd, int rn, bool q, int32_t data,
+     macl_slow_end_lite(c, -1);
+ }
+ 
+-/* 2 vectors + i64 immediate (rd may equal rn) */
+-static void gv2i(MaclCtx *c, void *fn, int rd, int rn, bool q, int64_t imm, int32_t data)
+-{
+-    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
+-    macl_slow_begin_lite(c);
+-    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
+-    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
+-    x_mov_ri(c, HR_RDX, imm);
+-    x_mov_ri(c, HR_RCX, desc);
+-    x_call_abs(c, fn);
+-    macl_slow_end_lite(c, -1);
+-}
+ 
+-static void gv2i_env(MaclCtx *c, void *fn, int rd, int rn, bool q, int64_t imm, int32_t env_ofs)
+-{
+-    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), imm);
+-    macl_slow_begin_lite(c);
+-    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
+-    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
+-    x_lea(c, 1, HR_RDX, HR_ENV, env_ofs);
+-    x_mov_ri(c, HR_RCX, desc);
+-    x_call_abs(c, fn);
+-    macl_slow_end_lite(c, -1);
+-}
+ 
+-/* my own helper, signature (void *vd, void *vn, uint32_t desc, uint32_t data) */
+-/* our own helpers take (vd, vn, desc) / (vd, vn, vm, desc), data in the descriptor like TCG's */
+-static void my2(MaclCtx *c, void *fn, int rd, int rn, bool q, int32_t data)
+-{
+-    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
+-    macl_slow_begin_lite(c);
+-    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
+-    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
+-    x_mov_ri(c, HR_RDX, desc);
+-    x_call_abs(c, fn);
+-    macl_slow_end_lite(c, -1);
+-}
+ 
+ static void my3(MaclCtx *c, void *fn, int rd, int rn, int rm, bool q, int32_t data)
+ {
+@@ -2157,10 +2064,6 @@ enum {
+     IO_CMEQ, IO_CMGT, IO_CMHI, IO_CMGE, IO_CMHS, IO_CMTST,
+ };
+ 
+-static void x_vex_rr_op(MaclCtx *c, int opc, int d, int a, int b)
+-{
+-    x_vex_rr(c, 1, 1, 0, 0, opc, d, a, b);
+-}
+ 
+ 
+ /* ------------------------------------------------------------ write-through host-XMM run cache
+@@ -2267,14 +2170,11 @@ static void x_vpslld_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x72, 6
+ static void x_vpsrlq_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x73, 2, d, s, imm); }
+ static void x_vpsrldq_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x73, 3, d, s, imm); }
+ static void x_vpsllq_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x73, 6, d, s, imm); }
+-static void x_vpslldq_i(MaclCtx *c, int d, int s, int imm) { x_vpshifb(c, 0x73, 7, d, s, imm); }
+ 
+ /* unary/2-op VEX (vvvv=0 => 1111 ignored): dst=reg, src=rm */
+ static void x_vpmovsxbw(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x20, d, 0, s); }
+ static void x_vpmovsxwd(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x23, d, 0, s); }
+ static void x_vpmovsxdq(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x25, d, 0, s); }
+-static void x_vpmovsxwq(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x24, d, 0, s); }
+-static void x_vpmovsxbq(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x22, d, 0, s); }
+ static void x_vpmovzxbw(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x30, d, 0, s); }
+ static void x_vpmovzxwd(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x33, d, 0, s); }
+ static void x_vpmovzxdq(MaclCtx *c, int d, int s) { x_vex_rr(c, 1, 2, 0, 0, 0x35, d, 0, s); }
+@@ -3332,22 +3232,6 @@ static bool simd_reduce_inline(MaclCtx *c, int op, int esz, int q, int rd, int r
+     return true;
+ }
+ 
+-static void inline_bitsel_old(MaclCtx *c, int q, int rd, int maskreg, int breg, int creg)
+-{
+-    /* rd = (b & mask) | (c & ~mask), 16 bytes then truncate */
+-    x_vld(c, 0, HR_ENV, MOFF_V(breg));
+-    x_vld(c, 1, HR_ENV, MOFF_V(creg));
+-    x_vld(c, 2, HR_ENV, MOFF_V(maskreg));
+-    x_vpand(c, 0, 0, 2);
+-    x_vpandn(c, 2, 2, 1);
+-    x_vpor(c, 0, 0, 2);
+-    if (!q) {
+-        x_vpxor(c, 15, 15, 15);
+-        x_vpunpcklqdq(c, 0, 0, 15);
+-    }
+-    x_vst(c, 0, HR_ENV, MOFF_V(rd));
+-    vec_clear_from(c, rd, 16);
+-}
+ 
+ 
+ /* generic runtime helper for 3-vector ops without a TCG gvec helper */
+@@ -3695,23 +3579,6 @@ enum {
+         } \
+     } while (0)
+ 
+-static void macl_h_vshift_imm(void *vd, void *vn, uint32_t desc)
+-{
+-    intptr_t oprsz = simd_oprsz(desc);
+-    int data = simd_data(desc);
+-    int op = data & 15, esz = (data >> 4) & 3, imm = (data >> 8) & 0x7f;
+-    int w = 8 << esz;
+-    int sh = imm < w ? imm : w - 1;
+-    int shu = imm < w ? imm : w;
+-
+-    switch (esz) {
+-    case 0: { typedef int8_t T; typedef uint8_t U; VSHIFT2_SWITCH(VSHIFT_BODY); break; }
+-    case 1: { typedef int16_t T; typedef uint16_t U; VSHIFT2_SWITCH(VSHIFT_BODY); break; }
+-    case 2: { typedef int32_t T; typedef uint32_t U; VSHIFT2_SWITCH(VSHIFT_BODY); break; }
+-    default: { typedef int64_t T; typedef uint64_t U; VSHIFT2_SWITCH(VSHIFT_BODY); break; }
+-    }
+-    memset((uint8_t *)vd + oprsz, 0, simd_maxsz(desc) - oprsz);
+-}
+ 
+ /* saturating shift left by immediate: SQSHL_si, UQSHL_si, SQSHLU_si (scalar) */
+ enum { VQO_SQSHL, VQO_UQSHL, VQO_SQSHLU };
+@@ -3896,34 +3763,6 @@ static void macl_h_narrow_shift(void *vd, const void *vn, CPUARMState *env, uint
+     }
+ }
+ 
+-/* SSHLL/USHLL: widen the low (q=0) or high (q=1) 64-bit half of Vn and shift left by imm */
+-static void macl_h_widen_shift(void *vd, const void *vn, uint32_t desc)
+-{
+-    int data = simd_data(desc);
+-    int is_signed = data & 1, esz = (data >> 1) & 3, imm = (data >> 4) & 0x3f, q = (data >> 10) & 1;
+-    uint64_t src;
+-    int elsz = 8 << esz, relsz = 16 << esz;
+-    int elements = 8 >> esz;
+-    uint8_t out[16];
+-
+-    memcpy(&src, (const uint8_t *)vn + (q ? 8 : 0), 8);
+-    memset(out, 0, sizeof(out));
+-    for (int i = 0; i < elements; i++) {
+-        uint64_t v;
+-        if (is_signed) {
+-            int64_t sv = esz == 0 ? (int64_t)(int8_t)(src >> (i * 8)) :
+-                         esz == 1 ? (int64_t)(int16_t)(src >> (i * 16)) :
+-                                    (int64_t)(int32_t)(src >> (i * 32));
+-            v = (uint64_t)sv << imm;
+-        } else {
+-            uint64_t uv = (src >> (i * elsz)) & (((uint64_t)1 << elsz) - 1u);
+-            v = uv << imm;
+-        }
+-        memcpy(out + i * (relsz / 8), &v, relsz / 8);
+-    }
+-    memcpy(vd, out, 16);
+-    memset((uint8_t *)vd + 16, 0, simd_maxsz(desc) - 16);
+-}
+ 
+ 
+ /* ---- inline vector/scalar shift by immediate (script: SSE shifts per element size) ---- */
+@@ -4641,41 +4480,6 @@ static inline uint8_t macl_rbit8(uint8_t x)
+     return x;
+ }
+ 
+-/* data: op(3) | esz<<4 */
+-static void macl_h_reduce(void *vd, const void *vn, uint32_t desc)
+-{
+-    int data = simd_data(desc);
+-    int op = data & 7, esz = (data >> 4) & 3;
+-    intptr_t oprsz = simd_oprsz(desc);
+-    int eb = 1 << esz, elems = (int)(oprsz / eb);
+-    int is_signed = (op == RED_SADDLV || op == RED_SMAXV || op == RED_SMINV);
+-    int widen = (op == RED_SADDLV || op == RED_UADDLV);
+-    int obits = 8 << (esz + (widen ? 1 : 0));
+-    uint64_t res = 0;
+-
+-    for (int i = 0; i < elems; i++) {
+-        const uint8_t *p = (const uint8_t *)vn + i * eb;
+-        uint64_t u = macl_rd_u(p, eb);
+-        int64_t s = macl_rd_s(p, eb);
+-        if (i == 0) {
+-            res = (op == RED_ADDV || op == RED_UADDLV || op == RED_UMAXV || op == RED_UMINV) ? u : (uint64_t)s;
+-            continue;
+-        }
+-        switch (op) {
+-        case RED_ADDV: res += u; break;
+-        case RED_SADDLV: res += (uint64_t)s; break;
+-        case RED_UADDLV: res += u; break;
+-        case RED_SMAXV: if (s > (int64_t)res) res = (uint64_t)s; break;
+-        case RED_UMAXV: if (u > res) res = u; break;
+-        case RED_SMINV: if (s < (int64_t)res) res = (uint64_t)s; break;
+-        default: if (u < res) res = u; break;
+-        }
+-    }
+-    res &= macl_mask_bits(obits);
+-    memcpy(vd, &res, 8);
+-    memset((uint8_t *)vd + 8, 0, simd_maxsz(desc) - 8);
+-    (void)is_signed;
+-}
+ 
+ /* narrow one source element (width 2*esz bits) to esz bits */
+ static uint64_t macl_narrow1(int op, int esz, uint64_t src, bool *qc)
+-- 
+2.56.1
+

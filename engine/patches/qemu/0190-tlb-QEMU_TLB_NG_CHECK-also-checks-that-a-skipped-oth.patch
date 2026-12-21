@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:04:28 +0000
+Subject: [PATCH 190/225] tlb: QEMU_TLB_NG_CHECK also checks that a skipped
+ other-ASID live table holds no global entry in the range
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cputlb.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index ca3507d..2d7dc98 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -2029,6 +2029,21 @@ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+         for (mmu_idx = 0; mmu_idx < BANK_NIDX; mmu_idx++) {
+             if (((live >> mmu_idx) & 1) && !cpu->neg.tlb.d[mmu_idx].user_global) {
+                 live &= ~(1u << mmu_idx);
++                if (unlikely(ng_check_on)) {
++                    CPUTLBDescFast *f = cpu_tlb_fast(cpu, mmu_idx);
++
++                    for (size_t i = 0; i < tlb_n_entries(f); i++) {
++                        vaddr pg = tlb_entry_page(&f->table[i]);
++
++                        if (!tlb_entry_is_empty(&f->table[i]) &&
++                            cpu->neg.tlb.d[mmu_idx].fulltlb[i].global &&
++                            pg - d.addr < d.len) {
++                            fprintf(stderr, "rskip: global entry %lx in range mmu %d\n",
++                                    (unsigned long)pg, mmu_idx);
++                            abort();
++                        }
++                    }
++                }
+             }
+         }
+         if (live != d.idxmap) {
+-- 
+2.56.1
+

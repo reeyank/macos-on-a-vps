@@ -1,0 +1,413 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:31:29 +0000
+Subject: [PATCH 030/225] macl int: keep live NZCV in EFLAGS across
+ flag-clobbering ops (lahf/seto park in AX) instead of materialising to env
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 226 ++++++++++++++++++++--------------
+ 1 file changed, 131 insertions(+), 95 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index 1d46814..55c85ae 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -78,6 +78,33 @@ static void fl_drop(MaclCtx *c)
+     c->st.fl_state = MFL_ENV;
+ }
+ 
++/*
++ * Emit flag-clobbering x86 for an instruction that does not set NZCV.  If the lazy flags are busy,
++ * park them in AX (lahf: SF/ZF/CF, seto al: OF) instead of materialising them to env; the code
++ * between fl_hold and fl_release must leave RAX alone and may clobber EFLAGS freely.
++ */
++static bool fl_hold(MaclCtx *c)
++{
++    if (!fl_busy(c)) {
++        macl_flags_clobber(c);
++        return false;
++    }
++    x_e8(c, 0x9f);                                  /* lahf */
++    x_setcc(c, XC_O, HR_RAX);                       /* seto al */
++    c->st.fl_state = MFL_ENV;
++    return true;
++}
++
++static void fl_release(MaclCtx *c, bool held)
++{
++    if (held) {
++        x_e8(c, 0x04);                              /* add al, 0x7f: OF = saved OF */
++        x_e8(c, 0x7f);
++        x_e8(c, 0x9e);                              /* sahf */
++        c->st.fl_state = MFL_HOST;
++    }
++}
++
+ /* ------------------------------------------------------------- operands */
+ 
+ static int zero_in(MaclCtx *c, int scratch)
+@@ -149,20 +176,20 @@ static void sh_type(MaclCtx *c, int w, int hd, int hs, int type, int n)
+     }
+ }
+ 
+-/* operand 2 of the shifted-register forms: a cache reg when unshifted, else RAX.  Clobbers RCX. */
+-static int op2_shifted(MaclCtx *c, int w, int rm, int type, int amount)
++/* operand 2 of the shifted-register forms: a cache reg when unshifted, else scratch.  Clobbers RCX. */
++static int op2_shifted(MaclCtx *c, int w, int rm, int type, int amount, int scratch)
+ {
+     int hm;
+ 
+     if (rm == 31) {
+-        return zero_in(c, HR_RAX);
++        return zero_in(c, scratch);
+     }
+     hm = macl_rx(c, rm);
+     if (!amount) {
+         return hm;
+     }
+-    sh_type(c, w, HR_RAX, hm, type, amount);
+-    return HR_RAX;
++    sh_type(c, w, scratch, hm, type, amount);
++    return scratch;
+ }
+ 
+ /* --------------------------------------------------------------- add/sub */
+@@ -294,7 +321,7 @@ static bool tr_addsub_reg(MaclCtx *c)
+         hm = macl_rx(c, rm);
+         msh = amount;
+     } else {
+-        hm = op2_shifted(c, sf, rm, type, amount);
++        hm = op2_shifted(c, sf, rm, type, amount, HR_RAX);
+     }
+     hn = src_zr(c, rn, HR_RDX);
+     addsub(c, sf, sub, S, rd == 31 ? -1 : rd, hn, hm, msh, 0);
+@@ -367,25 +394,20 @@ static void logic(MaclCtx *c, int sf, int opc, bool N, int rd, int hn, int hm, i
+     static const int xa[] = { XA_AND, XA_OR, XA_XOR, XA_AND };
+     int hd;
+ 
+-    if (opc == 3) {
+-        fl_drop(c);
+-    } else {
+-        macl_flags_clobber(c);
+-    }
+     if (N) {
+         if (opc == 0 || opc == 3) {             /* bic / bics */
+-            hd = rd < 0 ? HR_RAX : macl_wx(c, rd);
++            hd = rd < 0 ? HR_RCX : macl_wx(c, rd);
+             x_andn(c, sf, hd, hm, hn);
+             if (opc == 3) {
+                 macl_flags_set(c, MFK_LOGIC);
+             }
+             return;
+         }
+-        if (hm != HR_RAX) {                      /* orn / eon */
+-            x_mov_rr(c, 1, HR_RAX, hm);
++        if (hm != HR_RCX) {                      /* orn / eon */
++            x_mov_rr(c, 1, HR_RCX, hm);
+         }
+-        x_not(c, sf, HR_RAX);
+-        hm = HR_RAX;
++        x_not(c, sf, HR_RCX);
++        hm = HR_RCX;
+     }
+     if (rd < 0) {
+         if (opc == 3) {
+@@ -425,6 +447,7 @@ static bool tr_logic_reg(MaclCtx *c)
+     int rm = extract32(insn, 16, 5), amount = extract32(insn, 10, 6);
+     int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
+     int hn, hm, hd;
++    bool held = false;
+ 
+     if (!sf && amount >= 32) {
+         return false;
+@@ -453,11 +476,12 @@ static bool tr_logic_reg(MaclCtx *c)
+     if (opc == 3) {
+         fl_drop(c);
+     } else {
+-        macl_flags_clobber(c);
++        held = fl_hold(c);
+     }
+-    hm = op2_shifted(c, sf, rm, type, amount);
++    hm = op2_shifted(c, sf, rm, type, amount, HR_RCX);
+     hn = src_zr(c, rn, HR_RDX);
+     logic(c, sf, opc, N, rd == 31 ? -1 : rd, hn, hm, 0);
++    fl_release(c, held);
+     return true;
+ }
+ 
+@@ -503,6 +527,7 @@ static bool tr_logic_imm(MaclCtx *c)
+     int immr = extract32(insn, 16, 6), imms = extract32(insn, 10, 6);
+     int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
+     int W = sf ? 64 : 32, hn, hd, hm = -1;
++    bool held = false;
+     uint64_t imm;
+ 
+     if (!sf && N) {
+@@ -556,12 +581,18 @@ static bool tr_logic_imm(MaclCtx *c)
+             }
+         }
+     }
++    if (opc == 3) {
++        fl_drop(c);
++    } else {
++        held = fl_hold(c);
++    }
+     if (sf && (int64_t)imm != (int32_t)imm) {
+         x_mov_ri(c, HR_RDX, imm);
+         hm = HR_RDX;
+     }
+-    hn = src_zr(c, rn, HR_RAX);
++    hn = src_zr(c, rn, HR_RCX);
+     logic(c, sf, opc, false, rd, hn, hm, (int32_t)imm);
++    fl_release(c, held);
+     return true;
+ }
+ 
+@@ -648,17 +679,18 @@ static bool tr_bitfield(MaclCtx *c)
+ 
+     if (opc == 1) {                              /* BFM: bfi / bfxil */
+         uint64_t keep = ~(MAKE_64BIT_MASK(0, len) << pos);
+-        hn = src_zr(c, rn, HR_RAX);
++        bool held;
++        hn = src_zr(c, rn, HR_RDX);
+         if (pos == 0 && len == W) {
+             x_mov_rr(c, sf, macl_wx(c, rd), hn);
+             return true;
+         }
+         hd = macl_rwx(c, rd);
+-        macl_flags_clobber(c);
++        held = fl_hold(c);
+         if (si >= ri) {
+-            sh2(c, sf, HR_RAX, hn, W - 1 - si, W - len, false);
++            sh2(c, sf, HR_RCX, hn, W - 1 - si, W - len, false);
+         } else {
+-            sh2(c, sf, HR_RAX, hn, W - len, W - len - pos, false);
++            sh2(c, sf, HR_RCX, hn, W - len, W - len - pos, false);
+         }
+         if (!sf) {
+             x_alu_ri(c, XA_AND, 0, hd, (int32_t)(uint32_t)keep);
+@@ -668,7 +700,8 @@ static bool tr_bitfield(MaclCtx *c)
+             x_mov_ri(c, HR_RDX, keep);
+             x_alu_rr(c, XA_AND, 1, hd, HR_RDX);
+         }
+-        x_alu_rr(c, XA_OR, sf, hd, HR_RAX);
++        x_alu_rr(c, XA_OR, sf, hd, HR_RCX);
++        fl_release(c, held);
+         return true;
+     }
+ 
+@@ -765,15 +798,18 @@ static void minmax(MaclCtx *c, int sf, int op, int rd, int hn, int hm, int64_t i
+     /* op: 0 smax, 1 umax, 2 smin, 3 umin */
+     static const int cc[] = { XC_GE, XC_AE, XC_LE, XC_BE };
+ 
+-    macl_flags_clobber(c);
++    int hd = macl_wx(c, rd);
++    bool held = fl_hold(c);
++
+     if (hm < 0) {
+-        x_mov_ri(c, HR_RAX, sf ? (uint64_t)imm : (uint32_t)imm);
++        x_mov_ri(c, HR_RCX, sf ? (uint64_t)imm : (uint32_t)imm);
+     } else {
+-        x_mov_rr(c, sf, HR_RAX, hm);
++        x_mov_rr(c, sf, HR_RCX, hm);
+     }
+-    x_alu_rr(c, XA_CMP, sf, hn, HR_RAX);
+-    x_cmov(c, cc[op], sf, HR_RAX, hn);
+-    x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
++    x_alu_rr(c, XA_CMP, sf, hn, HR_RCX);
++    x_cmov(c, cc[op], sf, HR_RCX, hn);
++    x_mov_rr(c, sf, hd, HR_RCX);
++    fl_release(c, held);
+ }
+ 
+ static bool tr_minmax_imm(MaclCtx *c)
+@@ -799,65 +835,61 @@ static void x_cmc(MaclCtx *c) { x_e8(c, 0xf5); }
+ static void x_clc(MaclCtx *c) { x_e8(c, 0xf8); }
+ static void x_stc(MaclCtx *c) { x_e8(c, 0xf9); }
+ 
+-/* x86 CF = guest C (inv: !C), from wherever NZCV lives now */
+-static void carry_to_cf(MaclCtx *c, bool inv)
++static bool tr_adc(MaclCtx *c)
+ {
+-    if (c->st.fl_state == MFL_HOST) {
+-        switch (c->st.fl_kind) {
++    uint32_t insn = c->insn;
++    int sf = extract32(insn, 31, 1), sbc = extract32(insn, 30, 1), S = extract32(insn, 29, 1);
++    int rm = extract32(insn, 16, 5), rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
++    int hn = rn == 31 ? -1 : macl_rx(c, rn);
++    int hm = rm == 31 ? -1 : macl_rx(c, rm);
++    int hd = rd == 31 ? -1 : macl_wx(c, rd);
++    MaclRegState fl = c->st;
++    bool held = !S && fl_hold(c);
++
++    if (hm < 0) {
++        hm = zero_in(c, HR_RCX);
++    }
++    if (hn < 0) {
++        zero_in(c, HR_RDX);
++    } else {
++        x_mov_rr(c, 1, HR_RDX, hn);
++    }
++    /* x86 CF = C (adc) or !C (sbb), read from where NZCV was before any hold */
++    if (fl.fl_state == MFL_HOST) {
++        switch (fl.fl_kind) {
+         case MFK_ADD:
+-            if (inv) {
++            if (sbc) {
+                 x_cmc(c);
+             }
+             break;
+         case MFK_SUB:
+-            if (!inv) {
++            if (!sbc) {
+                 x_cmc(c);
+             }
+             break;
+         default:
+-            if (inv) {
++            if (sbc) {
+                 x_stc(c);
+             } else {
+                 x_clc(c);
+             }
+             break;
+         }
+-        return;
+-    }
+-    x_rm(c, 0xba | X_0F, 0, 4, HR_ENV, MOFF_CF);    /* bt dword [env+CF], 0 */
+-    x_e8(c, 0);
+-    if (inv) {
+-        x_cmc(c);
+-    }
+-}
+-
+-static bool tr_adc(MaclCtx *c)
+-{
+-    uint32_t insn = c->insn;
+-    int sf = extract32(insn, 31, 1), sbc = extract32(insn, 30, 1), S = extract32(insn, 29, 1);
+-    int rm = extract32(insn, 16, 5), rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
+-    int hn = rn == 31 ? -1 : macl_rx(c, rn);
+-    int hm = rm == 31 ? -1 : macl_rx(c, rm);
+-    int hd = rd == 31 ? -1 : macl_wx(c, rd);
+-
+-    if (!S && c->fl_live_after) {
+-        macl_flags_to_env(c);
+-    }
+-    if (hm < 0) {
+-        hm = zero_in(c, HR_RDX);
+-    }
+-    if (hn < 0) {
+-        zero_in(c, HR_RAX);
+     } else {
+-        x_mov_rr(c, 1, HR_RAX, hn);
++        x_rm(c, 0xba | X_0F, 0, 4, HR_ENV, MOFF_CF);    /* bt dword [env+CF], 0 */
++        x_e8(c, 0);
++        if (sbc) {
++            x_cmc(c);
++        }
+     }
+-    carry_to_cf(c, sbc);
+-    x_alu_rr(c, sbc ? XA_SBB : XA_ADC, sf, HR_RAX, hm);
++    x_alu_rr(c, sbc ? XA_SBB : XA_ADC, sf, HR_RDX, hm);
+     if (hd >= 0) {
+-        x_mov_rr(c, sf, hd, HR_RAX);
++        x_mov_rr(c, sf, hd, HR_RDX);
+     }
+     if (S) {
+         macl_flags_set(c, sbc ? MFK_SUB : MFK_ADD);
++    } else if (held) {
++        fl_release(c, held);
+     } else {
+         fl_drop(c);
+     }
+@@ -1164,11 +1196,14 @@ static bool tr_dp2(MaclCtx *c)
+             x_shx(c, opcode == 8 ? XS_SHL : opcode == 9 ? XS_SHR : XS_SAR, sf, hd, hn, hm);
+             return true;
+         }
+-        macl_flags_clobber(c);
+-        x_mov_rr(c, sf, HR_RAX, hn);
+-        x_mov_rr(c, 0, HR_RCX, hm);
+-        x_shift_cl(c, XS_ROR, sf, HR_RAX);
+-        x_mov_rr(c, sf, hd, HR_RAX);
++        {
++            bool held = fl_hold(c);
++            x_mov_rr(c, sf, HR_RDX, hn);
++            x_mov_rr(c, 0, HR_RCX, hm);
++            x_shift_cl(c, XS_ROR, sf, HR_RDX);
++            x_mov_rr(c, sf, hd, HR_RDX);
++            fl_release(c, held);
++        }
+         return true;
+     case 16: case 17: case 18: case 19:          /* crc32 */
+     case 20: case 21: case 22: case 23: {        /* crc32c */
+@@ -1238,6 +1273,7 @@ static bool tr_dp1(MaclCtx *c)
+     int sf = extract32(insn, 31, 1), opcode = extract32(insn, 10, 6);
+     int rn = extract32(insn, 5, 5), rd = extract32(insn, 0, 5);
+     int W = sf ? 64 : 32, hn, hd;
++    bool held;
+ 
+     if (extract32(insn, 29, 1) || extract32(insn, 16, 5) || opcode > 8 || (opcode == 3 && !sf)) {
+         return false;
+@@ -1281,35 +1317,35 @@ static bool tr_dp1(MaclCtx *c)
+             x_rorx(c, 1, hd, hd, 32);
+         }
+         return true;
++    }
++    hd = macl_wx(c, rd);
++    held = fl_hold(c);
++    switch (opcode) {
+     case 4:                                      /* clz */
+-        macl_flags_clobber(c);
+-        x_lzcnt(c, sf, macl_wx(c, rd), hn);
+-        return true;
++        x_lzcnt(c, sf, hd, hn);
++        break;
+     case 5:                                      /* cls */
+-        macl_flags_clobber(c);
+         x_mov_ri(c, HR_RCX, W - 1);
+-        x_shx(c, XS_SAR, sf, HR_RAX, hn, HR_RCX);
+-        x_alu_rr(c, XA_XOR, sf, HR_RAX, hn);
+-        x_lzcnt(c, sf, HR_RAX, HR_RAX);
+-        x_lea(c, sf, macl_wx(c, rd), HR_RAX, -1);
+-        return true;
++        x_shx(c, XS_SAR, sf, HR_RCX, hn, HR_RCX);
++        x_alu_rr(c, XA_XOR, sf, HR_RCX, hn);
++        x_lzcnt(c, sf, HR_RCX, HR_RCX);
++        x_lea(c, sf, hd, HR_RCX, -1);
++        break;
+     case 6:                                      /* ctz */
+-        macl_flags_clobber(c);
+-        x_tzcnt(c, sf, macl_wx(c, rd), hn);
+-        return true;
++        x_tzcnt(c, sf, hd, hn);
++        break;
+     case 7:                                      /* cnt */
+-        macl_flags_clobber(c);
+-        x_popcnt(c, sf, macl_wx(c, rd), hn);
+-        return true;
+-    case 8:                                      /* abs */
+-        macl_flags_clobber(c);
+-        x_mov_rr(c, sf, HR_RAX, hn);
+-        x_grp3(c, 3, sf, HR_RAX);
+-        x_cmov(c, XC_S, sf, HR_RAX, hn);
+-        x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
+-        return true;
++        x_popcnt(c, sf, hd, hn);
++        break;
++    default:                                     /* abs */
++        x_mov_rr(c, sf, HR_RCX, hn);
++        x_grp3(c, 3, sf, HR_RCX);
++        x_cmov(c, XC_S, sf, HR_RCX, hn);
++        x_mov_rr(c, sf, hd, HR_RCX);
++        break;
+     }
+-    return false;
++    fl_release(c, held);
++    return true;
+ }
+ 
+ /* ---------------------------------------------------------------- 3-source */
+-- 
+2.56.1
+

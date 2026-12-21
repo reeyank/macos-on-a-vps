@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 15:36:36 +0000
+Subject: [PATCH 007/225] import:
+ 0006-target-arm-QEMU_FAST_IND-inline-jump-cache-probe-for-BR-BLR-BRA-BLRA.patch
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/translate-a64.c | 38 +++++++++++++++++++++++++++++++++-
+ target/arm/tcg/translate.h     |  3 +++
+ 2 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/translate-a64.c b/target/arm/tcg/translate-a64.c
+index a792460..7af9ac7 100644
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -1907,10 +1907,33 @@ static void set_btype_for_blr(DisasContext *s)
+     }
+ }
+ 
++/* speed-wall (QEMU_FAST_IND=1): let gen_fast_ret_probe cover indirect branches. */
++static void mark_fast_ind(DisasContext *s, int rn, bool link)
++{
++    bool bti = dc_isar_feature(aa64_bti, s);
++    uint8_t btype = 0;
++
++    if (s->gcs_en) {
++        return;
++    }
++    if (link) {
++        btype = bti ? 2 : 0;
++    } else if (bti) {
++        if (rn != 16 && rn != 17) {
++            return;
++        }
++        btype = 1;
++    }
++    s->fast_ret = true;
++    s->fast_ind = true;
++    s->fast_btype = btype;
++}
++
+ static bool trans_BR(DisasContext *s, arg_r *a)
+ {
+     set_btype_for_br(s, a->rn);
+     gen_a64_set_pc(s, cpu_reg(s, a->rn));
++    mark_fast_ind(s, a->rn, false);
+     s->base.is_jmp = DISAS_JUMP;
+     return true;
+ }
+@@ -1927,6 +1950,7 @@ static bool trans_BLR(DisasContext *s, arg_r *a)
+     tcg_gen_mov_i64(cpu_reg(s, 30), link);
+ 
+     set_btype_for_blr(s);
++    mark_fast_ind(s, a->rn, true);
+     s->base.is_jmp = DISAS_JUMP;
+     return true;
+ }
+@@ -2027,6 +2051,7 @@ static bool trans_BRAZ(DisasContext *s, arg_braz *a)
+     dst = auth_branch_target(s, cpu_reg(s, a->rn), tcg_constant_i64(0), !a->m);
+     set_btype_for_br(s, a->rn);
+     gen_a64_set_pc(s, dst);
++    mark_fast_ind(s, a->rn, false);
+     s->base.is_jmp = DISAS_JUMP;
+     return true;
+ }
+@@ -2049,6 +2074,7 @@ static bool trans_BLRAZ(DisasContext *s, arg_braz *a)
+     tcg_gen_mov_i64(cpu_reg(s, 30), link);
+ 
+     set_btype_for_blr(s);
++    mark_fast_ind(s, a->rn, true);
+     s->base.is_jmp = DISAS_JUMP;
+     return true;
+ }
+@@ -2083,6 +2109,7 @@ static bool trans_BRA(DisasContext *s, arg_bra *a)
+     dst = auth_branch_target(s, cpu_reg(s,a->rn), cpu_reg_sp(s, a->rm), !a->m);
+     set_btype_for_br(s, a->rn);
+     gen_a64_set_pc(s, dst);
++    mark_fast_ind(s, a->rn, false);
+     s->base.is_jmp = DISAS_JUMP;
+     return true;
+ }
+@@ -2105,6 +2132,7 @@ static bool trans_BLRA(DisasContext *s, arg_bra *a)
+     tcg_gen_mov_i64(cpu_reg(s, 30), link);
+ 
+     set_btype_for_blr(s);
++    mark_fast_ind(s, a->rn, true);
+     s->base.is_jmp = DISAS_JUMP;
+     return true;
+ }
+@@ -11287,6 +11315,7 @@ static void aarch64_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+  * of calling helper_lookup_tb_ptr.  Misses fall back to the helper.
+  */
+ static int fast_ret_mode = -1;
++static int fast_ind_mode = -1;
+ static void gen_fast_ret_probe(DisasContext *dc)
+ {
+     TranslationBlock *cur = dc->base.tb;
+@@ -11302,6 +11331,13 @@ static void gen_fast_ret_probe(DisasContext *dc)
+         const char *e = getenv("QEMU_FAST_RET");
+         fast_ret_mode = e && *e == '1';
+     }
++    if (fast_ind_mode < 0) {
++        const char *e = getenv("QEMU_FAST_IND");
++        fast_ind_mode = e && *e == '1';
++    }
++    if (dc->fast_ind && !fast_ind_mode) {
++        return;
++    }
+     if (!fast_ret_mode || !dc->fast_ret ||
+         (cflags & (CF_NO_GOTO_PTR | CF_SINGLE_STEP | CF_MEMI_ONLY |
+                    CF_COUNT_MASK | CF_BP_PAGE)) ||
+@@ -11309,7 +11345,7 @@ static void gen_fast_ret_probe(DisasContext *dc)
+         tcg_ctx->plugin_insn) {
+         return;
+     }
+-    want_cs_base = FIELD_DP64(cur->cs_base, TBFLAG_A64, BTYPE, 0);
++    want_cs_base = FIELD_DP64(cur->cs_base, TBFLAG_A64, BTYPE, dc->fast_btype);
+ 
+     miss = gen_new_label();
+     pc = tcg_temp_new_i64();
+diff --git a/target/arm/tcg/translate.h b/target/arm/tcg/translate.h
+index 74bb1d9..8b5c6ab 100644
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -39,6 +39,9 @@ typedef struct DisasDelayException {
+ typedef struct DisasContext {
+     /* tcg-speed: this TB ends in RET; try an inline jump-cache probe */
+     bool fast_ret;
++    /* speed-wall: it ends in an indirect BR/BLR(A); BTYPE the next TB has */
++    bool fast_ind;
++    uint8_t fast_btype;
+     DisasContextBase base;
+     const ARMISARegisters *isar;
+     DisasDelayException *delay_excp_list;
+-- 
+2.56.1
+

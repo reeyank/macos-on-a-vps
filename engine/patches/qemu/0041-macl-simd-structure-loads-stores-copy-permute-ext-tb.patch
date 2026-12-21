@@ -1,0 +1,1655 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:04:06 +0000
+Subject: [PATCH 041/225] macl simd: structure loads/stores, copy, permute,
+ ext, tbl, movi/mvni via gvec helpers and SSE
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 1624 +++++++++++++++++++++++++++++++-
+ 1 file changed, 1620 insertions(+), 4 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 68e9334..87df7af 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -1,16 +1,1632 @@
+ /*
+- * MACL engine: AdvSIMD and crypto (seam: simd). Empty in the skeleton; see spec/14-seam-simd.md.
++ * MACL engine: AdvSIMD integer, logical, permute, copy, shifts, structure loads (seam: simd).
+  * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Mirrors translate-a64.c's AdvSIMD translation.  Vector registers live in env->vfp.zregs[]; an
++ * instruction that writes Vd clears the tail above 128 bits (dc.vl), exactly like TCG's
++ * vec_full_reg_size() tail handling.
+  */
+ #include "macl.h"
++#include "helper.h"
++#include "helper-a64.h"
++#include "tcg/tcg-gvec-desc.h"
++#include "qemu/host-utils.h"
+ 
+-bool macl_tr_simd(MaclCtx *c)
++/* ------------------------------------------------------------ local encoders */
++
++static void x_vld(MaclCtx *c, int xmm, int base, int32_t disp) { x_vex_rm(c, 2, 1, 0, 0, 0x6f, xmm, 0, base, disp); }
++static void x_vst(MaclCtx *c, int xmm, int base, int32_t disp) { x_vex_rm(c, 2, 1, 0, 0, 0x7f, xmm, 0, base, disp); }
++static void x_vpxor(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xef, d, a, b); }
++static void x_vpor(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xeb, d, a, b); }
++static void x_vpand(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xdb, d, a, b); }
++static void x_vpandn(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xdf, d, a, b); }
++static void x_vpshufb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 2, 0, 0, 0x00, d, a, b); }
++static void x_vpunpcklqdq(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x6c, d, a, b); }
++static void x_vmovq_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 1, 0, 0x6e, xmm, 0, r); }
++static void x_vmovd_xr(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 1, 0, 0, 0x6e, xmm, 0, r); }
++static void x_vpinsrq1(MaclCtx *c, int xmm, int r) { x_vex_rr(c, 1, 3, 1, 0, 0x22, xmm, xmm, r); x_e8(c, 1); }
++static void x_vpcmpeqb(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0x74, d, a, b); }
++
++/* zero bytes [from, c->dc.vl) of V[vreg] */
++static void vec_clear_from(MaclCtx *c, int vreg, int from)
+ {
+-    return false;
++    int vl = c->dc.vl;
++    if (from >= vl) {
++        return;
++    }
++    if (vl - from >= 16 && (from & 15) == 0) {
++        x_vpxor(c, 0, 0, 0);
++        for (int o = from; o < vl; o += 16) {
++            x_vst(c, 0, HR_ENV, MOFF_V(vreg) + o);
++        }
++        return;
++    }
++    x_vpxor(c, 0, 0, 0);
++    for (int o = from; o < vl && o < from + 16; o += 8) {
++        x_vex_rm(c, 1, 1, 1, 0, 0x7e, 0, 0, HR_ENV, MOFF_V(vreg) + o);   /* vmovq m64, xmm0 */
++    }
++    for (int o = from + 16; o < vl; o += 16) {
++        x_vst(c, 0, HR_ENV, MOFF_V(vreg) + o);
++    }
++}
++
++/* write XMM0's low bytes into element 'elem' of V[vreg]; clear the rest of the register as TCG's
++ * write_vec_element + clear_vec_high / write_fp_dreg do. */
++static void vec_store_elem(MaclCtx *c, int vreg, int elem, int size, bool clear)
++{
++    int off = elem << size;
++    switch (size) {
++    case 0: x_vex_rr(c, 1, 1, 0, 0, 0x7e, 0, 0, HR_RDX); x_st8(c, HR_RDX, HR_ENV, MOFF_V(vreg) + off); break;
++    case 1: x_vex_rr(c, 1, 1, 0, 0, 0x7e, 0, 0, HR_RDX); x_st16(c, HR_RDX, HR_ENV, MOFF_V(vreg) + off); break;
++    case 2: x_vex_rm(c, 1, 1, 0, 0, 0x7e, 0, 0, HR_ENV, MOFF_V(vreg) + off); break;
++    default: x_vex_rm(c, 1, 1, 1, 0, 0xd6, 0, 0, HR_ENV, MOFF_V(vreg) + off); break;
++    }
++    if (clear) {
++        vec_clear_from(c, vreg, 16);
++    }
++}
++
++static void vec_load_elem(MaclCtx *c, int xmm, int vreg, int elem, int size)
++{
++    int off = MOFF_V(vreg) + (elem << size);
++    switch (size) {
++    case 0: x_ldzx8(c, HR_RDX, HR_ENV, off); x_vmovd_xr(c, xmm, HR_RDX); break;
++    case 1: x_ldzx16(c, HR_RDX, HR_ENV, off); x_vmovd_xr(c, xmm, HR_RDX); break;
++    case 2: x_vex_rm(c, 1, 1, 0, 0, 0x6e, xmm, 0, HR_ENV, off); break;
++    default: x_vex_rm(c, 2, 1, 0, 0, 0x7e, xmm, 0, HR_ENV, off); break;
++    }
++}
++
++/* ------------------------------------------------------------ runtime helpers */
++
++/* our own out-of-line helpers are plain C functions with TCG helper-like signatures */
++
++/* broadcast element 'idx' of size 'esz' to V[rd] (q=0: 64 bits, q=1: 128 bits) */
++static void macl_h_dup_elem(void *vd, const void *vn, uint32_t desc, uint32_t data)
++{
++    int esz = data & 3, q = (data >> 2) & 1, idx = data >> 3;
++    int n = 1 << esz, oprsz = q ? 16 : 8;
++    uint8_t tmp[16];
++    for (int i = 0; i < oprsz; i++) {
++        tmp[i] = ((const uint8_t *)vn)[idx * n + (i % n)];
++    }
++    memcpy(vd, tmp, oprsz);
++    memset((uint8_t *)vd + oprsz, 0, simd_maxsz(desc) - oprsz);
++}
++
++/* UZP/TRN/ZIP: data: esz(2) | q(1)<<2 | part(1)<<3 | kind(2)<<4 */
++static void macl_h_perm(void *vd, const void *vn, const void *vm, uint32_t desc)
++{
++    uint32_t data = simd_data(desc);
++    int esz = data & 3, q = (data >> 2) & 1, part = (data >> 3) & 1, kind = (data >> 4) & 3;
++    int n = 1 << esz, elements = (q ? 16 : 8) >> esz;
++    uint8_t tmp[16];
++
++    for (int i = 0; i < elements; i++) {
++        int idx, o, w;
++        if (kind == 0) {                    /* uzp */
++            idx = 2 * i + part;
++        } else if (kind == 1) {             /* trn */
++            idx = (i & 1) * elements + (i & ~1) + part;
++        } else {                            /* zip */
++            idx = (i & 1) * elements + ((part * elements + i) >> 1);
++        }
++        const uint8_t *src = (idx & elements) ? (const uint8_t *)vm : (const uint8_t *)vn;
++        int ei = idx & (elements - 1);
++        o = i << esz;
++        memcpy(tmp + o, src + (ei << esz), n);
++        (void)w;
++    }
++    memcpy(vd, tmp, q ? 16 : 8);
++    memset((uint8_t *)vd + (q ? 16 : 8), 0, simd_maxsz(desc) - (q ? 16 : 8));
++}
++
++/* EXT: concatenation of vn (low) and vm (high) shifted right by 'data' bytes, 8 (q=0) or 16 bytes */
++static void macl_h_ext(void *vd, const void *vn, const void *vm, uint32_t desc)
++{
++    uint32_t data = simd_data(desc);
++    int q = data >> 8, sh = data & 0xff;
++    uint8_t n[16], m[16], tmp[16];
++    int sz = q ? 16 : 8;
++    memcpy(n, vn, 16);
++    memcpy(m, vm, 16);
++    /* EXT result = (Vn:Vm >> sh * 8) low sz bytes: Vn supplies the low part */
++    for (int i = 0; i < sz; i++) {
++        int pos = i + sh;
++        tmp[i] = pos < sz ? n[pos] : m[pos - sz];
++    }
++    memcpy(vd, tmp, q ? 16 : 8);
++    memset((uint8_t *)vd + (q ? 16 : 8), 0, simd_maxsz(desc) - (q ? 16 : 8));
++}
++
++/* ------------------------------------------------------------ call sites */
++
++#define GV_MAXSZ(c) ((int32_t)(c)->dc.vl)
++
++static void gv2(MaclCtx *c, void *fn, int rd, int rn, bool q, int32_t data)
++{
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
++    x_mov_ri(c, HR_RDX, desc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
++}
++
++static void gv3(MaclCtx *c, void *fn, int rd, int rn, int rm, bool q, int32_t data)
++{
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
++    x_lea(c, 1, HR_RDX, HR_ENV, MOFF_V(rm));
++    x_mov_ri(c, HR_RCX, desc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
++}
++
++static void gv4(MaclCtx *c, void *fn, int rd, int rn, int rm, int ra, bool q, int32_t data)
++{
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
++    x_lea(c, 1, HR_RDX, HR_ENV, MOFF_V(rm));
++    x_lea(c, 1, HR_RCX, HR_ENV, MOFF_V(ra));
++    x_mov_ri(c, HR_R8, desc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
+ }
+ 
+-/* AdvSIMD load/store multiple and single structures (LD1..LD4, ST1..ST4, LDxR) */
++/* 3 vectors + an env sub-object pointer at env_ofs (QC flags, fp_status ...), desc carries data */
++static void gv3p_env(MaclCtx *c, void *fn, int rd, int rn, int rm, bool q, int32_t data, int32_t env_ofs)
++{
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
++    x_lea(c, 1, HR_RDX, HR_ENV, MOFF_V(rm));
++    x_lea(c, 1, HR_RCX, HR_ENV, env_ofs);
++    x_mov_ri(c, HR_R8, desc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
++}
++
++static void gv2p_env(MaclCtx *c, void *fn, int rd, int rn, bool q, int32_t data, int32_t env_ofs)
++{
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
++    x_lea(c, 1, HR_RDX, HR_ENV, env_ofs);
++    x_mov_ri(c, HR_RCX, desc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
++}
++
++/* 2 vectors + i64 immediate (rd may equal rn) */
++static void gv2i(MaclCtx *c, void *fn, int rd, int rn, bool q, int64_t imm, int32_t data)
++{
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
++    x_mov_ri(c, HR_RDX, imm);
++    x_mov_ri(c, HR_RCX, desc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
++}
++
++static void gv2i_env(MaclCtx *c, void *fn, int rd, int rn, bool q, int64_t imm, int32_t env_ofs)
++{
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), imm);
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
++    x_lea(c, 1, HR_RDX, HR_ENV, env_ofs);
++    x_mov_ri(c, HR_RCX, desc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
++}
++
++/* my own helper, signature (void *vd, void *vn, uint32_t desc, uint32_t data) */
++/* our own helpers take (vd, vn, desc) / (vd, vn, vm, desc), data in the descriptor like TCG's */
++static void my2(MaclCtx *c, void *fn, int rd, int rn, bool q, int32_t data)
++{
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
++    x_mov_ri(c, HR_RDX, desc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
++}
++
++static void my3(MaclCtx *c, void *fn, int rd, int rn, int rm, bool q, int32_t data)
++{
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rn));
++    x_lea(c, 1, HR_RDX, HR_ENV, MOFF_V(rm));
++    x_mov_ri(c, HR_RCX, desc);
++    x_call_abs(c, fn);
++    macl_slow_end(c, -1);
++}
++
++/* ------------------------------------------------------------ table (generated from a64.decode patterns) */
++enum {
++    SID_ST_mult = 0,
++    SID_ST_mult_2 = 1,
++    SID_ST_mult_3 = 2,
++    SID_ST_mult_4 = 3,
++    SID_ST_mult_5 = 4,
++    SID_ST_mult_6 = 5,
++    SID_ST_mult_7 = 6,
++    SID_LD_mult = 7,
++    SID_LD_mult_2 = 8,
++    SID_LD_mult_3 = 9,
++    SID_LD_mult_4 = 10,
++    SID_LD_mult_5 = 11,
++    SID_LD_mult_6 = 12,
++    SID_LD_mult_7 = 13,
++    SID_ST_single_b = 14,
++    SID_ST_single_h = 15,
++    SID_ST_single_s = 16,
++    SID_ST_single_d = 17,
++    SID_LD_single_b = 18,
++    SID_LD_single_h = 19,
++    SID_LD_single_s = 20,
++    SID_LD_single_d = 21,
++    SID_LD_single_repl = 22,
++    SID_DUP_element_s = 23,
++    SID_DUP_element_v = 24,
++    SID_DUP_general = 25,
++    SID_INS_general = 26,
++    SID_SMOV = 27,
++    SID_UMOV = 28,
++    SID_INS_element = 29,
++    SID_SQADD_s = 30,
++    SID_UQADD_s = 31,
++    SID_SQSUB_s = 32,
++    SID_UQSUB_s = 33,
++    SID_SUQADD_s = 34,
++    SID_USQADD_s = 35,
++    SID_SSHL_s = 36,
++    SID_USHL_s = 37,
++    SID_SRSHL_s = 38,
++    SID_URSHL_s = 39,
++    SID_SQSHL_s = 40,
++    SID_UQSHL_s = 41,
++    SID_SQRSHL_s = 42,
++    SID_UQRSHL_s = 43,
++    SID_ADD_s = 44,
++    SID_SUB_s = 45,
++    SID_CMGT_s = 46,
++    SID_CMHI_s = 47,
++    SID_CMGE_s = 48,
++    SID_CMHS_s = 49,
++    SID_CMTST_s = 50,
++    SID_CMEQ_s = 51,
++    SID_SQDMULH_s = 52,
++    SID_SQRDMULH_s = 53,
++    SID_SQRDMLAH_s = 54,
++    SID_SQRDMLSH_s = 55,
++    SID_SQDMULL_si_h = 56,
++    SID_SQDMULL_si_s = 57,
++    SID_SQDMLAL_si_h = 58,
++    SID_SQDMLAL_si_s = 59,
++    SID_SQDMLSL_si_h = 60,
++    SID_SQDMLSL_si_s = 61,
++    SID_ADDP_s = 62,
++    SID_ADDP_v = 63,
++    SID_SMAXP_v = 64,
++    SID_SMINP_v = 65,
++    SID_UMAXP_v = 66,
++    SID_UMINP_v = 67,
++    SID_AND_v = 68,
++    SID_BIC_v = 69,
++    SID_ORR_v = 70,
++    SID_ORN_v = 71,
++    SID_EOR_v = 72,
++    SID_BSL_v = 73,
++    SID_BIT_v = 74,
++    SID_BIF_v = 75,
++    SID_SQADD_v = 76,
++    SID_UQADD_v = 77,
++    SID_SQSUB_v = 78,
++    SID_UQSUB_v = 79,
++    SID_SUQADD_v = 80,
++    SID_USQADD_v = 81,
++    SID_SSHL_v = 82,
++    SID_USHL_v = 83,
++    SID_SRSHL_v = 84,
++    SID_URSHL_v = 85,
++    SID_SQSHL_v = 86,
++    SID_UQSHL_v = 87,
++    SID_SQRSHL_v = 88,
++    SID_UQRSHL_v = 89,
++    SID_ADD_v = 90,
++    SID_SUB_v = 91,
++    SID_CMGT_v = 92,
++    SID_CMHI_v = 93,
++    SID_CMGE_v = 94,
++    SID_CMHS_v = 95,
++    SID_CMTST_v = 96,
++    SID_CMEQ_v = 97,
++    SID_SHADD_v = 98,
++    SID_UHADD_v = 99,
++    SID_SHSUB_v = 100,
++    SID_UHSUB_v = 101,
++    SID_SRHADD_v = 102,
++    SID_URHADD_v = 103,
++    SID_SMAX_v = 104,
++    SID_UMAX_v = 105,
++    SID_SMIN_v = 106,
++    SID_UMIN_v = 107,
++    SID_SABD_v = 108,
++    SID_UABD_v = 109,
++    SID_SABA_v = 110,
++    SID_UABA_v = 111,
++    SID_MUL_v = 112,
++    SID_PMUL_v = 113,
++    SID_MLA_v = 114,
++    SID_MLS_v = 115,
++    SID_SQDMULH_v = 116,
++    SID_SQRDMULH_v = 117,
++    SID_SQRDMLAH_v = 118,
++    SID_SQRDMLSH_v = 119,
++    SID_SDOT_v = 120,
++    SID_UDOT_v = 121,
++    SID_USDOT_v = 122,
++    SID_SMMLA = 123,
++    SID_UMMLA = 124,
++    SID_USMMLA = 125,
++    SID_SMULL_v = 126,
++    SID_UMULL_v = 127,
++    SID_SMLAL_v = 128,
++    SID_UMLAL_v = 129,
++    SID_SMLSL_v = 130,
++    SID_UMLSL_v = 131,
++    SID_SADDL_v = 132,
++    SID_UADDL_v = 133,
++    SID_SSUBL_v = 134,
++    SID_USUBL_v = 135,
++    SID_SABAL_v = 136,
++    SID_UABAL_v = 137,
++    SID_SABDL_v = 138,
++    SID_UABDL_v = 139,
++    SID_SQDMULL_v_h = 140,
++    SID_SQDMULL_v_s = 141,
++    SID_SQDMLAL_v_h = 142,
++    SID_SQDMLAL_v_s = 143,
++    SID_SQDMLSL_v_h = 144,
++    SID_SQDMLSL_v_s = 145,
++    SID_SADDW = 146,
++    SID_UADDW = 147,
++    SID_SSUBW = 148,
++    SID_USUBW = 149,
++    SID_ADDHN = 150,
++    SID_RADDHN = 151,
++    SID_SUBHN = 152,
++    SID_RSUBHN = 153,
++    SID_PMULL_p8 = 154,
++    SID_PMULL_p64 = 155,
++    SID_SQDMULH_si_h = 156,
++    SID_SQDMULH_si_s = 157,
++    SID_SQRDMULH_si_h = 158,
++    SID_SQRDMULH_si_s = 159,
++    SID_SQRDMLAH_si_h = 160,
++    SID_SQRDMLAH_si_s = 161,
++    SID_SQRDMLSH_si_h = 162,
++    SID_SQRDMLSH_si_s = 163,
++    SID_SQDMULL_si_h_2 = 164,
++    SID_SQDMULL_si_s_2 = 165,
++    SID_SQDMLAL_si_h_2 = 166,
++    SID_SQDMLAL_si_s_2 = 167,
++    SID_SQDMLSL_si_h_2 = 168,
++    SID_SQDMLSL_si_s_2 = 169,
++    SID_MUL_vi_h = 170,
++    SID_MUL_vi_s = 171,
++    SID_MLA_vi_h = 172,
++    SID_MLA_vi_s = 173,
++    SID_MLS_vi_h = 174,
++    SID_MLS_vi_s = 175,
++    SID_SQDMULH_vi_h = 176,
++    SID_SQDMULH_vi_s = 177,
++    SID_SQRDMULH_vi_h = 178,
++    SID_SQRDMULH_vi_s = 179,
++    SID_SQRDMLAH_vi_h = 180,
++    SID_SQRDMLAH_vi_s = 181,
++    SID_SQRDMLSH_vi_h = 182,
++    SID_SQRDMLSH_vi_s = 183,
++    SID_SDOT_vi = 184,
++    SID_UDOT_vi = 185,
++    SID_SUDOT_vi = 186,
++    SID_USDOT_vi = 187,
++    SID_SMULL_vi_h = 188,
++    SID_SMULL_vi_s = 189,
++    SID_UMULL_vi_h = 190,
++    SID_UMULL_vi_s = 191,
++    SID_SMLAL_vi_h = 192,
++    SID_SMLAL_vi_s = 193,
++    SID_UMLAL_vi_h = 194,
++    SID_UMLAL_vi_s = 195,
++    SID_SMLSL_vi_h = 196,
++    SID_SMLSL_vi_s = 197,
++    SID_UMLSL_vi_h = 198,
++    SID_UMLSL_vi_s = 199,
++    SID_SQDMULL_vi_h = 200,
++    SID_SQDMULL_vi_s = 201,
++    SID_SQDMLAL_vi_h = 202,
++    SID_SQDMLAL_vi_s = 203,
++    SID_SQDMLSL_vi_h = 204,
++    SID_SQDMLSL_vi_s = 205,
++    SID_EXT_d = 206,
++    SID_EXT_q = 207,
++    SID_TBL_TBX = 208,
++    SID_LUTI2_1b = 209,
++    SID_LUTI2_1h = 210,
++    SID_LUTI4_1b = 211,
++    SID_LUTI4_2h = 212,
++    SID_UZP1 = 213,
++    SID_UZP2 = 214,
++    SID_TRN1 = 215,
++    SID_TRN2 = 216,
++    SID_ZIP1 = 217,
++    SID_ZIP2 = 218,
++    SID_ADDV = 219,
++    SID_SADDLV = 220,
++    SID_UADDLV = 221,
++    SID_SMAXV = 222,
++    SID_UMAXV = 223,
++    SID_SMINV = 224,
++    SID_UMINV = 225,
++    SID_Vimm = 226,
++    SID_SSHR_v_b = 227,
++    SID_SSHR_v_h = 228,
++    SID_SSHR_v_s = 229,
++    SID_SSHR_v_d = 230,
++    SID_USHR_v_b = 231,
++    SID_USHR_v_h = 232,
++    SID_USHR_v_s = 233,
++    SID_USHR_v_d = 234,
++    SID_SSRA_v_b = 235,
++    SID_SSRA_v_h = 236,
++    SID_SSRA_v_s = 237,
++    SID_SSRA_v_d = 238,
++    SID_USRA_v_b = 239,
++    SID_USRA_v_h = 240,
++    SID_USRA_v_s = 241,
++    SID_USRA_v_d = 242,
++    SID_SRSHR_v_b = 243,
++    SID_SRSHR_v_h = 244,
++    SID_SRSHR_v_s = 245,
++    SID_SRSHR_v_d = 246,
++    SID_URSHR_v_b = 247,
++    SID_URSHR_v_h = 248,
++    SID_URSHR_v_s = 249,
++    SID_URSHR_v_d = 250,
++    SID_SRSRA_v_b = 251,
++    SID_SRSRA_v_h = 252,
++    SID_SRSRA_v_s = 253,
++    SID_SRSRA_v_d = 254,
++    SID_URSRA_v_b = 255,
++    SID_URSRA_v_h = 256,
++    SID_URSRA_v_s = 257,
++    SID_URSRA_v_d = 258,
++    SID_SRI_v_b = 259,
++    SID_SRI_v_h = 260,
++    SID_SRI_v_s = 261,
++    SID_SRI_v_d = 262,
++    SID_SHL_v_b = 263,
++    SID_SHL_v_h = 264,
++    SID_SHL_v_s = 265,
++    SID_SHL_v_d = 266,
++    SID_SLI_v_b = 267,
++    SID_SLI_v_h = 268,
++    SID_SLI_v_s = 269,
++    SID_SLI_v_d = 270,
++    SID_SSHLL_v_b = 271,
++    SID_SSHLL_v_h = 272,
++    SID_SSHLL_v_s = 273,
++    SID_USHLL_v_b = 274,
++    SID_USHLL_v_h = 275,
++    SID_USHLL_v_s = 276,
++    SID_SHRN_v_b = 277,
++    SID_SHRN_v_h = 278,
++    SID_SHRN_v_s = 279,
++    SID_RSHRN_v_b = 280,
++    SID_RSHRN_v_h = 281,
++    SID_RSHRN_v_s = 282,
++    SID_SQSHL_vi_b = 283,
++    SID_SQSHL_vi_h = 284,
++    SID_SQSHL_vi_s = 285,
++    SID_SQSHL_vi_d = 286,
++    SID_UQSHL_vi_b = 287,
++    SID_UQSHL_vi_h = 288,
++    SID_UQSHL_vi_s = 289,
++    SID_UQSHL_vi_d = 290,
++    SID_SQSHLU_vi_b = 291,
++    SID_SQSHLU_vi_h = 292,
++    SID_SQSHLU_vi_s = 293,
++    SID_SQSHLU_vi_d = 294,
++    SID_SQSHRN_v_b = 295,
++    SID_SQSHRN_v_h = 296,
++    SID_SQSHRN_v_s = 297,
++    SID_UQSHRN_v_b = 298,
++    SID_UQSHRN_v_h = 299,
++    SID_UQSHRN_v_s = 300,
++    SID_SQSHRUN_v_b = 301,
++    SID_SQSHRUN_v_h = 302,
++    SID_SQSHRUN_v_s = 303,
++    SID_SQRSHRN_v_b = 304,
++    SID_SQRSHRN_v_h = 305,
++    SID_SQRSHRN_v_s = 306,
++    SID_UQRSHRN_v_b = 307,
++    SID_UQRSHRN_v_h = 308,
++    SID_UQRSHRN_v_s = 309,
++    SID_SQRSHRUN_v_b = 310,
++    SID_SQRSHRUN_v_h = 311,
++    SID_SQRSHRUN_v_s = 312,
++    SID_SSHR_s = 313,
++    SID_USHR_s = 314,
++    SID_SSRA_s = 315,
++    SID_USRA_s = 316,
++    SID_SRSHR_s = 317,
++    SID_URSHR_s = 318,
++    SID_SRSRA_s = 319,
++    SID_URSRA_s = 320,
++    SID_SRI_s = 321,
++    SID_SHL_s = 322,
++    SID_SLI_s = 323,
++    SID_SQSHL_si_b = 324,
++    SID_SQSHL_si_h = 325,
++    SID_SQSHL_si_s = 326,
++    SID_SQSHL_si_d = 327,
++    SID_UQSHL_si_b = 328,
++    SID_UQSHL_si_h = 329,
++    SID_UQSHL_si_s = 330,
++    SID_UQSHL_si_d = 331,
++    SID_SQSHLU_si_b = 332,
++    SID_SQSHLU_si_h = 333,
++    SID_SQSHLU_si_s = 334,
++    SID_SQSHLU_si_d = 335,
++    SID_SQSHRN_si_b = 336,
++    SID_SQSHRN_si_h = 337,
++    SID_SQSHRN_si_s = 338,
++    SID_UQSHRN_si_b = 339,
++    SID_UQSHRN_si_h = 340,
++    SID_UQSHRN_si_s = 341,
++    SID_SQSHRUN_si_b = 342,
++    SID_SQSHRUN_si_h = 343,
++    SID_SQSHRUN_si_s = 344,
++    SID_SQRSHRN_si_b = 345,
++    SID_SQRSHRN_si_h = 346,
++    SID_SQRSHRN_si_s = 347,
++    SID_UQRSHRN_si_b = 348,
++    SID_UQRSHRN_si_h = 349,
++    SID_UQRSHRN_si_s = 350,
++    SID_SQRSHRUN_si_b = 351,
++    SID_SQRSHRUN_si_h = 352,
++    SID_SQRSHRUN_si_s = 353,
++    SID_SQABS_s = 354,
++    SID_SQNEG_s = 355,
++    SID_ABS_s = 356,
++    SID_NEG_s = 357,
++    SID_CMGT0_s = 358,
++    SID_CMGE0_s = 359,
++    SID_CMEQ0_s = 360,
++    SID_CMLE0_s = 361,
++    SID_CMLT0_s = 362,
++    SID_SQXTUN_s = 363,
++    SID_SQXTN_s = 364,
++    SID_UQXTN_s = 365,
++    SID_SQABS_v = 366,
++    SID_SQNEG_v = 367,
++    SID_ABS_v = 368,
++    SID_NEG_v = 369,
++    SID_CLS_v = 370,
++    SID_CLZ_v = 371,
++    SID_CNT_v = 372,
++    SID_NOT_v = 373,
++    SID_RBIT_v = 374,
++    SID_CMGT0_v = 375,
++    SID_CMGE0_v = 376,
++    SID_CMEQ0_v = 377,
++    SID_CMLE0_v = 378,
++    SID_CMLT0_v = 379,
++    SID_REV16_v = 380,
++    SID_REV32_v = 381,
++    SID_REV64_v = 382,
++    SID_SADDLP_v = 383,
++    SID_UADDLP_v = 384,
++    SID_SADALP_v = 385,
++    SID_UADALP_v = 386,
++    SID_XTN = 387,
++    SID_SQXTUN_v = 388,
++    SID_SQXTN_v = 389,
++    SID_UQXTN_v = 390,
++    SID_SHLL_v = 391,
++    SID_URECPE_v = 392,
++    SID_URSQRTE_v = 393,
++    SID_COUNT = 394
++};
++static const struct { uint32_t mask, bits; const char *name; } simd_tab[] = {
++    { 0xbf60f000u, 0x0c000000u, "ST_mult" },
++    { 0xbf60f000u, 0x0c002000u, "ST_mult_2" },
++    { 0xbf60f000u, 0x0c004000u, "ST_mult_3" },
++    { 0xbf60f000u, 0x0c006000u, "ST_mult_4" },
++    { 0xbf60f000u, 0x0c007000u, "ST_mult_5" },
++    { 0xbf60f000u, 0x0c008000u, "ST_mult_6" },
++    { 0xbf60f000u, 0x0c00a000u, "ST_mult_7" },
++    { 0xbf60f000u, 0x0c400000u, "LD_mult" },
++    { 0xbf60f000u, 0x0c402000u, "LD_mult_2" },
++    { 0xbf60f000u, 0x0c404000u, "LD_mult_3" },
++    { 0xbf60f000u, 0x0c406000u, "LD_mult_4" },
++    { 0xbf60f000u, 0x0c407000u, "LD_mult_5" },
++    { 0xbf60f000u, 0x0c408000u, "LD_mult_6" },
++    { 0xbf60f000u, 0x0c40a000u, "LD_mult_7" },
++    { 0xbf40c000u, 0x0d000000u, "ST_single_b" },
++    { 0xbf40c400u, 0x0d004000u, "ST_single_h" },
++    { 0xbf40cc00u, 0x0d008000u, "ST_single_s" },
++    { 0xbf40dc00u, 0x0d008400u, "ST_single_d" },
++    { 0xbf40c000u, 0x0d400000u, "LD_single_b" },
++    { 0xbf40c400u, 0x0d404000u, "LD_single_h" },
++    { 0xbf40cc00u, 0x0d408000u, "LD_single_s" },
++    { 0xbf40dc00u, 0x0d408400u, "LD_single_d" },
++    { 0xbf40d000u, 0x0d40c000u, "LD_single_repl" },
++    { 0xffe0fc00u, 0x5e000400u, "DUP_element_s" },
++    { 0xbfe0fc00u, 0x0e000400u, "DUP_element_v" },
++    { 0xbfe0fc00u, 0x0e000c00u, "DUP_general" },
++    { 0xffe0fc00u, 0x4e001c00u, "INS_general" },
++    { 0xbfe0fc00u, 0x0e002c00u, "SMOV" },
++    { 0xbfe0fc00u, 0x0e003c00u, "UMOV" },
++    { 0xffe08400u, 0x6e000400u, "INS_element" },
++    { 0xff20fc00u, 0x5e200c00u, "SQADD_s" },
++    { 0xff20fc00u, 0x7e200c00u, "UQADD_s" },
++    { 0xff20fc00u, 0x5e202c00u, "SQSUB_s" },
++    { 0xff20fc00u, 0x7e202c00u, "UQSUB_s" },
++    { 0xff3ffc00u, 0x5e203800u, "SUQADD_s" },
++    { 0xff3ffc00u, 0x7e203800u, "USQADD_s" },
++    { 0xffe0fc00u, 0x5ee04400u, "SSHL_s" },
++    { 0xffe0fc00u, 0x7ee04400u, "USHL_s" },
++    { 0xffe0fc00u, 0x5ee05400u, "SRSHL_s" },
++    { 0xffe0fc00u, 0x7ee05400u, "URSHL_s" },
++    { 0xff20fc00u, 0x5e204c00u, "SQSHL_s" },
++    { 0xff20fc00u, 0x7e204c00u, "UQSHL_s" },
++    { 0xff20fc00u, 0x5e205c00u, "SQRSHL_s" },
++    { 0xff20fc00u, 0x7e205c00u, "UQRSHL_s" },
++    { 0xffe0fc00u, 0x5ee08400u, "ADD_s" },
++    { 0xffe0fc00u, 0x7ee08400u, "SUB_s" },
++    { 0xffe0fc00u, 0x5ee03400u, "CMGT_s" },
++    { 0xffe0fc00u, 0x7ee03400u, "CMHI_s" },
++    { 0xffe0fc00u, 0x5ee03c00u, "CMGE_s" },
++    { 0xffe0fc00u, 0x7ee03c00u, "CMHS_s" },
++    { 0xffe0fc00u, 0x5ee08c00u, "CMTST_s" },
++    { 0xffe0fc00u, 0x7ee08c00u, "CMEQ_s" },
++    { 0xff20fc00u, 0x5e20b400u, "SQDMULH_s" },
++    { 0xff20fc00u, 0x7e20b400u, "SQRDMULH_s" },
++    { 0xff20fc00u, 0x7e008400u, "SQRDMLAH_s" },
++    { 0xff20fc00u, 0x7e008c00u, "SQRDMLSH_s" },
++    { 0xffe0fc00u, 0x5e60d000u, "SQDMULL_si_h" },
++    { 0xffe0fc00u, 0x5ea0d000u, "SQDMULL_si_s" },
++    { 0xffe0fc00u, 0x5e609000u, "SQDMLAL_si_h" },
++    { 0xffe0fc00u, 0x5ea09000u, "SQDMLAL_si_s" },
++    { 0xffe0fc00u, 0x5e60b000u, "SQDMLSL_si_h" },
++    { 0xffe0fc00u, 0x5ea0b000u, "SQDMLSL_si_s" },
++    { 0xfffffc00u, 0x5ef1b800u, "ADDP_s" },
++    { 0xbf20fc00u, 0x0e20bc00u, "ADDP_v" },
++    { 0xbf20fc00u, 0x0e20a400u, "SMAXP_v" },
++    { 0xbf20fc00u, 0x0e20ac00u, "SMINP_v" },
++    { 0xbf20fc00u, 0x2e20a400u, "UMAXP_v" },
++    { 0xbf20fc00u, 0x2e20ac00u, "UMINP_v" },
++    { 0xbfe0fc00u, 0x0e201c00u, "AND_v" },
++    { 0xbfe0fc00u, 0x0e601c00u, "BIC_v" },
++    { 0xbfe0fc00u, 0x0ea01c00u, "ORR_v" },
++    { 0xbfe0fc00u, 0x0ee01c00u, "ORN_v" },
++    { 0xbfe0fc00u, 0x2e201c00u, "EOR_v" },
++    { 0xbfe0fc00u, 0x2e601c00u, "BSL_v" },
++    { 0xbfe0fc00u, 0x2ea01c00u, "BIT_v" },
++    { 0xbfe0fc00u, 0x2ee01c00u, "BIF_v" },
++    { 0xbf20fc00u, 0x0e200c00u, "SQADD_v" },
++    { 0xbf20fc00u, 0x2e200c00u, "UQADD_v" },
++    { 0xbf20fc00u, 0x0e202c00u, "SQSUB_v" },
++    { 0xbf20fc00u, 0x2e202c00u, "UQSUB_v" },
++    { 0xbf3ffc00u, 0x0e203800u, "SUQADD_v" },
++    { 0xbf3ffc00u, 0x2e203800u, "USQADD_v" },
++    { 0xbf20fc00u, 0x0e204400u, "SSHL_v" },
++    { 0xbf20fc00u, 0x2e204400u, "USHL_v" },
++    { 0xbf20fc00u, 0x0e205400u, "SRSHL_v" },
++    { 0xbf20fc00u, 0x2e205400u, "URSHL_v" },
++    { 0xbf20fc00u, 0x0e204c00u, "SQSHL_v" },
++    { 0xbf20fc00u, 0x2e204c00u, "UQSHL_v" },
++    { 0xbf20fc00u, 0x0e205c00u, "SQRSHL_v" },
++    { 0xbf20fc00u, 0x2e205c00u, "UQRSHL_v" },
++    { 0xbf20fc00u, 0x0e208400u, "ADD_v" },
++    { 0xbf20fc00u, 0x2e208400u, "SUB_v" },
++    { 0xbf20fc00u, 0x0e203400u, "CMGT_v" },
++    { 0xbf20fc00u, 0x2e203400u, "CMHI_v" },
++    { 0xbf20fc00u, 0x0e203c00u, "CMGE_v" },
++    { 0xbf20fc00u, 0x2e203c00u, "CMHS_v" },
++    { 0xbf20fc00u, 0x0e208c00u, "CMTST_v" },
++    { 0xbf20fc00u, 0x2e208c00u, "CMEQ_v" },
++    { 0xbf20fc00u, 0x0e200400u, "SHADD_v" },
++    { 0xbf20fc00u, 0x2e200400u, "UHADD_v" },
++    { 0xbf20fc00u, 0x0e202400u, "SHSUB_v" },
++    { 0xbf20fc00u, 0x2e202400u, "UHSUB_v" },
++    { 0xbf20fc00u, 0x0e201400u, "SRHADD_v" },
++    { 0xbf20fc00u, 0x2e201400u, "URHADD_v" },
++    { 0xbf20fc00u, 0x0e206400u, "SMAX_v" },
++    { 0xbf20fc00u, 0x2e206400u, "UMAX_v" },
++    { 0xbf20fc00u, 0x0e206c00u, "SMIN_v" },
++    { 0xbf20fc00u, 0x2e206c00u, "UMIN_v" },
++    { 0xbf20fc00u, 0x0e207400u, "SABD_v" },
++    { 0xbf20fc00u, 0x2e207400u, "UABD_v" },
++    { 0xbf20fc00u, 0x0e207c00u, "SABA_v" },
++    { 0xbf20fc00u, 0x2e207c00u, "UABA_v" },
++    { 0xbf20fc00u, 0x0e209c00u, "MUL_v" },
++    { 0xbfe0fc00u, 0x2e209c00u, "PMUL_v" },
++    { 0xbf20fc00u, 0x0e209400u, "MLA_v" },
++    { 0xbf20fc00u, 0x2e209400u, "MLS_v" },
++    { 0xbf20fc00u, 0x0e20b400u, "SQDMULH_v" },
++    { 0xbf20fc00u, 0x2e20b400u, "SQRDMULH_v" },
++    { 0xbf20fc00u, 0x2e008400u, "SQRDMLAH_v" },
++    { 0xbf20fc00u, 0x2e008c00u, "SQRDMLSH_v" },
++    { 0xbfe0fc00u, 0x0e809400u, "SDOT_v" },
++    { 0xbfe0fc00u, 0x2e809400u, "UDOT_v" },
++    { 0xbfe0fc00u, 0x0e809c00u, "USDOT_v" },
++    { 0xffe0fc00u, 0x4e80a400u, "SMMLA" },
++    { 0xffe0fc00u, 0x6e80a400u, "UMMLA" },
++    { 0xffe0fc00u, 0x4e80ac00u, "USMMLA" },
++    { 0xbf20fc00u, 0x0e20c000u, "SMULL_v" },
++    { 0xbf20fc00u, 0x2e20c000u, "UMULL_v" },
++    { 0xbf20fc00u, 0x0e208000u, "SMLAL_v" },
++    { 0xbf20fc00u, 0x2e208000u, "UMLAL_v" },
++    { 0xbf20fc00u, 0x0e20a000u, "SMLSL_v" },
++    { 0xbf20fc00u, 0x2e20a000u, "UMLSL_v" },
++    { 0xbf20fc00u, 0x0e200000u, "SADDL_v" },
++    { 0xbf20fc00u, 0x2e200000u, "UADDL_v" },
++    { 0xbf20fc00u, 0x0e202000u, "SSUBL_v" },
++    { 0xbf20fc00u, 0x2e202000u, "USUBL_v" },
++    { 0xbf20fc00u, 0x0e205000u, "SABAL_v" },
++    { 0xbf20fc00u, 0x2e205000u, "UABAL_v" },
++    { 0xbf20fc00u, 0x0e207000u, "SABDL_v" },
++    { 0xbf20fc00u, 0x2e207000u, "UABDL_v" },
++    { 0xbfe0fc00u, 0x0e60d000u, "SQDMULL_v_h" },
++    { 0xbfe0fc00u, 0x0ea0d000u, "SQDMULL_v_s" },
++    { 0xbfe0fc00u, 0x0e609000u, "SQDMLAL_v_h" },
++    { 0xbfe0fc00u, 0x0ea09000u, "SQDMLAL_v_s" },
++    { 0xbfe0fc00u, 0x0e60b000u, "SQDMLSL_v_h" },
++    { 0xbfe0fc00u, 0x0ea0b000u, "SQDMLSL_v_s" },
++    { 0xbf20fc00u, 0x0e201000u, "SADDW" },
++    { 0xbf20fc00u, 0x2e201000u, "UADDW" },
++    { 0xbf20fc00u, 0x0e203000u, "SSUBW" },
++    { 0xbf20fc00u, 0x2e203000u, "USUBW" },
++    { 0xbf20fc00u, 0x0e204000u, "ADDHN" },
++    { 0xbf20fc00u, 0x2e204000u, "RADDHN" },
++    { 0xbf20fc00u, 0x0e206000u, "SUBHN" },
++    { 0xbf20fc00u, 0x2e206000u, "RSUBHN" },
++    { 0xbfe0fc00u, 0x0e20e000u, "PMULL_p8" },
++    { 0xbfe0fc00u, 0x0ee0e000u, "PMULL_p64" },
++    { 0xffc0f400u, 0x5f40c000u, "SQDMULH_si_h" },
++    { 0xffc0f400u, 0x5f80c000u, "SQDMULH_si_s" },
++    { 0xffc0f400u, 0x5f40d000u, "SQRDMULH_si_h" },
++    { 0xffc0f400u, 0x5f80d000u, "SQRDMULH_si_s" },
++    { 0xffc0f400u, 0x7f40d000u, "SQRDMLAH_si_h" },
++    { 0xffc0f400u, 0x7f80d000u, "SQRDMLAH_si_s" },
++    { 0xffc0f400u, 0x7f40f000u, "SQRDMLSH_si_h" },
++    { 0xffc0f400u, 0x7f80f000u, "SQRDMLSH_si_s" },
++    { 0xffc0f400u, 0x5f40b000u, "SQDMULL_si_h_2" },
++    { 0xffc0f400u, 0x5f80b000u, "SQDMULL_si_s_2" },
++    { 0xffc0f400u, 0x5f403000u, "SQDMLAL_si_h_2" },
++    { 0xffc0f400u, 0x5f803000u, "SQDMLAL_si_s_2" },
++    { 0xffc0f400u, 0x5f407000u, "SQDMLSL_si_h_2" },
++    { 0xffc0f400u, 0x5f807000u, "SQDMLSL_si_s_2" },
++    { 0xbfc0f400u, 0x0f408000u, "MUL_vi_h" },
++    { 0xbfc0f400u, 0x0f808000u, "MUL_vi_s" },
++    { 0xbfc0f400u, 0x2f400000u, "MLA_vi_h" },
++    { 0xbfc0f400u, 0x2f800000u, "MLA_vi_s" },
++    { 0xbfc0f400u, 0x2f404000u, "MLS_vi_h" },
++    { 0xbfc0f400u, 0x2f804000u, "MLS_vi_s" },
++    { 0xbfc0f400u, 0x0f40c000u, "SQDMULH_vi_h" },
++    { 0xbfc0f400u, 0x0f80c000u, "SQDMULH_vi_s" },
++    { 0xbfc0f400u, 0x0f40d000u, "SQRDMULH_vi_h" },
++    { 0xbfc0f400u, 0x0f80d000u, "SQRDMULH_vi_s" },
++    { 0xbfc0f400u, 0x2f40d000u, "SQRDMLAH_vi_h" },
++    { 0xbfc0f400u, 0x2f80d000u, "SQRDMLAH_vi_s" },
++    { 0xbfc0f400u, 0x2f40f000u, "SQRDMLSH_vi_h" },
++    { 0xbfc0f400u, 0x2f80f000u, "SQRDMLSH_vi_s" },
++    { 0xbfc0f400u, 0x0f80e000u, "SDOT_vi" },
++    { 0xbfc0f400u, 0x2f80e000u, "UDOT_vi" },
++    { 0xbfc0f400u, 0x0f00f000u, "SUDOT_vi" },
++    { 0xbfc0f400u, 0x0f80f000u, "USDOT_vi" },
++    { 0xbfc0f400u, 0x0f40a000u, "SMULL_vi_h" },
++    { 0xbfc0f400u, 0x0f80a000u, "SMULL_vi_s" },
++    { 0xbfc0f400u, 0x2f40a000u, "UMULL_vi_h" },
++    { 0xbfc0f400u, 0x2f80a000u, "UMULL_vi_s" },
++    { 0xbfc0f400u, 0x0f402000u, "SMLAL_vi_h" },
++    { 0xbfc0f400u, 0x0f802000u, "SMLAL_vi_s" },
++    { 0xbfc0f400u, 0x2f402000u, "UMLAL_vi_h" },
++    { 0xbfc0f400u, 0x2f802000u, "UMLAL_vi_s" },
++    { 0xbfc0f400u, 0x0f406000u, "SMLSL_vi_h" },
++    { 0xbfc0f400u, 0x0f806000u, "SMLSL_vi_s" },
++    { 0xbfc0f400u, 0x2f406000u, "UMLSL_vi_h" },
++    { 0xbfc0f400u, 0x2f806000u, "UMLSL_vi_s" },
++    { 0xbfc0f400u, 0x0f40b000u, "SQDMULL_vi_h" },
++    { 0xbfc0f400u, 0x0f80b000u, "SQDMULL_vi_s" },
++    { 0xbfc0f400u, 0x0f403000u, "SQDMLAL_vi_h" },
++    { 0xbfc0f400u, 0x0f803000u, "SQDMLAL_vi_s" },
++    { 0xbfc0f400u, 0x0f407000u, "SQDMLSL_vi_h" },
++    { 0xbfc0f400u, 0x0f807000u, "SQDMLSL_vi_s" },
++    { 0xffe0c400u, 0x2e000000u, "EXT_d" },
++    { 0xffe08400u, 0x6e000000u, "EXT_q" },
++    { 0xbfe08c00u, 0x0e000000u, "TBL_TBX" },
++    { 0xffe09c00u, 0x4e801000u, "LUTI2_1b" },
++    { 0xffe08c00u, 0x4ec00000u, "LUTI2_1h" },
++    { 0xffe0bc00u, 0x4e402000u, "LUTI4_1b" },
++    { 0xffe09c00u, 0x4e401000u, "LUTI4_2h" },
++    { 0xbf20fc00u, 0x0e001800u, "UZP1" },
++    { 0xbf20fc00u, 0x0e005800u, "UZP2" },
++    { 0xbf20fc00u, 0x0e002800u, "TRN1" },
++    { 0xbf20fc00u, 0x0e006800u, "TRN2" },
++    { 0xbf20fc00u, 0x0e003800u, "ZIP1" },
++    { 0xbf20fc00u, 0x0e007800u, "ZIP2" },
++    { 0xbf3ffc00u, 0x0e31b800u, "ADDV" },
++    { 0xbf3ffc00u, 0x0e303800u, "SADDLV" },
++    { 0xbf3ffc00u, 0x2e303800u, "UADDLV" },
++    { 0xbf3ffc00u, 0x0e30a800u, "SMAXV" },
++    { 0xbf3ffc00u, 0x2e30a800u, "UMAXV" },
++    { 0xbf3ffc00u, 0x0e31a800u, "SMINV" },
++    { 0xbf3ffc00u, 0x2e31a800u, "UMINV" },
++    { 0x9ff80c00u, 0x0f000400u, "Vimm" },
++    { 0xbff8fc00u, 0x0f080400u, "SSHR_v_b" },
++    { 0xbff0fc00u, 0x0f100400u, "SSHR_v_h" },
++    { 0xbfe0fc00u, 0x0f200400u, "SSHR_v_s" },
++    { 0xffc0fc00u, 0x4f400400u, "SSHR_v_d" },
++    { 0xbff8fc00u, 0x2f080400u, "USHR_v_b" },
++    { 0xbff0fc00u, 0x2f100400u, "USHR_v_h" },
++    { 0xbfe0fc00u, 0x2f200400u, "USHR_v_s" },
++    { 0xffc0fc00u, 0x6f400400u, "USHR_v_d" },
++    { 0xbff8fc00u, 0x0f081400u, "SSRA_v_b" },
++    { 0xbff0fc00u, 0x0f101400u, "SSRA_v_h" },
++    { 0xbfe0fc00u, 0x0f201400u, "SSRA_v_s" },
++    { 0xffc0fc00u, 0x4f401400u, "SSRA_v_d" },
++    { 0xbff8fc00u, 0x2f081400u, "USRA_v_b" },
++    { 0xbff0fc00u, 0x2f101400u, "USRA_v_h" },
++    { 0xbfe0fc00u, 0x2f201400u, "USRA_v_s" },
++    { 0xffc0fc00u, 0x6f401400u, "USRA_v_d" },
++    { 0xbff8fc00u, 0x0f082400u, "SRSHR_v_b" },
++    { 0xbff0fc00u, 0x0f102400u, "SRSHR_v_h" },
++    { 0xbfe0fc00u, 0x0f202400u, "SRSHR_v_s" },
++    { 0xffc0fc00u, 0x4f402400u, "SRSHR_v_d" },
++    { 0xbff8fc00u, 0x2f082400u, "URSHR_v_b" },
++    { 0xbff0fc00u, 0x2f102400u, "URSHR_v_h" },
++    { 0xbfe0fc00u, 0x2f202400u, "URSHR_v_s" },
++    { 0xffc0fc00u, 0x6f402400u, "URSHR_v_d" },
++    { 0xbff8fc00u, 0x0f083400u, "SRSRA_v_b" },
++    { 0xbff0fc00u, 0x0f103400u, "SRSRA_v_h" },
++    { 0xbfe0fc00u, 0x0f203400u, "SRSRA_v_s" },
++    { 0xffc0fc00u, 0x4f403400u, "SRSRA_v_d" },
++    { 0xbff8fc00u, 0x2f083400u, "URSRA_v_b" },
++    { 0xbff0fc00u, 0x2f103400u, "URSRA_v_h" },
++    { 0xbfe0fc00u, 0x2f203400u, "URSRA_v_s" },
++    { 0xffc0fc00u, 0x6f403400u, "URSRA_v_d" },
++    { 0xbff8fc00u, 0x2f084400u, "SRI_v_b" },
++    { 0xbff0fc00u, 0x2f104400u, "SRI_v_h" },
++    { 0xbfe0fc00u, 0x2f204400u, "SRI_v_s" },
++    { 0xffc0fc00u, 0x6f404400u, "SRI_v_d" },
++    { 0xbff8fc00u, 0x0f085400u, "SHL_v_b" },
++    { 0xbff0fc00u, 0x0f105400u, "SHL_v_h" },
++    { 0xbfe0fc00u, 0x0f205400u, "SHL_v_s" },
++    { 0xffc0fc00u, 0x4f405400u, "SHL_v_d" },
++    { 0xbff8fc00u, 0x2f085400u, "SLI_v_b" },
++    { 0xbff0fc00u, 0x2f105400u, "SLI_v_h" },
++    { 0xbfe0fc00u, 0x2f205400u, "SLI_v_s" },
++    { 0xffc0fc00u, 0x6f405400u, "SLI_v_d" },
++    { 0xbff8fc00u, 0x0f08a400u, "SSHLL_v_b" },
++    { 0xbff0fc00u, 0x0f10a400u, "SSHLL_v_h" },
++    { 0xbfe0fc00u, 0x0f20a400u, "SSHLL_v_s" },
++    { 0xbff8fc00u, 0x2f08a400u, "USHLL_v_b" },
++    { 0xbff0fc00u, 0x2f10a400u, "USHLL_v_h" },
++    { 0xbfe0fc00u, 0x2f20a400u, "USHLL_v_s" },
++    { 0xbff8fc00u, 0x0f088400u, "SHRN_v_b" },
++    { 0xbff0fc00u, 0x0f108400u, "SHRN_v_h" },
++    { 0xbfe0fc00u, 0x0f208400u, "SHRN_v_s" },
++    { 0xbff8fc00u, 0x0f088c00u, "RSHRN_v_b" },
++    { 0xbff0fc00u, 0x0f108c00u, "RSHRN_v_h" },
++    { 0xbfe0fc00u, 0x0f208c00u, "RSHRN_v_s" },
++    { 0xbff8fc00u, 0x0f087400u, "SQSHL_vi_b" },
++    { 0xbff0fc00u, 0x0f107400u, "SQSHL_vi_h" },
++    { 0xbfe0fc00u, 0x0f207400u, "SQSHL_vi_s" },
++    { 0xffc0fc00u, 0x4f407400u, "SQSHL_vi_d" },
++    { 0xbff8fc00u, 0x2f087400u, "UQSHL_vi_b" },
++    { 0xbff0fc00u, 0x2f107400u, "UQSHL_vi_h" },
++    { 0xbfe0fc00u, 0x2f207400u, "UQSHL_vi_s" },
++    { 0xffc0fc00u, 0x6f407400u, "UQSHL_vi_d" },
++    { 0xbff8fc00u, 0x2f086400u, "SQSHLU_vi_b" },
++    { 0xbff0fc00u, 0x2f106400u, "SQSHLU_vi_h" },
++    { 0xbfe0fc00u, 0x2f206400u, "SQSHLU_vi_s" },
++    { 0xffc0fc00u, 0x6f406400u, "SQSHLU_vi_d" },
++    { 0xbff8fc00u, 0x0f089400u, "SQSHRN_v_b" },
++    { 0xbff0fc00u, 0x0f109400u, "SQSHRN_v_h" },
++    { 0xbfe0fc00u, 0x0f209400u, "SQSHRN_v_s" },
++    { 0xbff8fc00u, 0x2f089400u, "UQSHRN_v_b" },
++    { 0xbff0fc00u, 0x2f109400u, "UQSHRN_v_h" },
++    { 0xbfe0fc00u, 0x2f209400u, "UQSHRN_v_s" },
++    { 0xbff8fc00u, 0x2f088400u, "SQSHRUN_v_b" },
++    { 0xbff0fc00u, 0x2f108400u, "SQSHRUN_v_h" },
++    { 0xbfe0fc00u, 0x2f208400u, "SQSHRUN_v_s" },
++    { 0xbff8fc00u, 0x0f089c00u, "SQRSHRN_v_b" },
++    { 0xbff0fc00u, 0x0f109c00u, "SQRSHRN_v_h" },
++    { 0xbfe0fc00u, 0x0f209c00u, "SQRSHRN_v_s" },
++    { 0xbff8fc00u, 0x2f089c00u, "UQRSHRN_v_b" },
++    { 0xbff0fc00u, 0x2f109c00u, "UQRSHRN_v_h" },
++    { 0xbfe0fc00u, 0x2f209c00u, "UQRSHRN_v_s" },
++    { 0xbff8fc00u, 0x2f088c00u, "SQRSHRUN_v_b" },
++    { 0xbff0fc00u, 0x2f108c00u, "SQRSHRUN_v_h" },
++    { 0xbfe0fc00u, 0x2f208c00u, "SQRSHRUN_v_s" },
++    { 0xffc0fc00u, 0x5f400400u, "SSHR_s" },
++    { 0xffc0fc00u, 0x7f400400u, "USHR_s" },
++    { 0xffc0fc00u, 0x5f401400u, "SSRA_s" },
++    { 0xffc0fc00u, 0x7f401400u, "USRA_s" },
++    { 0xffc0fc00u, 0x5f402400u, "SRSHR_s" },
++    { 0xffc0fc00u, 0x7f402400u, "URSHR_s" },
++    { 0xffc0fc00u, 0x5f403400u, "SRSRA_s" },
++    { 0xffc0fc00u, 0x7f403400u, "URSRA_s" },
++    { 0xffc0fc00u, 0x7f404400u, "SRI_s" },
++    { 0xffc0fc00u, 0x5f405400u, "SHL_s" },
++    { 0xffc0fc00u, 0x7f405400u, "SLI_s" },
++    { 0xfff8fc00u, 0x5f087400u, "SQSHL_si_b" },
++    { 0xfff0fc00u, 0x5f107400u, "SQSHL_si_h" },
++    { 0xffe0fc00u, 0x5f207400u, "SQSHL_si_s" },
++    { 0xffc0fc00u, 0x5f407400u, "SQSHL_si_d" },
++    { 0xfff8fc00u, 0x7f087400u, "UQSHL_si_b" },
++    { 0xfff0fc00u, 0x7f107400u, "UQSHL_si_h" },
++    { 0xffe0fc00u, 0x7f207400u, "UQSHL_si_s" },
++    { 0xffc0fc00u, 0x7f407400u, "UQSHL_si_d" },
++    { 0xfff8fc00u, 0x7f086400u, "SQSHLU_si_b" },
++    { 0xfff0fc00u, 0x7f106400u, "SQSHLU_si_h" },
++    { 0xffe0fc00u, 0x7f206400u, "SQSHLU_si_s" },
++    { 0xffc0fc00u, 0x7f406400u, "SQSHLU_si_d" },
++    { 0xfff8fc00u, 0x5f089400u, "SQSHRN_si_b" },
++    { 0xfff0fc00u, 0x5f109400u, "SQSHRN_si_h" },
++    { 0xffe0fc00u, 0x5f209400u, "SQSHRN_si_s" },
++    { 0xfff8fc00u, 0x7f089400u, "UQSHRN_si_b" },
++    { 0xfff0fc00u, 0x7f109400u, "UQSHRN_si_h" },
++    { 0xffe0fc00u, 0x7f209400u, "UQSHRN_si_s" },
++    { 0xfff8fc00u, 0x7f088400u, "SQSHRUN_si_b" },
++    { 0xfff0fc00u, 0x7f108400u, "SQSHRUN_si_h" },
++    { 0xffe0fc00u, 0x7f208400u, "SQSHRUN_si_s" },
++    { 0xfff8fc00u, 0x5f089c00u, "SQRSHRN_si_b" },
++    { 0xfff0fc00u, 0x5f109c00u, "SQRSHRN_si_h" },
++    { 0xffe0fc00u, 0x5f209c00u, "SQRSHRN_si_s" },
++    { 0xfff8fc00u, 0x7f089c00u, "UQRSHRN_si_b" },
++    { 0xfff0fc00u, 0x7f109c00u, "UQRSHRN_si_h" },
++    { 0xffe0fc00u, 0x7f209c00u, "UQRSHRN_si_s" },
++    { 0xfff8fc00u, 0x7f088c00u, "SQRSHRUN_si_b" },
++    { 0xfff0fc00u, 0x7f108c00u, "SQRSHRUN_si_h" },
++    { 0xffe0fc00u, 0x7f208c00u, "SQRSHRUN_si_s" },
++    { 0xff3ffc00u, 0x5e207800u, "SQABS_s" },
++    { 0xff3ffc00u, 0x7e207800u, "SQNEG_s" },
++    { 0xfffffc00u, 0x5ee0b800u, "ABS_s" },
++    { 0xfffffc00u, 0x7ee0b800u, "NEG_s" },
++    { 0xfffffc00u, 0x5ee08800u, "CMGT0_s" },
++    { 0xfffffc00u, 0x7ee08800u, "CMGE0_s" },
++    { 0xfffffc00u, 0x5ee09800u, "CMEQ0_s" },
++    { 0xfffffc00u, 0x7ee09800u, "CMLE0_s" },
++    { 0xfffffc00u, 0x5ee0a800u, "CMLT0_s" },
++    { 0xff3ffc00u, 0x7e212800u, "SQXTUN_s" },
++    { 0xff3ffc00u, 0x5e214800u, "SQXTN_s" },
++    { 0xff3ffc00u, 0x7e214800u, "UQXTN_s" },
++    { 0xbf3ffc00u, 0x0e207800u, "SQABS_v" },
++    { 0xbf3ffc00u, 0x2e207800u, "SQNEG_v" },
++    { 0xbf3ffc00u, 0x0e20b800u, "ABS_v" },
++    { 0xbf3ffc00u, 0x2e20b800u, "NEG_v" },
++    { 0xbf3ffc00u, 0x0e204800u, "CLS_v" },
++    { 0xbf3ffc00u, 0x2e204800u, "CLZ_v" },
++    { 0xbffffc00u, 0x0e205800u, "CNT_v" },
++    { 0xbffffc00u, 0x2e205800u, "NOT_v" },
++    { 0xbffffc00u, 0x2e605800u, "RBIT_v" },
++    { 0xbf3ffc00u, 0x0e208800u, "CMGT0_v" },
++    { 0xbf3ffc00u, 0x2e208800u, "CMGE0_v" },
++    { 0xbf3ffc00u, 0x0e209800u, "CMEQ0_v" },
++    { 0xbf3ffc00u, 0x2e209800u, "CMLE0_v" },
++    { 0xbf3ffc00u, 0x0e20a800u, "CMLT0_v" },
++    { 0xbffffc00u, 0x0e201800u, "REV16_v" },
++    { 0xbfbffc00u, 0x2e200800u, "REV32_v" },
++    { 0xbf3ffc00u, 0x0e200800u, "REV64_v" },
++    { 0xbf3ffc00u, 0x0e202800u, "SADDLP_v" },
++    { 0xbf3ffc00u, 0x2e202800u, "UADDLP_v" },
++    { 0xbf3ffc00u, 0x0e206800u, "SADALP_v" },
++    { 0xbf3ffc00u, 0x2e206800u, "UADALP_v" },
++    { 0xbf3ffc00u, 0x0e212800u, "XTN" },
++    { 0xbf3ffc00u, 0x2e212800u, "SQXTUN_v" },
++    { 0xbf3ffc00u, 0x0e214800u, "SQXTN_v" },
++    { 0xbf3ffc00u, 0x2e214800u, "UQXTN_v" },
++    { 0xbf3ffc00u, 0x2e213800u, "SHLL_v" },
++    { 0xbffffc00u, 0x0ea1c800u, "URECPE_v" },
++    { 0xbffffc00u, 0x2ea1c800u, "URSQRTE_v" },
++};
++
++static int simd_decode(uint32_t insn)
++{
++    for (int i = 0; i < SID_COUNT; i++) {
++        if ((insn & simd_tab[i].mask) == simd_tab[i].bits) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++/* ------------------------------------------------------------ field helpers */
++
++static inline int f_q(MaclCtx *c) { return extract32(c->insn, 30, 1); }
++static inline int f_rn(MaclCtx *c) { return extract32(c->insn, 5, 5); }
++static inline int f_rd(MaclCtx *c) { return extract32(c->insn, 0, 5); }
++static inline int f_rm(MaclCtx *c) { return extract32(c->insn, 16, 5); }
++
++/* Element size index from a template 'esz' field: 0=8b 1=16b 2=32b 3=64b (MemOp MO_8..) */
++static inline int f_esz(MaclCtx *c)
++{
++    return extract32(c->insn, 22, 2);
++}
++
++/*
++ * Inline: broadcast an element (size esz, index idx) of V[rn] to V[rd] (q=0: 64 bits, q=1: 128 bits),
++ * zeroing the tail exactly like tcg_gen_gvec_dup_mem.
++ */
++static void emit_dup_v(MaclCtx *c, int rd, int rn, int esz, int idx, int q)
++{
++    int n = 1 << esz;
++    uint64_t lo = 0, hi = 0;
++    for (int j = 0; j < 8; j++) {
++        lo |= (uint64_t)(idx * n + (j % n)) << (8 * j);
++        hi |= (uint64_t)(idx * n + ((j + 8) % n)) << (8 * j);
++    }
++    x_vld(c, 0, HR_ENV, MOFF_V(rn));
++    x_mov_ri(c, HR_RAX, lo);
++    x_vmovq_xr(c, 1, HR_RAX);
++    x_mov_ri(c, HR_RAX, hi);
++    x_vpinsrq1(c, 1, HR_RAX);
++    x_vpshufb(c, 0, 0, 1);
++    if (!q) {
++        x_vpxor(c, 1, 1, 1);
++        x_vpunpcklqdq(c, 0, 0, 1);
++    }
++    x_vst(c, 0, HR_ENV, MOFF_V(rd));
++    vec_clear_from(c, rd, q ? 16 : 8);
++}
++
++/* broadcast the low element (size esz) of host reg h (or of zero if h < 0) into V[rd] */
++static void emit_dup_gpr(MaclCtx *c, int rd, int h, int esz, int q)
++{
++    int n = 1 << esz;
++    uint64_t lo = 0, hi = 0;
++    for (int j = 0; j < 8; j++) {
++        lo |= (uint64_t)(j % n) << (8 * j);
++        hi |= (uint64_t)((j + 8) % n) << (8 * j);
++    }
++    if (h < 0) {
++        x_vpxor(c, 0, 0, 0);
++    } else {
++        x_vmovq_xr(c, 0, h);
++    }
++    x_mov_ri(c, HR_RAX, lo);
++    x_vmovq_xr(c, 1, HR_RAX);
++    x_mov_ri(c, HR_RAX, hi);
++    x_vpinsrq1(c, 1, HR_RAX);
++    x_vpshufb(c, 0, 0, 1);
++    if (!q) {
++        x_vpxor(c, 1, 1, 1);
++        x_vpunpcklqdq(c, 0, 0, 1);
++    }
++    x_vst(c, 0, HR_ENV, MOFF_V(rd));
++    vec_clear_from(c, rd, q ? 16 : 8);
++}
++
++/* load 64-bit constant into xmm (both halves) */
++static void x_vmov_imm128(MaclCtx *c, int xmm, uint64_t lo, uint64_t hi)
++{
++    x_mov_ri(c, HR_RAX, lo);
++    x_vmovq_xr(c, xmm, HR_RAX);
++    x_mov_ri(c, HR_RAX, hi);
++    x_vpinsrq1(c, xmm, HR_RAX);
++}
++
++/* ------------------------------------------------------------ structure load/store: multiple */
++
++static void wb_add_gpr(MaclCtx *c, int rn, int rm, int64_t imm)
++{
++    int h = macl_rwx(c, rn);
++    if (rm == 31) {
++        x_lea(c, 1, HR_RAX, h, (int32_t)imm);
++        x_mov_rr(c, 1, h, HR_RAX);
++    } else {
++        int hm = macl_rx(c, rm);
++        x_leax(c, 1, HR_RAX, hm, h, 0, 0);
++        x_mov_rr(c, 1, h, HR_RAX);
++    }
++}
++
++static bool simd_ldst_mult(MaclCtx *c, bool is_load, int q, int p, int rm, int sz, int rn, int rt,
++                           int rpt, int selem)
++{
++    int size = sz;
++    MemOp mop;
++    int elements;
++    int64_t total, off = 0;
++    int h;
++
++    if (!p && rm != 0) {
++        return false;
++    }
++    if (size == 3 && !q && selem != 1) {
++        return false;
++    }
++    if (selem == 1) {
++        size = 3;
++    }
++    if (!c->dc.align_mem) {
++        size |= 0;                      /* no MO_ALIGN: matches trans_LD_mult when !align_mem */
++    }
++    mop = MO_LE | size;
++    total = (int64_t)rpt * selem * (q ? 16 : 8);
++    elements = (q ? 16 : 8) >> size;
++    h = macl_rx(c, rn);
++    for (int r = 0; r < rpt; r++) {
++        for (int e = 0; e < elements; e++) {
++            for (int xs = 0; xs < selem; xs++) {
++                int tt = (rt + r + xs) % 32;
++                int32_t d = (int32_t)off;
++                if (is_load) {
++                    x_lea(c, 1, HR_RAX, h, d);
++                    macl_mem_ldv(c, 0, mop, -1);
++                    vec_store_elem(c, tt, e, size, false);
++                } else {
++                    vec_load_elem(c, 0, tt, e, size);
++                    x_lea(c, 1, HR_RAX, h, d);
++                    macl_mem_stv(c, 0, mop, -1);
++                }
++                off += (1 << size);
++            }
++        }
++    }
++    if (is_load) {
++        for (int r = 0; r < rpt * selem; r++) {
++            vec_clear_from(c, (rt + r) % 32, q ? 16 : 8);
++        }
++    }
++    if (p) {
++        wb_add_gpr(c, rn, rm, total);
++    }
++    return true;
++}
++
++/* ------------------------------------------------------------ structure load/store: single */
++
++static int ldst_single_scale(int id)
++{
++    switch (id) {
++    case SID_ST_single_b: case SID_LD_single_b: return 0;
++    case SID_ST_single_h: case SID_LD_single_h: return 1;
++    case SID_ST_single_s: case SID_LD_single_s: return 2;
++    default: return 3;
++    }
++}
++
++static bool simd_ldst_single(MaclCtx *c, int id, bool is_load, int rm, int rn, int rt)
++{
++    int p = extract32(c->insn, 23, 1);
++    int scale = ldst_single_scale(id);
++    int selem = 1 + 2 * extract32(c->insn, 13, 1) + extract32(c->insn, 21, 1);
++    int index;
++    MemOp mop;
++    int64_t total, off = 0;
++    int h;
++
++    switch (scale) {
++    case 0: index = (extract32(c->insn, 30, 1) << 3) | extract32(c->insn, 10, 3); break;
++    case 1: index = (extract32(c->insn, 30, 1) << 2) | extract32(c->insn, 11, 2); break;
++    case 2: index = (extract32(c->insn, 30, 1) << 1) | extract32(c->insn, 12, 1); break;
++    default: index = extract32(c->insn, 30, 1); break;
++    }
++    if (!p && rm != 0) {
++        return false;
++    }
++    mop = finalize_memop_asimd(&c->dc, scale);
++    total = (int64_t)selem << scale;
++    h = macl_rx(c, rn);
++    for (int xs = 0, t = rt; xs < selem; xs++, t = (t + 1) % 32) {
++        if (is_load) {
++            x_lea(c, 1, HR_RAX, h, (int32_t)off);
++            macl_mem_ldv(c, 0, mop, -1);
++            vec_store_elem(c, t, index, scale, false);
++        } else {
++            vec_load_elem(c, 0, t, index, scale);
++            x_lea(c, 1, HR_RAX, h, (int32_t)off);
++            macl_mem_stv(c, 0, mop, -1);
++        }
++        off += (1 << scale);
++    }
++    if (is_load) {
++        for (int xs = 0, t = rt; xs < selem; xs++, t = (t + 1) % 32) {
++            vec_clear_from(c, t, 16);      /* clear_vec_high(s, true, t) */
++        }
++    }
++    if (p) {
++        wb_add_gpr(c, rn, rm, total);
++    }
++    return true;
++}
++
++static bool simd_ldst_repl(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int q = f_q(c), p = extract32(insn, 23, 1), rm = f_rm(c), rn = f_rn(c), rt = f_rd(c);
++    int scale = extract32(insn, 10, 2);
++    int selem = 1 + 2 * extract32(insn, 13, 1) + extract32(insn, 21, 1);
++    MemOp mop;
++    int64_t total, off = 0;
++    int h;
++    uint64_t lo = 0, hi = 0;
++    int n = 1 << scale;
++
++    if (!p && rm != 0) {
++        return false;
++    }
++    for (int j = 0; j < 8; j++) {
++        lo |= (uint64_t)(j % n) << (8 * j);
++        hi |= (uint64_t)((j + 8) % n) << (8 * j);
++    }
++    mop = finalize_memop_asimd(&c->dc, scale);
++    total = (int64_t)selem << scale;
++    h = macl_rx(c, rn);
++    for (int xs = 0, t = rt; xs < selem; xs++, t = (t + 1) % 32) {
++        x_lea(c, 1, HR_RAX, h, (int32_t)off);
++        macl_mem_ldv(c, 0, mop, -1);
++        x_vmov_imm128(c, 1, lo, hi);
++        x_vpshufb(c, 0, 0, 1);
++        if (!q) {
++            x_vpxor(c, 1, 1, 1);
++            x_vpunpcklqdq(c, 0, 0, 1);
++        }
++        x_vst(c, 0, HR_ENV, MOFF_V(t));
++        vec_clear_from(c, t, q ? 16 : 8);
++        off += (1 << scale);
++    }
++    if (p) {
++        wb_add_gpr(c, rn, rm, total);
++    }
++    return true;
++}
++
++/* AdvSIMD load/store multiple and single structures (LD1..LD4, ST1..ST4, LD1R) */
+ bool macl_tr_simd_ldst(MaclCtx *c)
+ {
++    int id = simd_decode(c->insn);
++    bool is_load;
++    int q, p, rm, sz, rn, rt, rpt = 1, selem = 1;
++
++    if (id < 0 || id > SID_LD_single_repl) {
++        return false;
++    }
++    if (c->dc.fp_excp_el) {
++        return false;
++    }
++    switch (id) {
++    case SID_ST_mult: case SID_LD_mult: rpt = 1; selem = 4; break;
++    case SID_ST_mult_2: case SID_LD_mult_2: rpt = 4; selem = 1; break;
++    case SID_ST_mult_3: case SID_LD_mult_3: rpt = 1; selem = 3; break;
++    case SID_ST_mult_4: case SID_LD_mult_4: rpt = 3; selem = 1; break;
++    case SID_ST_mult_5: case SID_LD_mult_5: rpt = 1; selem = 1; break;
++    case SID_ST_mult_6: case SID_LD_mult_6: rpt = 1; selem = 2; break;
++    case SID_ST_mult_7: case SID_LD_mult_7: rpt = 2; selem = 1; break;
++    default: break;
++    }
++    q = f_q(c);
++    p = extract32(c->insn, 23, 1);
++    rm = f_rm(c);
++    rn = f_rn(c);
++    rt = f_rd(c);
++    if (id <= SID_LD_mult_7) {
++        sz = extract32(c->insn, 10, 2);
++        is_load = (id >= SID_LD_mult);
++        return simd_ldst_mult(c, is_load, q, p, rm, sz, rn, rt, rpt, selem);
++    }
++    if (id == SID_LD_single_repl) {
++        return simd_ldst_repl(c);
++    }
++    is_load = (id >= SID_LD_single_b);
++    return simd_ldst_single(c, id, is_load, rm, rn, rt);
++}
++
++/* ------------------------------------------------------------ copy, permute, immediate */
++
++static bool decode_esz_idx(int imm, int *pesz, int *pidx)
++{
++    int esz = ctz32(imm);
++    if (imm == 0 || esz > 3) {
++        return false;
++    }
++    *pesz = esz;
++    *pidx = imm >> (esz + 1);
++    return true;
++}
++
++static bool simd_copy(MaclCtx *c, int id)
++{
++    uint32_t insn = c->insn;
++    int imm = extract32(insn, 16, 5);
++    int rn = f_rn(c), rd = f_rd(c);
++    int esz, idx;
++
++    switch (id) {
++    case SID_DUP_element_s:
++        if (!decode_esz_idx(imm, &esz, &idx)) {
++            return false;
++        }
++        /* extract element idx of V[rn], zero-extend into D[rd], clear bits 64..vl */
++        {
++            int32_t off = MOFF_V(rn) + (idx << esz);
++            switch (esz) {
++            case 0: x_ldzx8(c, HR_RAX, HR_ENV, off); break;
++            case 1: x_ldzx16(c, HR_RAX, HR_ENV, off); break;
++            case 2: x_ld(c, 0, HR_RAX, HR_ENV, off); break;
++            default: x_ld(c, 1, HR_RAX, HR_ENV, off); break;
++            }
++        }
++        x_st(c, 1, HR_RAX, HR_ENV, MOFF_V(rd));
++        vec_clear_from(c, rd, 8);
++        return true;
++
++    case SID_DUP_element_v:
++        if (!decode_esz_idx(imm, &esz, &idx)) {
++            return false;
++        }
++        if (esz == 3 && !f_q(c)) {
++            return false;
++        }
++        emit_dup_v(c, rd, rn, esz, idx, f_q(c));
++        return true;
++
++    case SID_DUP_general:
++        if (!decode_esz_idx(imm, &esz, &idx)) {
++            return false;
++        }
++        if (esz == 3 && !f_q(c)) {
++            return false;
++        }
++        emit_dup_gpr(c, rd, rn == 31 ? -1 : macl_rx(c, rn), esz, f_q(c));
++        return true;
++
++    case SID_INS_general:
++        if (!decode_esz_idx(imm, &esz, &idx)) {
++            return false;
++        }
++        if (rn == 31) {
++            x_vpxor(c, 0, 0, 0);
++        } else {
++            x_vmovq_xr(c, 0, macl_rx(c, rn));
++        }
++        vec_store_elem(c, rd, idx, esz, false);
++        vec_clear_from(c, rd, 16);
++        return true;
++
++    case SID_SMOV:
++    case SID_UMOV: {
++        bool sgn = (id == SID_SMOV);
++        int q = f_q(c);
++        if (!decode_esz_idx(imm, &esz, &idx)) {
++            return false;
++        }
++        if (sgn) {
++            if (esz == 3 || (esz == 2 && !q)) {
++                return false;
++            }
++        } else {
++            if (esz == 3 ? !q : q) {
++                return false;
++            }
++        }
++        if (rd != 31) {
++            int h = macl_wx(c, rd);
++            int32_t off = MOFF_V(rn) + (idx << esz);
++            if (sgn) {
++                switch (esz) {
++                case 0: x_ldsx8(c, 1, h, HR_ENV, off); break;
++                case 1: x_ldsx16(c, 1, h, HR_ENV, off); break;
++                default: x_ldsx32(c, h, HR_ENV, off); break;
++                }
++                if (!q) {
++                    x_mov_rr(c, 0, h, h);       /* ext32u */
++                }
++            } else {
++                switch (esz) {
++                case 0: x_ldzx8(c, h, HR_ENV, off); break;
++                case 1: x_ldzx16(c, h, HR_ENV, off); break;
++                case 2: x_ld(c, 0, h, HR_ENV, off); break;
++                default: x_ld(c, 1, h, HR_ENV, off); break;
++                }
++            }
++        }
++        return true;
++    }
++
++    case SID_INS_element: {
++        int di = extract32(insn, 16, 5), si = extract32(insn, 11, 4);
++        if (!decode_esz_idx(di, &esz, &idx)) {
++            return false;
++        }
++        int sidx = si >> esz;
++        int32_t so = MOFF_V(rn) + (sidx << esz);
++        switch (esz) {
++        case 0: x_ldzx8(c, HR_RAX, HR_ENV, so); x_st8(c, HR_RAX, HR_ENV, MOFF_V(rd) + (idx << esz)); break;
++        case 1: x_ldzx16(c, HR_RAX, HR_ENV, so); x_st16(c, HR_RAX, HR_ENV, MOFF_V(rd) + (idx << esz)); break;
++        case 2: x_ld(c, 0, HR_RAX, HR_ENV, so); x_st(c, 0, HR_RAX, HR_ENV, MOFF_V(rd) + (idx << esz)); break;
++        default: x_ld(c, 1, HR_RAX, HR_ENV, so); x_st(c, 1, HR_RAX, HR_ENV, MOFF_V(rd) + (idx << esz)); break;
++        }
++        vec_clear_from(c, rd, 16);
++        return true;
++    }
++    default:
++        return false;
++    }
++}
++
++static bool simd_tbl(MaclCtx *c)
++{
++    int q = f_q(c), rd = f_rd(c), rn = f_rn(c), rm = f_rm(c);
++    int len = (extract32(c->insn, 13, 2) + 1) * 16;
++    int tbx = extract32(c->insn, 12, 1);
++    uint32_t data = (len << 6) | (tbx << 5) | rn;
++    uint32_t desc = simd_desc(q ? 16 : 8, GV_MAXSZ(c), data);
++
++    macl_slow_begin(c);
++    x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++    x_lea(c, 1, HR_RSI, HR_ENV, MOFF_V(rm));
++    x_mov_rr(c, 1, HR_RDX, HR_ENV);
++    x_mov_ri(c, HR_RCX, desc);
++    x_call_abs(c, HELPER(simd_tblx));
++    macl_slow_end(c, -1);
++    return true;
++}
++
++static bool simd_luti(MaclCtx *c, int id)
++{
++    static void *const fns[] = {
++        HELPER(gvec_luti2_b), HELPER(gvec_luti2_h), HELPER(gvec_luti4_b),
++    };
++    uint32_t insn = c->insn;
++    int rm = f_rm(c), rn = f_rn(c), rd = f_rd(c);
++
++    if (!dc_isar_feature(aa64_lut, &c->dc)) {
++        return false;
++    }
++    switch (id) {
++    case SID_LUTI2_1b: gv3(c, fns[0], rd, rn, rm, true, extract32(insn, 13, 2)); return true;
++    case SID_LUTI2_1h: gv3(c, fns[1], rd, rn, rm, true, extract32(insn, 12, 3)); return true;
++    case SID_LUTI4_1b: gv3(c, fns[2], rd, rn, rm, true, extract32(insn, 14, 1)); return true;
++    case SID_LUTI4_2h: {
++        uint32_t tmp_ofs = (int32_t)offsetof(CPUARMState, vfp.preg_tmp);
++        uint32_t desc = simd_desc(16, GV_MAXSZ(c), extract32(insn, 13, 2));
++        x_vld(c, 0, HR_ENV, MOFF_V(rn));
++        x_vst(c, 0, HR_ENV, tmp_ofs);
++        x_vld(c, 0, HR_ENV, MOFF_V((rn + 1) % 32));
++        x_vst(c, 0, HR_ENV, tmp_ofs + 16);
++        macl_slow_begin(c);
++        x_lea(c, 1, HR_RDI, HR_ENV, MOFF_V(rd));
++        x_lea(c, 1, HR_RSI, HR_ENV, tmp_ofs);
++        x_lea(c, 1, HR_RDX, HR_ENV, MOFF_V(rm));
++        x_mov_ri(c, HR_RCX, desc);
++        x_call_abs(c, HELPER(gvec_luti4_h));
++        macl_slow_end(c, -1);
++        return true;
++    }
++    default:
++        return false;
++    }
++}
++
++static bool simd_ext(MaclCtx *c, int id)
++{
++    int q = (id == SID_EXT_q);
++    int rm = f_rm(c), rn = f_rn(c), rd = f_rd(c);
++    int imm = extract32(c->insn, 11, q ? 4 : 3);
++    my3(c, (void *)macl_h_ext, rd, rn, rm, q, imm | (q << 8));
++    return true;
++}
++
++static bool simd_permute(MaclCtx *c, int id)
++{
++    static const struct { int kind, part; } tab[] = {
++        [SID_UZP1 - SID_UZP1] = { 0, 0 }, [SID_UZP2 - SID_UZP1] = { 0, 1 },
++        [SID_TRN1 - SID_UZP1] = { 1, 0 }, [SID_TRN2 - SID_UZP1] = { 1, 1 },
++        [SID_ZIP1 - SID_UZP1] = { 2, 0 }, [SID_ZIP2 - SID_UZP1] = { 2, 1 },
++    };
++    int k = id - SID_UZP1;
++    int esz = f_esz(c), q = f_q(c);
++    if (esz == 3 && !q) {
++        return false;
++    }
++    my3(c, (void *)macl_h_perm, f_rd(c), f_rn(c), f_rm(c), q,
++        esz | (q << 2) | (tab[k].part << 3) | (tab[k].kind << 4));
++    return true;
++}
++
++static bool simd_vimm(MaclCtx *c)
++{
++    uint32_t insn = c->insn;
++    int q = extract32(insn, 30, 1), op = extract32(insn, 29, 1), rd = f_rd(c);
++    int cmode = extract32(insn, 12, 4);
++    int imm5 = (extract32(insn, 16, 3) << 2) | extract32(insn, 5, 2) >> 0;   /* abc:de */
++    int abcdefgh;
++    uint64_t imm;
++    bool andor;
++
++    /* abcdefgh = bits 18:16 : bits 9:5 */
++    abcdefgh = (extract32(insn, 16, 3) << 5) | extract32(insn, 5, 5);
++    (void)imm5;
++    andor = (cmode & 1) && cmode < 12;
++    if (!andor && cmode == 15 && op == 1 && !q) {
++        return false;
++    }
++    imm = asimd_imm_const(abcdefgh, cmode, op);
++    if (andor) {
++        x_vld(c, 0, HR_ENV, MOFF_V(rd));
++        x_vmov_imm128(c, 1, imm, imm);
++        if (op) {
++            x_vpand(c, 0, 0, 1);
++        } else {
++            x_vpor(c, 0, 0, 1);
++        }
++    } else {
++        x_vmov_imm128(c, 0, imm, imm);
++    }
++    if (!q) {
++        x_vpxor(c, 1, 1, 1);
++        x_vpunpcklqdq(c, 0, 0, 1);
++    }
++    x_vst(c, 0, HR_ENV, MOFF_V(rd));
++    vec_clear_from(c, rd, q ? 16 : 8);
++    return true;
++}
++
++/* ------------------------------------------------------------ driver */
++
++static bool simd_tr(MaclCtx *c, int id)
++{
++    if (id >= SID_DUP_element_s && id <= SID_INS_element) {
++        return simd_copy(c, id);
++    }
++    if (id >= SID_EXT_d && id <= SID_EXT_q) {
++        return simd_ext(c, id);
++    }
++    if (id == SID_TBL_TBX) {
++        return simd_tbl(c);
++    }
++    if (id >= SID_LUTI2_1b && id <= SID_LUTI4_2h) {
++        return simd_luti(c, id);
++    }
++    if (id >= SID_UZP1 && id <= SID_ZIP2) {
++        return simd_permute(c, id);
++    }
++    if (id == SID_Vimm) {
++        return simd_vimm(c);
++    }
+     return false;
+ }
++
++bool macl_tr_simd(MaclCtx *c)
++{
++    int id;
++    if (c->dc.fp_excp_el) {
++        return false;
++    }
++    id = simd_decode(c->insn);
++    if (id < 0 || id < SID_DUP_element_s) {
++        return false;
++    }
++    return simd_tr(c, id);
++}
+-- 
+2.56.1
+

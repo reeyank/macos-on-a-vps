@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:48:50 +0000
+Subject: [PATCH 097/225] macl dispatch: call the tier-2 trace hooks from
+ macl_exit_goto_tb / macl_exit_cc
+
+Two inert-by-default hooks (QEMU_MACL_T2 unset: no effect): macl_trace_exit_goto after the
+BTYPE reset in macl_exit_goto_tb (a consumed edge skips the exit), and macl_trace_exit_cc at
+the top of macl_exit_cc, which may swap the targets and negate the condition so the direction
+the trace continues on is the last macl_exit_goto_tb call.  Separate patch because the dispatch
+seam (dispatch2 track) is archived; drop it if the dispatch owner prefers to carry it.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-dispatch.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/target/arm/tcg/macl/macl-dispatch.c b/target/arm/tcg/macl/macl-dispatch.c
+index 230df22..e1537cc 100644
+--- a/target/arm/tcg/macl/macl-dispatch.c
++++ b/target/arm/tcg/macl/macl-dispatch.c
+@@ -50,6 +50,7 @@
+  * unvalidated, event-invalidated caches; see the seam report.
+  */
+ #include "macl.h"
++#include "macl-trace.h"
+ #include "exec/helper-proto-common.h"
+ #include "helper.h"
+ #include "helper-a64.h"
+@@ -681,6 +682,9 @@ void macl_exit_goto_tb(MaclCtx *c, uint64_t dest)
+     bool same_page;
+ 
+     macl_dispatch_btype_reset(c);
++    if (macl_trace_exit_goto(c, dest)) {
++        return;
++    }
+ #ifdef CONFIG_USER_ONLY
+     same_page = true;
+ #else
+@@ -752,6 +756,7 @@ void macl_exit_cc(MaclCtx *c, int xcc, uint64_t taken, uint64_t not_taken)
+     int j;
+     MaclRegState st0;
+ 
++    macl_trace_exit_cc(c, &xcc, &taken, &not_taken);
+     macl_dispatch_btype_reset(c);     /* mov to memory: EFLAGS survive */
+     need_taken = macl_precise_flags || macl_flags_live_at(c, taken);
+     need_not = macl_precise_flags || macl_flags_live_at(c, not_taken);
+-- 
+2.56.1
+

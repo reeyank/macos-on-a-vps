@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:35:23 +0000
+Subject: [PATCH 205/225] macl/int: (x << l) >> r with r >= l as rorx + one
+ shift
+
+sbfx/ubfx (and the shifted-operand paths using sh2) did mov + shl + sar/shr
+when Rd != Rn, or mov rcx/shlx/mov rcx/shrx with live flags.  A flag-neutral
+rorx by W - l moves the field into place without a copy; the bits rotated in
+are shifted out by r.  sbfx x 3 -> 2 host insns (8.4M executions in the Linux
+guest workload); bitfield family 2.75 -> 1.96 weighted host insns.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index 797099f..c738ee1 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -225,7 +225,10 @@ static void sh2(MaclCtx *c, int w, int hd, int hs, int l, int r, bool arith)
+         x_mov_rr(c, w, hd, hs);
+         return;
+     }
+-    if (!fl_busy(c)) {
++    if (l && r >= l) {
++        /* rotate left by l (flag-neutral, no copy): the l bits rotated in are shifted out by r */
++        x_rorx_imm(c, w, hd, hs, (w ? 64 : 32) - l);
++        if (!fl_busy(c)) {
+         macl_flags_clobber(c);
+         if (hd != hs) {
+             x_mov_rr(c, w, hd, hs);
+-- 
+2.56.1
+

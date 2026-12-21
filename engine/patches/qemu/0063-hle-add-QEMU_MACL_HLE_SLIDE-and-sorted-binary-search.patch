@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:26:10 +0000
+Subject: [PATCH 063/225] hle: add QEMU_MACL_HLE_SLIDE and sorted binary-search
+ lookup
+
+The optional hex slide is added to every parsed table address, so a table of
+dyld shared cache preferred addresses works with per-boot ASLR. Entries are
+sorted after parsing and looked up once per TB translation.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-hle.c | 43 +++++++++++++++++++++++++++++++----
+ 1 file changed, 38 insertions(+), 5 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-hle.c b/target/arm/tcg/macl/a64-hle.c
+index 6c8396b..68317f3 100644
+--- a/target/arm/tcg/macl/a64-hle.c
++++ b/target/arm/tcg/macl/a64-hle.c
+@@ -64,6 +64,14 @@ typedef struct HleEnt {
+ static HleEnt *hle_tab;
+ static int hle_n;
+ static bool hle_parsed;
++static uint64_t hle_slide;
++
++static int hle_cmp(const void *a, const void *b)
++{
++    const HleEnt *x = a, *y = b;
++
++    return x->addr < y->addr ? -1 : x->addr > y->addr ? 1 : 0;
++}
+ 
+ static void hle_parse(void)
+ {
+@@ -76,6 +84,12 @@ static void hle_parse(void)
+     if (!path || !*path) {
+         return;
+     }
++    {
++        const char *sl = getenv("QEMU_MACL_HLE_SLIDE");
++        if (sl && *sl) {
++            hle_slide = strtoull(sl, NULL, 16);
++        }
++    }
+     f = fopen(path, "r");
+     if (!f) {
+         fprintf(stderr, "MACL HLE: cannot open %s\n", path);
+@@ -122,24 +136,43 @@ static void hle_parse(void)
+             cap = cap ? cap * 2 : 64;
+             hle_tab = g_renew(HleEnt, hle_tab, cap);
+         }
+-        hle_tab[hle_n].addr = addr;
++        hle_tab[hle_n].addr = addr + hle_slide;
+         hle_tab[hle_n].impl = &hle_impls[i];
+         hle_n++;
+     }
+     fclose(f);
++    if (hle_n > 1) {
++        qsort(hle_tab, hle_n, sizeof(*hle_tab), hle_cmp);
++    }
+     if (hle_n) {
+-        fprintf(stderr, "MACL HLE: %d routine addresses from %s\n", hle_n, path);
++        if (hle_slide) {
++            fprintf(stderr, "MACL HLE: %d routine addresses from %s (slide 0x%" PRIx64 ")\n",
++                    hle_n, path, hle_slide);
++        } else {
++            fprintf(stderr, "MACL HLE: %d routine addresses from %s\n", hle_n, path);
++        }
+     }
+ }
+ 
+ static const HleImpl *hle_lookup(uint64_t addr)
+ {
++    int lo, hi;
++
+     if (!hle_parsed) {
+         hle_parse();
+     }
+-    for (int i = 0; i < hle_n; i++) {
+-        if (hle_tab[i].addr == addr) {
+-            return hle_tab[i].impl;
++    lo = 0;
++    hi = hle_n - 1;
++    while (lo <= hi) {
++        int mid = lo + ((hi - lo) >> 1);
++
++        if (hle_tab[mid].addr == addr) {
++            return hle_tab[mid].impl;
++        }
++        if (hle_tab[mid].addr < addr) {
++            lo = mid + 1;
++        } else {
++            hi = mid - 1;
+         }
+     }
+     return NULL;
+-- 
+2.56.1
+

@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:40:15 +0000
+Subject: [PATCH 087/225] core: cut translation-time NZCV liveness cost
+
+Backward liveness walked dc->base.max_insns (up to 512, page-capped)
+for every block, although most blocks end after a few instructions.
+Pre-scan the block for the first instruction that certainly ends it
+(b/bl, b.cond, cb/tb, CB<cc>, br/blr/ret, exception generators, ERET,
+UDF); overestimating is safe.  Memoise macl_flags_effect in a 4096-entry
+direct-mapped atomic table and skip the visited-list scan in the exit
+DFS for forward pcs.
+
+tblet (60k tiny TBs): MACL translate 320 ms -> ~72 ms (TCG 148 ms);
+tblet2 (8k larger funcs): 143 ms -> ~56 ms.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-core.c | 82 +++++++++++++++++++++++++++++----
+ 1 file changed, 73 insertions(+), 9 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-core.c b/target/arm/tcg/macl/macl-core.c
+index 9f6f5a7..e5258e3 100644
+--- a/target/arm/tcg/macl/macl-core.c
++++ b/target/arm/tcg/macl/macl-core.c
+@@ -416,7 +416,17 @@ void macl_sync_local(MaclCtx *c)
+ 
+ /* -------------------------------------------------------- flag liveness */
+ 
+-int macl_flags_effect(uint32_t insn)
++/*
++ * NZCV effect of an instruction word: pure function of the encoding, called for every guest
++ * instruction of every translation (straight-line liveness and the per-exit DFS).  Memoise it
++ * in a direct-mapped table of single 64-bit words {valid+effect byte, insn}; atomic accesses
++ * make concurrent translations race benignly since equal words have equal results.
++ */
++#define FE_CACHE_BITS 12
++#define FE_CACHE_SIZE (1 << FE_CACHE_BITS)
++static uint64_t macl_fe_cache[FE_CACHE_SIZE] __attribute__((aligned(64)));
++
++static int macl_flags_effect_slow(uint32_t insn)
+ {
+     uint32_t op0 = extract32(insn, 25, 4);
+ 
+@@ -483,6 +493,22 @@ int macl_flags_effect(uint32_t insn)
+     return MFE_READ;                                /* unallocated / SVE / SME: conservative */
+ }
+ 
++int macl_flags_effect(uint32_t insn)
++{
++    uint32_t h = insn * 0x9e3779b1u;
++    int idx = h >> (32 - FE_CACHE_BITS);
++    uint64_t word = __atomic_load_n(&macl_fe_cache[idx], __ATOMIC_RELAXED);
++    int r;
++
++    if ((word & 0x80u) && (uint32_t)(word >> 32) == insn) {
++        return (int)(word & 0xf);
++    }
++    r = macl_flags_effect_slow(insn);
++    __atomic_store_n(&macl_fe_cache[idx],
++                     ((uint64_t)insn << 32) | 0x80u | (uint32_t)r, __ATOMIC_RELAXED);
++    return r;
++}
++
+ /*
+  * Is guest NZCV live at pc, i.e. does some path read it before overwriting it?  A bounded
+  * depth-first walk over the instructions of this page: a straight run until a reader (live) or
+@@ -494,7 +520,8 @@ int macl_flags_effect(uint32_t insn)
+ #define FL_DFS_MAX 64
+ #define FL_DFS_BUDGET 64
+ 
+-static bool flags_live_dfs(MaclCtx *c, uint64_t pc, uint64_t *visited, int *nv, int *budget)
++static bool flags_live_dfs(MaclCtx *c, uint64_t pc, uint64_t *visited, int *nv, int *budget,
++                           uint64_t *maxpc)
+ {
+     for (;;) {
+         uint32_t insn;
+@@ -504,10 +531,14 @@ static bool flags_live_dfs(MaclCtx *c, uint64_t pc, uint64_t *visited, int *nv,
+             --*budget < 0 || *nv >= FL_DFS_MAX) {
+             return true;
+         }
+-        for (int i = 0; i < *nv; i++) {
+-            if (visited[i] == pc) {
+-                return false;                               /* already explored: no new path */
++        if (pc <= *maxpc) {                                 /* straight-line pcs are always new */
++            for (int i = 0; i < *nv; i++) {
++                if (visited[i] == pc) {
++                    return false;                           /* already explored: no new path */
++                }
+             }
++        } else {
++            *maxpc = pc;
+         }
+         visited[(*nv)++] = pc;
+         insn = ldl_le_p(c->code + (pc - c->pc_first));
+@@ -527,14 +558,14 @@ static bool flags_live_dfs(MaclCtx *c, uint64_t pc, uint64_t *visited, int *nv,
+             continue;
+         }
+         if ((insn & 0x7e000000) == 0x34000000) {            /* cbz / cbnz */
+-            if (flags_live_dfs(c, pc + sextract32(insn, 5, 19) * 4, visited, nv, budget)) {
++            if (flags_live_dfs(c, pc + sextract32(insn, 5, 19) * 4, visited, nv, budget, maxpc)) {
+                 return true;
+             }
+             pc += 4;
+             continue;
+         }
+         if ((insn & 0x7e000000) == 0x36000000) {            /* tbz / tbnz */
+-            if (flags_live_dfs(c, pc + sextract32(insn, 5, 14) * 4, visited, nv, budget)) {
++            if (flags_live_dfs(c, pc + sextract32(insn, 5, 14) * 4, visited, nv, budget, maxpc)) {
+                 return true;
+             }
+             pc += 4;
+@@ -547,9 +578,10 @@ static bool flags_live_dfs(MaclCtx *c, uint64_t pc, uint64_t *visited, int *nv,
+ bool macl_flags_live_at(MaclCtx *c, uint64_t pc)
+ {
+     uint64_t visited[FL_DFS_MAX];
++    uint64_t maxpc = 0;
+     int nv = 0, budget = FL_DFS_BUDGET;
+ 
+-    return flags_live_dfs(c, pc, visited, &nv, &budget);
++    return flags_live_dfs(c, pc, visited, &nv, &budget, &maxpc);
+ }
+ 
+ static bool flags_live_at(MaclCtx *c, uint64_t pc)
+@@ -603,6 +635,30 @@ static int flags_live_segment(MaclCtx *c, bool *live_after, int from, int n_max)
+ 
+ /* --------------------------------------------------------------- driver */
+ 
++/*
++ * Instructions that certainly end a MACL block (control transfer, exception generator, ERET,
++ * UDF).  The backward NZCV liveness scan needs the real block length: max_insns is up to 512
++ * instructions (capped to the page), but a block usually ends after a handful.  Overestimating
++ * the length is safe (extra values are never emitted); stopping early is not, so system
++ * instructions that only sometimes end a block are not listed.
++ */
++static bool insn_ends_block(uint32_t insn)
++{
++    if ((insn >> 16) == 0) {                                /* UDF / unallocated */
++        return true;
++    }
++    if ((insn & 0x7c000000) == 0x14000000 ||                /* b / bl */
++        (insn & 0xff000000) == 0x54000000 ||                /* b.cond / bc.cond */
++        (insn & 0x7e000000) == 0x34000000 ||                /* cbz / cbnz */
++        (insn & 0x7e000000) == 0x36000000 ||                /* tbz / tbnz */
++        (insn & 0x7e000000) == 0x74000000 ||                /* CB<cc> */
++        (insn & 0xfe1ff000) == 0xd61f0000 ||                /* br / blr / ret / braa.. */
++        (insn & 0xff000000) == 0xd4000000) {                /* SVC/HVC/SMC/BRK/HLT */
++        return true;
++    }
++    return insn == 0xd69f03e0 || (insn & 0xfffffbff) == 0xd69f0bff;   /* ERET / ERETAA / ERETAB */
++}
++
+ static bool tr_insn(MaclCtx *c)
+ {
+     uint32_t op0 = extract32(c->insn, 25, 4);
+@@ -684,7 +740,15 @@ int macl_translate(CPUState *cpu, TranslationBlock *tb, vaddr pc, void *host_pc,
+         return MACL_DECLINE;
+     }
+ 
+-    n_max = dc->base.max_insns;
++    /* Pre-scan the block length: stop at the first instruction that certainly ends it. */
++    n_max = 0;
++    while (n_max < dc->base.max_insns) {
++        uint32_t w = ldl_le_p(host_pc + n_max * 4);
++        n_max++;
++        if (insn_ends_block(w)) {
++            break;
++        }
++    }
+     c->pc_first = pc;
+     c->code = host_pc;
+     c->buf = c->p = (uint8_t *)tcg_ctx->code_gen_ptr;
+-- 
+2.56.1
+

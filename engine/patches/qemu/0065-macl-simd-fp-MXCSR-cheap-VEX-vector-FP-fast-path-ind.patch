@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:38:01 +0000
+Subject: [PATCH 065/225] macl simd-fp: MXCSR-cheap VEX vector FP fast path +
+ indexed FMLA/FMUL (2.8x faster than the gvec helper)
+
+Replace the previous VEX fast path, which compared the whole MXCSR word against 0x1f80 after
+clearing (so its flag test always failed and it took the slow helper every time) and assumed
+the host MXCSR flags were clean.
+
+Guard on the FPCR bits that change results or trap (FIZ, AH, EBF, FZ16, RMode, FZ, DN, AHP,
+trap enables).  Per op: store 0x1f80 in the red zone and ldmxcsr it (round to nearest, all
+exceptions masked, no flush; QEMU never changes the host rounding control, so no save/restore),
+run the VEX op, read its flags with stmxcsr, reject any NaN lane or exception flag other than
+inexact to TCG's gvec helper, otherwise store the result, clear the tail and OR
+float_flag_inexact into fp_status.float_exception_flags.  Dirty GPRs spill before the branch and
+caller-saved cached regs reload after the merge, so both paths leave env current.  Also wire
+indexed FMLA/FMLS (vbroadcastss/vmovddup of the selected element) and indexed FMUL.
+
+Measured on a f32 FMLA chain loop (2M ops, 8/32/64 fmla per iteration): TCG 11.0-12.5 ns/insn,
+MACL 3.4-4.1 ns/insn.  Differential: simd-fp user 1000 + system 300 each of 4k/16k/smp2,
+0 mismatches.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd-fp.c | 129 ++++++++++++++++++++----------
+ 1 file changed, 85 insertions(+), 44 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd-fp.c b/target/arm/tcg/macl/a64-simd-fp.c
+index 1f59ca6..10e6691 100644
+--- a/target/arm/tcg/macl/a64-simd-fp.c
++++ b/target/arm/tcg/macl/a64-simd-fp.c
+@@ -67,6 +67,8 @@ typedef void MFn;
+ 
+ static bool do_fp3_vector_fast(DisasContext *s, arg_qrrr_e *a, int kind,
+                                MFn * const fnormal[3], MFn * const fah[3]);
++static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn, int rm,
++                          MFn *slow, ARMFPStatusFlavour fpst, int nvec, int bc, int data);
+ 
+ /* ------------------------------------------------------------ encoders */
+ 
+@@ -118,14 +120,13 @@ static int vec_full_reg_size(DisasContext *s)
+ #define PTR_NONE (-1)
+ #define PTR_ENV  (-2)
+ 
+-static void emit_gvec(MaclCtx *c, MFn *fn, int nv, const int *v, int32_t ptr_ofs,
+-                      int oprsz, int data)
++static void emit_gvec_call(MaclCtx *c, MFn *fn, int nv, const int *v, int32_t ptr_ofs,
++                           int oprsz, int data)
+ {
+     static const int args[] = { HR_RDI, HR_RSI, HR_RDX, HR_RCX, HR_R8, HR_R9 };
+     uint32_t desc = simd_desc(oprsz, c->dc.vl, data);
+     int a = 0;
+ 
+-    macl_slow_begin(c);
+     for (int i = 0; i < nv; i++) {
+         x_lea(c, 1, args[a++], HR_ENV, MOFF_V(v[i]));
+     }
+@@ -136,6 +137,13 @@ static void emit_gvec(MaclCtx *c, MFn *fn, int nv, const int *v, int32_t ptr_ofs
+     }
+     x_mov_ri(c, args[a], desc);
+     x_call_abs(c, fn);
++}
++
++static void emit_gvec(MaclCtx *c, MFn *fn, int nv, const int *v, int32_t ptr_ofs,
++                      int oprsz, int data)
++{
++    macl_slow_begin(c);
++    emit_gvec_call(c, fn, nv, v, ptr_ofs, oprsz, data);
+     macl_slow_end(c, -1);
+ }
+ 
+@@ -1397,11 +1405,40 @@ static bool do_fp3_vector_idx(DisasContext *s, arg_qrrx_e *a, MFn * const fns[3]
+     return true;
+ }
+ 
++/* indexed multiply: vd = vn * vm[idx] */
++static bool do_fp3_vector_idx_fast(DisasContext *s, arg_qrrx_e *a, MFn * const fns[3])
++{
++    MemOp esz = a->esz;
++    int check = fp_access_check_vector_hsd(s, a->q, esz);
++
++    if (check <= 0) {
++        return check == 0;
++    }
++    if (esz == MO_32 || esz == MO_64) {
++        emit_vfp_fast(mc(s), 2, esz, a->q, a->rd, a->rn, a->rm, fns[esz - 1], FPST_A64, 3,
++                      a->idx + 1, a->idx);
++    } else {
++        gen_gvec_op3_fpst(s, a->q, a->rd, a->rn, a->rm, FPST_A64_F16, a->idx, fns[esz - 1]);
++    }
++    return true;
++}
++
+ FN3(f_vector_idx_fmul, gvec_fmul_idx_h, gvec_fmul_idx_s, gvec_fmul_idx_d)
+-TRANS(FMUL_vi, do_fp3_vector_idx, a, f_vector_idx_fmul)
++TRANS(FMUL_vi, do_fp3_vector_idx_fast, a, f_vector_idx_fmul)
+ FN3(f_vector_idx_fmulx, gvec_fmulx_idx_h, gvec_fmulx_idx_s, gvec_fmulx_idx_d)
+ TRANS(FMULX_vi, do_fp3_vector_idx, a, f_vector_idx_fmulx)
+ 
++/* indexed multiply-accumulate: vd = vd +- vn * vm[idx] (gvec_fmla_idx_s takes va = rd) */
++static bool emit_fmla_idx_fast(DisasContext *s, arg_qrrx_e *a, int kind, MFn *fn)
++{
++    if (a->esz == MO_32 || a->esz == MO_64) {
++        emit_vfp_fast(mc(s), kind, a->esz, a->q, a->rd, a->rn, a->rm, fn, FPST_A64, 4,
++                      a->idx + 1, a->idx);
++        return true;
++    }
++    return false;
++}
++
+ static bool do_fmla_vector_idx(DisasContext *s, arg_qrrx_e *a, bool neg)
+ {
+     static MFn * const fns[3][3] = {
+@@ -1415,8 +1452,10 @@ static bool do_fmla_vector_idx(DisasContext *s, arg_qrrx_e *a, bool neg)
+     if (check <= 0) {
+         return check == 0;
+     }
+-    gen_gvec_op4_fpst(s, a->q, a->rd, a->rn, a->rm, a->rd, esz == MO_16 ? FPST_A64_F16 : FPST_A64,
+-                      a->idx, fns[neg ? 1 + s->fpcr_ah : 0][esz - 1]);
++    if (!emit_fmla_idx_fast(s, a, neg ? 5 : 4, fns[neg ? 1 + s->fpcr_ah : 0][esz - 1])) {
++        gen_gvec_op4_fpst(s, a->q, a->rd, a->rn, a->rm, a->rd, FPST_A64_F16, a->idx,
++                          fns[neg ? 1 + s->fpcr_ah : 0][0]);
++    }
+     return true;
+ }
+ 
+@@ -1716,7 +1755,7 @@ static void x_mxcsr(MaclCtx *c, int op, int base, int32_t disp)
+ 
+ /*
+  * VEX packed arithmetic: dst = a op b, 3-operand form.  kind: 0 add, 1 sub, 2 mul, 3 div,
+- * 4 fma (dst = a*b + dst), 5 fms (dst = dst - a*b, fused).
++ * 4 fma (dst = a*b + dst = vfmadd231), 5 fmls (dst = dst - a*b = vfnmadd231).
+  */
+ static void x_vfp_arith(MaclCtx *c, int kind, int dbl, int dst, int a, int b)
+ {
+@@ -1725,7 +1764,7 @@ static void x_vfp_arith(MaclCtx *c, int kind, int dbl, int dst, int a, int b)
+     if (kind < 4) {
+         x_vex_rr(c, dbl, 1, dbl, 0, sop[kind], dst, a, b);
+     } else {
+-        x_vex_rr(c, 1, 2, dbl, 0, kind == 4 ? 0xb8 : 0xbe, dst, a, b);
++        x_vex_rr(c, 1, 2, dbl, 0, kind == 4 ? 0xb8 : 0xbc, dst, a, b);
+     }
+ }
+ 
+@@ -1736,25 +1775,31 @@ static void x_vfp_arith(MaclCtx *c, int kind, int dbl, int dst, int a, int b)
+  * broadcasting (indexed element forms, helper gvec_*_idx / gvec_fmla_idx*).
+  */
+ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn, int rm,
+-                          MFn *slow, ARMFPStatusFlavour fpst, int nvec, int bc)
++                          MFn *slow, ARMFPStatusFlavour fpst, int nvec, int bc, int data)
+ {
+     const int dbl = esz == MO_64;
+     const int32_t fpst_ofs = MOFF_FPST(fpst);
+     const int oprsz = q ? 16 : 8;
+-    int j_slow1, j_slow2a, j_slow2b, j_done;
++    int j_slow, j_bad, j_slow2, j_done;
+     int sv[4];
+ 
++    /* Guard on the FPCR bits that change results or trap: FIZ, AH, EBF, FZ16, RMode, FZ, DN,
++     * AHP, and the exception trap enables.  Anything else takes the softfloat helper. */
+     macl_flags_clobber(c);
+-    x_ld(c, 1, HR_RAX, HR_ENV, fpst_ofs);
+-    x_shift_ri(c, XS_SHR, 1, HR_RAX, 16);
+-    x_mov_ri(c, HR_RCX, sf_fpctl_expected());
+-    x_alu_rr(c, XA_CMP, 1, HR_RAX, HR_RCX);
+-    j_slow1 = x_jcc(c, XC_NE);
++    macl_slow_begin(c);   /* spill dirty GPRs before the branch: both paths leave env current */
++    x_ld(c, 0, HR_RAX, HR_ENV, (int32_t)offsetof(CPUARMState, vfp.fpcr));
++    x_test_ri(c, 0, HR_RAX, (int32_t)0x07c8bf03);
++    j_slow = x_jcc(c, XC_NE);
++    x_ld(c, 0, HR_RAX, HR_ENV, (int32_t)offsetof(CPUARMState, vfp.fpcr) + 4);
++    x_test_rr(c, 0, HR_RAX, HR_RAX);
++    j_bad = x_jcc(c, XC_NE);                        /* patched to the slow block below */
+ 
+-    x_alu_ri(c, XA_SUB, 1, HR_RSP, 16);
+-    x_mxcsr(c, 3, HR_RSP, 0);                      /* stmxcsr [rsp] */
+-    x_st_i(c, 0, HR_RSP, 8, 0x1f80);               /* nearest, all exceptions masked */
+-    x_mxcsr(c, 2, HR_RSP, 8);                      /* ldmxcsr [rsp+8] */
++    /* Switch the host MXCSR to round-to-nearest, all exceptions masked, no flush, so the
++     * flags read below belong to this operation alone.  QEMU never changes the host
++     * rounding/precision control, so the control word needs no save/restore: flags are
++     * cleared before each op and are all that can differ afterwards. */
++    x_st_i(c, 0, HR_RSP, -12, 0x1f80);
++    x_mxcsr(c, 2, HR_RSP, -12);                     /* ldmxcsr [rsp-12] */
+ 
+     if (q) {
+         x_vmovdqu_ld(c, 0, HR_ENV, MOFF_V(rn));
+@@ -1779,7 +1824,7 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+         if (bc) {
+             int32_t off = MOFF_V(rm) + ((bc - 1) << esz);
+             if (dbl) {
+-                x_vex_rm(c, 3, 1, 0, 0, 0x12, 1, 0, HR_ENV, off);   /* vmovddup xmm1, [mem] */
++                x_vex_rm(c, 3, 1, 0, 0, 0x12, 1, 0, HR_ENV, off);
+             } else {
+                 x_vex_rm(c, 1, 2, 0, 0, 0x18, 1, 0, HR_ENV, off);
+             }
+@@ -1788,42 +1833,38 @@ static void emit_vfp_fast(MaclCtx *c, int kind, int esz, bool q, int rd, int rn,
+         }
+     }
+     x_vfp_arith(c, kind, dbl, 2, 0, 1);
+-    x_mxcsr(c, 3, HR_RSP, 8);                      /* stmxcsr [rsp+8] */
++    x_mxcsr(c, 3, HR_RSP, -12);                     /* stmxcsr [rsp-12] */
+ 
+-    /* any NaN lane in the result? */
+-    x_vex_rr(c, 1, 1, dbl, 0, 0xc2, 3, 2, 2);
++    /* any NaN lane in the result, or any exception flag other than inexact? */
++    x_vex_rr(c, dbl, 1, 0, 0, 0xc2, 3, 2, 2);
+     x_e8(c, 3);                                     /* vcmpunordps/pd xmm3, xmm2, xmm2 */
+-    x_vex_rr(c, 0, 1, dbl, 0, 0x50, HR_RAX, 0, 3);  /* vmovmskps/pd eax, xmm3 */
+-    x_test_rr(c, 0, HR_RAX, HR_RAX);
+-    j_slow2a = x_jcc(c, XC_NE);
+-
+-    /* any exception other than inexact? */
+-    x_ld(c, 0, HR_RAX, HR_RSP, 8);
+-    x_mov_rr(c, 0, HR_RCX, HR_RAX);
+-    x_alu_ri(c, XA_AND, 0, HR_RCX, ~0x20);
+-    j_slow2b = x_jcc(c, XC_NE);
++    x_vex_rr(c, dbl, 1, 0, 0, 0x50, HR_RAX, 0, 3);  /* vmovmskps/pd eax, xmm3 */
++    x_shift_ri(c, XS_SHL, 0, HR_RAX, 8);            /* NaN lane bits out of the flag field */
++    x_ld(c, 0, HR_RCX, HR_RSP, -12);
++    x_alu_ri(c, XA_AND, 0, HR_RCX, 0x3f);           /* MXCSR exception flags (IE..PE) */
++    x_alu_rr(c, XA_OR, 0, HR_RCX, HR_RAX);
++    x_mov_rr(c, 0, HR_RAX, HR_RCX);
++    x_alu_ri(c, XA_AND, 0, HR_RAX, (int32_t)~0x20);
++    j_slow2 = x_jcc(c, XC_NE);
+ 
+     x_vmovdqu_st(c, 2, HR_ENV, MOFF_V(rd));
+     vec_clear_from(c, rd, 16);
+-    x_mxcsr(c, 2, HR_RSP, 0);                      /* restore MXCSR */
+-    x_alu_ri(c, XA_ADD, 1, HR_RSP, 16);
+-    x_alu_ri(c, XA_AND, 0, HR_RAX, 0x20);
+-    x_shift_ri(c, XS_SHR, 0, HR_RAX, 1);           /* eax = float_flag_inexact or 0 */
+-    x_alu_mr(c, XA_OR, 0, HR_ENV, fpst_ofs, HR_RAX);
++    x_alu_ri(c, XA_AND, 0, HR_RCX, 0x20);
++    x_shift_ri(c, XS_SHR, 0, HR_RCX, 1);            /* float_flag_inexact (0x10) or 0 */
++    x_alu_mr(c, XA_OR, 0, HR_ENV, fpst_ofs, HR_RCX);
+     j_done = x_jmp(c);
+ 
+-    x_patch_here(c, j_slow2a);
+-    x_patch_here(c, j_slow2b);
+-    x_mxcsr(c, 2, HR_RSP, 0);
+-    x_alu_ri(c, XA_ADD, 1, HR_RSP, 16);
+-    x_patch_here(c, j_slow1);
++    x_patch_here(c, j_slow2);
++    x_patch_here(c, j_bad);
+     if (nvec == 4) {
+         sv[0] = rd; sv[1] = rn; sv[2] = rm; sv[3] = rd;
+     } else {
+         sv[0] = rd; sv[1] = rn; sv[2] = rm;
+     }
+-    emit_gvec(c, slow, nvec, sv, fpst_ofs, oprsz, 0);
++    x_patch_here(c, j_slow);
++    emit_gvec_call(c, slow, nvec, sv, fpst_ofs, oprsz, data);
+     x_patch_here(c, j_done);
++    macl_slow_end(c, -1);
+ }
+ 
+ static bool do_fp3_vector_fast(DisasContext *s, arg_qrrr_e *a, int kind,
+@@ -1837,7 +1878,7 @@ static bool do_fp3_vector_fast(DisasContext *s, arg_qrrr_e *a, int kind,
+         return check == 0;
+     }
+     if (esz == MO_32 || esz == MO_64) {
+-        emit_vfp_fast(mc(s), kind, esz, a->q, a->rd, a->rn, a->rm, t[esz - 1], FPST_A64, 3, 0);
++        emit_vfp_fast(mc(s), kind, esz, a->q, a->rd, a->rn, a->rm, t[esz - 1], FPST_A64, 3, 0, 0);
+     } else {
+         gen_gvec_op3_fpst(s, a->q, a->rd, a->rn, a->rm, FPST_A64_F16, 0, t[esz - 1]);
+     }
+-- 
+2.56.1
+

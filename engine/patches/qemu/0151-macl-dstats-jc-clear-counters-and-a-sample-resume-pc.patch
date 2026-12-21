@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:29:32 +0000
+Subject: [PATCH 151/225] macl dstats: jc-clear counters and a sample resume pc
+ per null-exit histogram bucket
+
+DSTATS-only diagnostics for the jc hit-rate work:
+- jc clears: tb_jmp_cache_clear_one / clear_range call counts, regions
+  visited, entries emptied (Linux guest exec+pipe+psys: 1558 one, 167041
+  range, 4.04M entries).
+- null-exit histogram: sample resume pc per bucket, to locate the
+  remaining frequent exits (e.g. the 4.9M HVC #0 on macOS).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ accel/tcg/cpu-exec.c     | 15 ++++++++++++---
+ accel/tcg/tb-jmp-cache.h | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 44 insertions(+), 3 deletions(-)
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 317af4c..08e754d 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -245,6 +245,8 @@ static MaclDStats macl_dstats[64];
+ static int macl_dstats_on = -1;
+ uint64_t macl_ds_kind[4];           /* dispatch_miss calls by kind (macl-dispatch.c) */
+ bool macl_ds_kind_on;
++bool macl_jcstat_on;
++uint64_t macl_jcstat[4];
+ 
+ static void macl_ds_insn_print(void);
+ static uint64_t macl_ds_irqbit[32];
+@@ -278,6 +280,9 @@ static void macl_dstats_print(void)
+     fprintf(stderr, "MACL dstats: dispatch-miss by kind    %12" PRIu64 " %12" PRIu64 " %12" PRIu64
+             " %12" PRIu64 " (direct,br/blr,ret,other)\n",
+             macl_ds_kind[0], macl_ds_kind[1], macl_ds_kind[2], macl_ds_kind[3]);
++    fprintf(stderr, "MACL dstats: jc clears: one %" PRIu64 " range %" PRIu64 " regions %" PRIu64
++            " entries %" PRIu64 "\n",
++            macl_jcstat[0], macl_jcstat[1], macl_jcstat[2], macl_jcstat[3]);
+     macl_ds_insn_print();
+     for (int b = 0; b < 32; b++) {
+         if (macl_ds_irqbit[b]) {
+@@ -289,7 +294,7 @@ static void macl_dstats_print(void)
+ 
+ /* insn word before the pc a NULL exit resumes at: what ended the block (stats only) */
+ #define DS_INSN_N 4096
+-static struct { uint32_t insn; uint64_t n; } macl_ds_insn[DS_INSN_N];
++static struct { uint32_t insn; uint64_t n; vaddr pc; } macl_ds_insn[DS_INSN_N];
+ 
+ static void macl_ds_insn_count(CPUState *cpu, vaddr pc)
+ {
+@@ -299,6 +304,9 @@ static void macl_ds_insn_count(CPUState *cpu, vaddr pc)
+         for (unsigned h = (w * 2654435761u) % DS_INSN_N, k = 0; k < 64; k++, h = (h + 1) % DS_INSN_N) {
+             if (macl_ds_insn[h].n == 0 || macl_ds_insn[h].insn == w) {
+                 macl_ds_insn[h].insn = w;
++                if (macl_ds_insn[h].n == 0) {
++                    macl_ds_insn[h].pc = pc;      /* one sample, for locating the exit */
++                }
+                 qatomic_inc(&macl_ds_insn[h].n);
+                 break;
+             }
+@@ -316,8 +324,8 @@ static void macl_ds_insn_print(void)
+ {
+     qsort(macl_ds_insn, DS_INSN_N, sizeof(macl_ds_insn[0]), macl_ds_insn_cmp);
+     for (int i = 0; i < 24 && macl_ds_insn[i].n; i++) {
+-        fprintf(stderr, "MACL dstats: null-exit after insn %08x  %" PRIu64 "\n",
+-                macl_ds_insn[i].insn, macl_ds_insn[i].n);
++        fprintf(stderr, "MACL dstats: null-exit after insn %08x  %12" PRIu64 "  resume pc %016" PRIx64 "\n",
++                macl_ds_insn[i].insn, macl_ds_insn[i].n, (uint64_t)macl_ds_insn[i].pc);
+     }
+ }
+ 
+@@ -329,6 +337,7 @@ static inline bool macl_ds_on(void)
+         if (macl_dstats_on) {
+             atexit(macl_dstats_print);
+             macl_ds_kind_on = true;
++            macl_jcstat_on = true;
+         }
+     }
+     return macl_dstats_on;
+diff --git a/accel/tcg/tb-jmp-cache.h b/accel/tcg/tb-jmp-cache.h
+index c745174..579f3ff 100644
+--- a/accel/tcg/tb-jmp-cache.h
++++ b/accel/tcg/tb-jmp-cache.h
+@@ -129,11 +129,27 @@ static inline void tb_jmp_cache_set(CPUJumpCache *jc, uint32_t h, vaddr pc,
+             for (uint32_t i0 = (uint32_t)(_k * 64 + ctz64(_w)) << (jc)->region_shift,  \
+                  n = 1u << (jc)->region_shift, _once = 1; _once; _once = 0)
+ 
++/*
++ * DSTATS-only clear statistics (cpu-exec.c, QEMU_MACL_DSTATS=1): clear_one and clear_range
++ * calls, regions visited, entries emptied.
++ */
++extern bool macl_jcstat_on;
++extern uint64_t macl_jcstat[4];
++
+ static inline void tb_jmp_cache_clear_one(CPUJumpCache *jc)
+ {
++    if (unlikely(macl_jcstat_on)) {
++        macl_jcstat[0]++;
++    }
+     TB_JMP_CACHE_FOREACH_DIRTY(jc, true, i0, n) {
++        if (unlikely(macl_jcstat_on)) {
++            macl_jcstat[2]++;
++        }
+         for (uint32_t i = i0; i < i0 + n && i < jc->size; i++) {
+             qatomic_set(&jc->array[i].tb, NULL);
++            if (unlikely(macl_jcstat_on)) {
++                macl_jcstat[3]++;
++            }
+         }
+     }
+ }
+@@ -143,18 +159,34 @@ static inline void tb_jmp_cache_clear_range(CPUJumpCache *jc, uint32_t i0, uint3
+ {
+     uint32_t step = 1u << jc->region_shift;
+ 
++    if (unlikely(macl_jcstat_on)) {
++        macl_jcstat[1]++;
++    }
+     for (uint32_t i = i0; i < i0 + n; ) {
+         uint32_t r = i >> jc->region_shift, end = MIN((r + 1) * step, i0 + n);
+ 
+         if (qatomic_read(&jc->dirty[r / 64]) & (1ull << (r % 64))) {
++            if (unlikely(macl_jcstat_on)) {
++                macl_jcstat[2]++;
++            }
+             for (; i < end; i++) {
+                 qatomic_set(&jc->array[i].tb, NULL);
++                if (unlikely(macl_jcstat_on)) {
++                    macl_jcstat[3]++;
++                }
+             }
+         }
+         i = end;
+     }
+ }
+ 
++/*
++ * DSTATS-only clear statistics: calls of each clear, regions visited, entries emptied.
++ * Set by cpu-exec.c when QEMU_MACL_DSTATS=1; counters live there.
++ */
++extern bool macl_jcstat_on;
++extern uint64_t macl_jcstat[4];     /* clear_one, clear_range, regions, entries */
++
+ /* Clear @jc, and its kernel cache if that is @jc's own. */
+ static inline void tb_jmp_cache_clear(CPUJumpCache *jc)
+ {
+-- 
+2.56.1
+

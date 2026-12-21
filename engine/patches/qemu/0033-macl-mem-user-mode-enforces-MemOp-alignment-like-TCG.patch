@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:29:04 +0000
+Subject: [PATCH 033/225] macl-mem: user mode enforces MemOp alignment like TCG
+ (SIGBUS BUS_ADRALN with the guest address)
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 34 ++++++++++++++++++++++++++++------
+ 1 file changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index 427fb19..f253d6c 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -22,6 +22,7 @@
+ #include "accel/tcg/cpu-ldst.h"
+ #ifdef CONFIG_USER_ONLY
+ #include "user/guest-base.h"
++#include "user/cpu_loop.h"
+ #else
+ #include "accel/tcg/probe.h"
+ #include "accel/tcg/cpu-loop.h"
+@@ -730,13 +731,34 @@ static void user_spill(MaclCtx *c)
+     c->st.dirty = 0;
+ }
+ 
+-/* TBI as TCG (flags already left EFLAGS), then RCX = guest_base */
+-static void user_addr(MaclCtx *c)
++static void macl_user_unaligned(CPUARMState *env, uint64_t addr, uint32_t type, uintptr_t ra)
+ {
++    cpu_loop_exit_sigbus(env_cpu(env), addr, type, ra);
++}
++
++/* TBI as TCG (flags already left EFLAGS), the alignment the MemOp demands, then RCX = guest_base */
++static void user_addr_a(MaclCtx *c, MemOp mop, int type)
++{
++    unsigned a = memop_tlb_alignment_bits(mop, false);
++
+     user_spill(c);
+     clean_tbi(c);
++    if (a) {
++        int j;
++        x_test_ri(c, 0, HR_RAX, (1u << a) - 1);
++        j = x_jcc(c, XC_E);
++        x_mov_rr(c, 1, HR_RSI, HR_RAX);
++        x_mov_rr(c, 1, HR_RDI, HR_ENV);
++        x_mov_ri(c, HR_RDX, type);
++        x_opc(c, 0x8d, 1, HR_RCX, 0, 0);           /* lea rcx, [rip]: retaddr inside this insn */
++        x_e8(c, 0x0d);
++        x_e32(c, 0);
++        x_call_abs(c, macl_user_unaligned);
++        x_patch_here(c, j);
++    }
+     x_mov_ri(c, HR_RCX, guest_base);
+ }
++#define user_addr(c) user_addr_a(c, mop, MMU_DATA_LOAD)
+ 
+ #define HOSTMEM HR_RCX, HR_RAX, 0
+ 
+@@ -786,7 +808,7 @@ void macl_mem_st(MaclCtx *c, int src, MemOp mop, int memidx)
+ {
+     g_assert(src != HR_RCX && src != HR_RAX);
+     macl_flags_clobber(c);
+-    user_addr(c);
++    user_addr_a(c, mop, MMU_DATA_STORE);
+     u_store(c, src, mop & MO_SIZE, 0);
+ }
+ 
+@@ -837,7 +859,7 @@ void macl_mem_stp(MaclCtx *c, int s1, int s2, MemOp mop, int memidx)
+ 
+     g_assert(s1 != HR_RCX && s1 != HR_RAX && s2 != HR_RCX && s2 != HR_RAX);
+     macl_flags_clobber(c);
+-    user_addr(c);
++    user_addr_a(c, mop, MMU_DATA_STORE);
+     u_store(c, s1, size - 1, 0);
+     u_store(c, s2, size - 1, 4 << (size - MO_64));
+ }
+@@ -868,7 +890,7 @@ void macl_mem_stv(MaclCtx *c, int xmm, MemOp mop, int memidx)
+     int size = mop & MO_SIZE;
+ 
+     macl_flags_clobber(c);
+-    user_addr(c);
++    user_addr_a(c, mop, MMU_DATA_STORE);
+     if (size < MO_32) {
+         x_vex_rr(c, 1, 1, 0, 0, 0x7e, xmm, 0, HR_RDX);
+         u_store(c, HR_RDX, size, 0);
+@@ -887,7 +909,7 @@ void macl_mem_stv(MaclCtx *c, int xmm, MemOp mop, int memidx)
+ void macl_mem_host(MaclCtx *c, MemOp mop, int memidx)
+ {
+     macl_flags_clobber(c);
+-    user_addr(c);
++    user_addr_a(c, mop, MMU_DATA_STORE);
+     x_leax(c, 1, HR_RAX, HR_RAX, HR_RCX, 0, 0);
+ }
+ 
+-- 
+2.56.1
+

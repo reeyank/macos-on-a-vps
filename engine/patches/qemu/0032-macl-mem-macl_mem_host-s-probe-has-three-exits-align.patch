@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:26:37 +0000
+Subject: [PATCH 032/225] macl-mem: macl_mem_host's probe has three exits
+ (alignment, write, read); the third was never patched
+
+With an alignment mask the write-permission miss fell through to the read
+compare, so an LSE atomic on a read-only page succeeded instead of faulting.
+Found by a system-mode ldadd-on-RO-page test.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/macl-mem.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/macl-mem.c b/target/arm/tcg/macl/macl-mem.c
+index e7ba588..427fb19 100644
+--- a/target/arm/tcg/macl/macl-mem.c
++++ b/target/arm/tcg/macl/macl-mem.c
+@@ -170,7 +170,7 @@ typedef struct MemStub {
+     MaclRegState st;
+     int16_t idx;
+     int8_t njcc;
+-    int jcc_off[2];
++    int jcc_off[3];
+     int ra_off;
+ } MemStub;
+ 
+@@ -419,6 +419,7 @@ static void emit_probe(MaclCtx *c, MemStub *t, int n, bool is_write, bool rmw, u
+     } else {
+         t->jcc_off[t->njcc++] = x_jcc(c, XC_NE);
+     }
++    g_assert(t->njcc <= ARRAY_SIZE(t->jcc_off));
+     x_ld(c, 1, HR_RCX, HR_RCX, offsetof(CPUTLBEntry, addend));
+ }
+ 
+-- 
+2.56.1
+

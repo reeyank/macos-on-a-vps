@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:42:07 +0000
+Subject: [PATCH 055/225] macl simd: widening three-different ops
+ (mull/mlal/mlsl, addl/subl/abdl/abal, sqdmull/sqdmlal/sqdmlsl), add/sub-wide,
+ high-narrow adds, pmull
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-simd.c | 205 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 204 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-simd.c b/target/arm/tcg/macl/a64-simd.c
+index 327eb63..7a24518 100644
+--- a/target/arm/tcg/macl/a64-simd.c
++++ b/target/arm/tcg/macl/a64-simd.c
+@@ -2376,6 +2376,206 @@ static bool simd_shift_imm(MaclCtx *c, int id)
+     return false;
+ }
+ 
++
++/* ------------------------------------------------------------ widening (three different) */
++
++enum {
++    W3O_MULL, W3O_MLAL, W3O_MLSL, W3O_ADDL, W3O_SUBL, W3O_ABDL, W3O_ABAL,
++    W3O_SQDMULL, W3O_SQDMLAL, W3O_SQDMLSL,
++};
++
++/* data: op(4) | esz<<4 | signed<<6 | top<<7 */
++static void macl_h_widen3(void *vd, const void *vn, const void *vm, CPUARMState *env, uint32_t desc)
++{
++    int data = simd_data(desc);
++    int op = data & 15, esz = (data >> 4) & 3;
++    int is_signed = (data >> 6) & 1, top = (data >> 7) & 1;
++    int eb = 1 << esz, rb = 2 << esz;
++    int half = 8 >> esz, top_half = top ? half : 0;
++    uint8_t out[16];
++    bool qc = false;
++
++    memset(out, 0, sizeof(out));
++    for (int i = 0; i < half; i++) {
++        int src = top_half + i;
++        uint64_t un = 0, um = 0, acc = 0, r = 0;
++        int64_t sn, sm;
++        memcpy(&un, (const uint8_t *)vn + src * eb, eb);
++        memcpy(&um, (const uint8_t *)vm + src * eb, eb);
++        if (is_signed) {
++            if (eb == 1) { sn = (int8_t)un; sm = (int8_t)um; }
++            else if (eb == 2) { sn = (int16_t)un; sm = (int16_t)um; }
++            else { sn = (int32_t)un; sm = (int32_t)um; }
++        } else {
++            sn = (int64_t)un; sm = (int64_t)um;
++        }
++        if (op == W3O_MLAL || op == W3O_MLSL || op == W3O_ABAL ||
++            op == W3O_SQDMLAL || op == W3O_SQDMLSL) {
++            memcpy(&acc, (const uint8_t *)vd + i * rb, rb);
++        }
++        switch (op) {
++        case W3O_MULL: r = is_signed ? (uint64_t)(sn * sm) : un * um; break;
++        case W3O_MLAL: r = acc + (is_signed ? (uint64_t)(sn * sm) : un * um); break;
++        case W3O_MLSL: r = acc - (is_signed ? (uint64_t)(sn * sm) : un * um); break;
++        case W3O_ADDL: r = is_signed ? (uint64_t)(sn + sm) : un + um; break;
++        case W3O_SUBL: r = is_signed ? (uint64_t)(sn - sm) : un - um; break;
++        case W3O_ABDL: r = is_signed ? (uint64_t)(sn >= sm ? sn - sm : sm - sn)
++                                      : (un >= um ? un - um : um - un); break;
++        case W3O_ABAL: r = acc + (is_signed ? (uint64_t)(sn >= sm ? sn - sm : sm - sn)
++                                            : (un >= um ? un - um : um - un)); break;
++        default: {
++            __int128 p2 = (__int128)sn * sm * 2;
++            int64_t lo = rb == 8 ? INT64_MIN : INT32_MIN;
++            int64_t hi = rb == 8 ? INT64_MAX : INT32_MAX;
++            int64_t t;
++            if (p2 > hi) { t = hi; qc = true; }
++            else if (p2 < lo) { t = lo; qc = true; }
++            else { t = (int64_t)p2; }
++            if (op == W3O_SQDMULL) {
++                r = (uint64_t)t;
++            } else {
++                int64_t accs = rb == 8 ? (int64_t)acc : (int64_t)(int32_t)(uint32_t)acc;
++                __int128 sum = op == W3O_SQDMLAL ? (__int128)accs + t : (__int128)accs - t;
++                if (sum > hi) { r = (uint64_t)hi; qc = true; }
++                else if (sum < lo) { r = (uint64_t)lo; qc = true; }
++                else { r = (uint64_t)(int64_t)sum; }
++            }
++            break;
++        }
++        }
++        memcpy(out + i * rb, &r, rb);
++    }
++    if (qc) {
++        env->vfp.qc[0] = 1;
++    }
++    memcpy(vd, out, 16);
++    memset((uint8_t *)vd + 16, 0, simd_maxsz(desc) - 16);
++}
++
++/* data: sub | signed<<1 | esz<<2 | top<<4 */
++static void macl_h_addsubw(void *vd, const void *vn, const void *vm, uint32_t desc)
++{
++    int data = simd_data(desc);
++    int esz = (data >> 2) & 3, is_signed = (data >> 1) & 1, sub = data & 1, top = (data >> 4) & 1;
++    int eb = 1 << esz, rb = 2 << esz;
++    int half = 8 >> esz, top_half = top ? half : 0;
++    uint8_t out[16];
++
++    memset(out, 0, sizeof(out));
++    for (int i = 0; i < half; i++) {
++        uint64_t un = 0, um = 0, r;
++        int src = top_half + i;
++        memcpy(&un, (const uint8_t *)vn + i * rb, rb);
++        memcpy(&um, (const uint8_t *)vm + src * eb, eb);
++        if (is_signed) {
++            uint64_t sm = eb == 1 ? (uint64_t)(int64_t)(int8_t)um :
++                          eb == 2 ? (uint64_t)(int64_t)(int16_t)um :
++                                    (uint64_t)(int64_t)(int32_t)um;
++            r = sub ? un - sm : un + sm;
++        } else {
++            r = sub ? un - um : un + um;
++        }
++        memcpy(out + i * rb, &r, rb);
++    }
++    memcpy(vd, out, 16);
++    memset((uint8_t *)vd + 16, 0, simd_maxsz(desc) - 16);
++}
++
++/* data: sub | round<<1 | esz<<2 | top<<4 */
++static void macl_h_addsubhn(void *vd, const void *vn, const void *vm, uint32_t desc)
++{
++    int data = simd_data(desc);
++    int esz = (data >> 2) & 3, round = (data >> 1) & 1, sub = data & 1, top = (data >> 4) & 1;
++    int ebits = 8 << esz, nb = 1 << esz, wb = 2 << esz;
++    int half = 8 >> esz;
++    uint8_t out[8];
++    uint64_t word = 0;
++
++    memset(out, 0, sizeof(out));
++    for (int i = 0; i < half; i++) {
++        uint64_t un = 0, um = 0, v;
++        memcpy(&un, (const uint8_t *)vn + i * wb, wb);
++        memcpy(&um, (const uint8_t *)vm + i * wb, wb);
++        v = sub ? un - um : un + um;
++        if (round) {
++            v += (uint64_t)1 << (ebits - 1);
++        }
++        v >>= ebits;
++        if (nb == 1) out[i] = (uint8_t)v;
++        else if (nb == 2) { uint16_t t = (uint16_t)v; memcpy(out + i * 2, &t, 2); }
++        else { uint32_t t = (uint32_t)v; memcpy(out + i * 4, &t, 4); }
++    }
++    memcpy(&word, out, 8);
++    if (top) {
++        memcpy((uint8_t *)vd + 8, &word, 8);
++        memset((uint8_t *)vd + 16, 0, simd_maxsz(desc) - 16);
++    } else {
++        memcpy(vd, &word, 8);
++        memset((uint8_t *)vd + 8, 0, simd_maxsz(desc) - 8);
++    }
++}
++
++static bool simd_widen(MaclCtx *c, int id)
++{
++    int rd = f_rd(c), rn = f_rn(c), rm = f_rm(c), q = f_q(c), esz;
++
++    if (id >= SID_SMULL_v && id <= SID_UABDL_v) {
++        static const int ops[14][2] = {
++            { W3O_MULL, 1 }, { W3O_MULL, 0 }, { W3O_MLAL, 1 }, { W3O_MLAL, 0 },
++            { W3O_MLSL, 1 }, { W3O_MLSL, 0 }, { W3O_ADDL, 1 }, { W3O_ADDL, 0 },
++            { W3O_SUBL, 1 }, { W3O_SUBL, 0 }, { W3O_ABAL, 1 }, { W3O_ABAL, 0 },
++            { W3O_ABDL, 1 }, { W3O_ABDL, 0 },
++        };
++        esz = f_esz(c);
++        if (esz >= 3) {
++            return false;
++        }
++        int k = id - SID_SMULL_v;
++        gv3p_env(c, (void *)macl_h_widen3, rd, rn, rm, true,
++                 ops[k][0] | (esz << 4) | (ops[k][1] << 6) | (q << 7), 0);
++        return true;
++    }
++    if (id >= SID_SQDMULL_v_h && id <= SID_SQDMLSL_v_s) {
++        int k = id - SID_SQDMULL_v_h;
++        esz = 1 + (k & 1);
++        gv3p_env(c, (void *)macl_h_widen3, rd, rn, rm, true,
++                 (W3O_SQDMULL + (k >> 1)) | (esz << 4) | (1 << 6) | (q << 7), 0);
++        return true;
++    }
++    if (id >= SID_SADDW && id <= SID_USUBW) {
++        esz = f_esz(c);
++        if (esz >= 3) {
++            return false;
++        }
++        int sub = (id == SID_SSUBW || id == SID_USUBW);
++        int is_signed = (id == SID_SADDW || id == SID_SSUBW);
++        my3(c, (void *)macl_h_addsubw, rd, rn, rm, true, sub | (is_signed << 1) | (esz << 2) | (q << 4));
++        return true;
++    }
++    if (id >= SID_ADDHN && id <= SID_RSUBHN) {
++        esz = f_esz(c);
++        if (esz >= 3) {
++            return false;
++        }
++        int sub = (id == SID_SUBHN || id == SID_RSUBHN);
++        int round = (id == SID_RADDHN || id == SID_RSUBHN);
++        my3(c, (void *)macl_h_addsubhn, rd, rn, rm, true, sub | (round << 1) | (esz << 2) | (q << 4));
++        return true;
++    }
++    if (id == SID_PMULL_p8) {
++        gv3(c, (void *)HELPER(neon_pmull_h), rd, rn, rm, true, q);
++        return true;
++    }
++    if (id == SID_PMULL_p64) {
++        if (!dc_isar_feature(aa64_pmull, &c->dc)) {
++            return false;
++        }
++        gv3(c, (void *)HELPER(gvec_pmull_q), rd, rn, rm, true, q);
++        return true;
++    }
++    return false;
++}
++
+ /* ------------------------------------------------------------ driver */
+ 
+ static bool simd_tr(MaclCtx *c, int id)
+@@ -2395,7 +2595,10 @@ static bool simd_tr(MaclCtx *c, int id)
+     if (id >= SID_UZP1 && id <= SID_ZIP2) {
+         return simd_permute(c, id);
+     }
+-    if (id >= SID_ADDP_v && id <= SID_PMULL_p64) {
++    if (id >= SID_SMULL_v && id <= SID_PMULL_p64) {
++        return simd_widen(c, id);
++    }
++    if (id >= SID_ADDP_v && id <= SID_USMMLA) {
+         return simd_3same_v(c, id);
+     }
+     if (id == SID_Vimm) {
+-- 
+2.56.1
+

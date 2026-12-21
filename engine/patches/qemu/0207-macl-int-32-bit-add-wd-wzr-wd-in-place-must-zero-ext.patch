@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:25:06 +0000
+Subject: [PATCH 207/225] macl int: 32-bit 'add wd, wzr, wd' in place must
+ zero-extend
+
+ef6d705088's Rn=XZR in-place ADD (shifted register) fast path skips the move
+when the destination host register already holds Rm. For sf=0 that leaves
+bits 63:32 of Xd as they were; AArch64 writes Wd zero-extended. Always emit
+the 32-bit move for sf=0 (found by int difftest seed 3, case 4529:
+'add w4, wzr, w4'; repro-int-4529).
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index 6322d64..739f03b 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -438,7 +438,7 @@ static bool tr_addsub_reg(MaclCtx *c)
+             if (!S) {
+                 macl_flags_clobber(c);
+                 hd = macl_wx(c, rd);
+-                if (hd != hn) {
++                if (hd != hn || !sf) {          /* 32-bit: zero the upper half even in place */
+                     x_mov_rr(c, sf, hd, hn);
+                 }
+                 return true;
+-- 
+2.56.1
+

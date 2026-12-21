@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:50:33 +0000
+Subject: [PATCH 170/225] macl/int: vector rbit/rev16, direct widening mul,
+ flag-neutral bitwise and abs
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-int.c | 184 ++++++++++++++++++++++++++++------
+ 1 file changed, 153 insertions(+), 31 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-int.c b/target/arm/tcg/macl/a64-int.c
+index dff3041..ad652ec 100644
+--- a/target/arm/tcg/macl/a64-int.c
++++ b/target/arm/tcg/macl/a64-int.c
+@@ -56,6 +56,18 @@ static void x_not(MaclCtx *c, int w, int r)
+ {
+     x_grp3(c, 2, w, r);
+ }
++/* flag-neutral 128-bit byte permutation helpers (host baseline x86-64-v3 has AVX/SSSE3) */
++static void x_vmovq_x_r(MaclCtx *c, int x, int r) { x_vex_rr(c, 1, 1, 1, 0, 0x6e, x, 0, r); }   /* vmovq xmm, r64 */
++static void x_vmovq_r_x(MaclCtx *c, int r, int x) { x_vex_rr(c, 1, 1, 1, 0, 0x7e, x, 0, r); }   /* vmovq r64, xmm */
++static void x_vpinsrq1(MaclCtx *c, int x, int r) { x_vex_rr_imm8(c, 1, 3, 1, 0, 0x22, x, x, r, 1); }
++static void x_vpshufb(MaclCtx *c, int d, int table, int ctl) { x_vex_rr(c, 1, 2, 0, 0, 0x00, d, table, ctl); }
++static void x_vpand(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xdb, d, a, b); }
++static void x_vpor(MaclCtx *c, int d, int a, int b) { x_vex_rr(c, 1, 1, 0, 0, 0xeb, d, a, b); }
++static void x_vpsrlw_imm(MaclCtx *c, int x, int imm) { x_rr(c, 0x71 | X_0F | X_66, 0, 2, x); x_e8(c, imm); }
++static void x_vpsllw_imm(MaclCtx *c, int x, int imm) { x_rr(c, 0x71 | X_0F | X_66, 0, 6, x); x_e8(c, imm); }
++static void x_vmovd_x_r(MaclCtx *c, int x, int r) { x_vex_rr(c, 1, 1, 0, 0, 0x6e, x, 0, r); }   /* vmovd xmm, r32 */
++static void x_vmovd_r_x(MaclCtx *c, int r, int x) { x_vex_rr(c, 1, 1, 0, 0, 0x7e, x, 0, r); }   /* vmovd r32, xmm */
++
+ 
+ /* d = (d << imm) | (s >> (W - imm)) (shld imm); clobbers EFLAGS */
+ static void x_shld_imm(MaclCtx *c, int w, int d, int s, int imm)
+@@ -435,6 +447,29 @@ static bool tr_addsub_ext(MaclCtx *c)
+  * rd = hn op (N ? ~op2 : op2), op2 = hm or imm (hm < 0; then imm fits the x86 immediate for w).
+  * opc: 0 and, 1 orr, 2 eor, 3 ands.  rd: guest (31 = SP for the immediate forms), -1 discard.
+  */
++/* flag-neutral register bitwise op through 128-bit VEX (handles and/orr/eor/bic) */
++static void logic_xmm(MaclCtx *c, int sf, int opc, bool N, int hd, int hn, int hm)
++{
++    if (sf) {
++        x_vmovq_x_r(c, 0, hn);
++        x_vmovq_x_r(c, 1, hm);
++    } else {
++        x_vmovd_x_r(c, 0, hn);
++        x_vmovd_x_r(c, 1, hm);
++    }
++    if (N) {
++        x_vex_rr(c, 1, 1, 0, 0, 0xdf, 0, 1, 0);     /* vpandn xmm0, xmm1(hm), xmm0(hn) */
++    } else {
++        x_vex_rr(c, 1, 1, 0, 0, opc == 0 ? 0xdb : opc == 1 ? 0xeb : 0xef,
++                 0, 0, 1);                         /* vpand/vpor/vpxor xmm0, xmm0, xmm1 */
++    }
++    if (sf) {
++        x_vmovq_r_x(c, hd, 0);
++    } else {
++        x_vmovd_r_x(c, hd, 0);
++    }
++}
++
+ static void logic(MaclCtx *c, int sf, int opc, bool N, int rd, int hn, int hm, int32_t imm)
+ {
+     static const int xa[] = { XA_AND, XA_OR, XA_XOR, XA_AND };
+@@ -531,6 +566,14 @@ static bool tr_logic_reg(MaclCtx *c)
+         }
+         return true;
+     }
++    if (opc != 3 && fl_busy(c) && (!N || opc == 0)) {
++        /* flag-neutral VEX path keeps the live lazy flags intact without LAHF/SAHF */
++        hm = op2_shifted(c, sf, rm, type, amount, HR_RCX);
++        hn = src_zr(c, rn, HR_RDX);
++        hd = macl_wx(c, rd);
++        logic_xmm(c, sf, opc, N, hd, hn, hm);
++        return true;
++    }
+     if (opc == 3) {
+         fl_drop(c);
+     } else {
+@@ -1345,18 +1388,6 @@ static bool tr_dp2(MaclCtx *c)
+     return false;
+ }
+ 
+-/* x = ((x >> s) & m) | ((x & m) << s), m in RDX; x in RAX; clobbers RCX */
+-static void swap_bits(MaclCtx *c, int w, uint64_t m, int s)
+-{
+-    x_mov_ri(c, HR_RDX, w ? m : (uint32_t)m);
+-    x_mov_rr(c, w, HR_RCX, HR_RAX);
+-    x_shift_ri(c, XS_SHR, w, HR_RCX, s);
+-    x_alu_rr(c, XA_AND, w, HR_RCX, HR_RDX);
+-    x_alu_rr(c, XA_AND, w, HR_RAX, HR_RDX);
+-    x_shift_ri(c, XS_SHL, w, HR_RAX, s);
+-    x_alu_rr(c, XA_OR, w, HR_RAX, HR_RCX);
+-}
+-
+ static bool tr_dp1(MaclCtx *c)
+ {
+     uint32_t insn = c->insn;
+@@ -1376,14 +1407,24 @@ static bool tr_dp1(MaclCtx *c)
+     }
+     hn = src_zr(c, rn, HR_RDX);
+     switch (opcode) {
+-    case 0:                                      /* rbit */
+-        macl_flags_clobber(c);
+-        x_mov_rr(c, sf, HR_RAX, hn);
+-        x_bswap(c, sf, HR_RAX);
+-        swap_bits(c, sf, 0x0f0f0f0f0f0f0f0full, 4);
+-        swap_bits(c, sf, 0x3333333333333333ull, 2);
+-        swap_bits(c, sf, 0x5555555555555555ull, 1);
+-        x_mov_rr(c, sf, macl_wx(c, rd), HR_RAX);
++    case 0:                                      /* rbit: pshufb nibble-table bit reversal + bswap */
++        hd = macl_wx(c, rd);
++        x_vmovq_x_r(c, 0, hn);
++        x_mov_ri(c, HR_RAX, 0x0f0f0f0f0f0f0f0full);
++        x_vmovq_x_r(c, 3, HR_RAX);
++        x_mov_ri(c, HR_RAX, 0x0e060a020c040800ull);
++        x_vmovq_x_r(c, 1, HR_RAX);
++        x_mov_ri(c, HR_RAX, 0x0f070b030d050901ull);
++        x_vpinsrq1(c, 1, HR_RAX);
++        x_vpand(c, 2, 0, 3);                    /* low nibbles */
++        x_vpsrlw_imm(c, 0, 4);
++        x_vpand(c, 0, 0, 3);                    /* high nibbles */
++        x_vpshufb(c, 2, 1, 2);                  /* rev4(low) */
++        x_vpshufb(c, 0, 1, 0);                  /* rev4(high) */
++        x_vpsllw_imm(c, 2, 4);
++        x_vpor(c, 0, 2, 0);                     /* bit-reversed bytes */
++        x_vmovq_r_x(c, hd, 0);
++        x_bswap(c, sf, hd);                     /* byte order */
+         return true;
+     case 1:                                      /* rev16 */
+         if (!sf) {
+@@ -1393,10 +1434,12 @@ static bool tr_dp1(MaclCtx *c)
+             x_rorx_imm(c, 0, hd, hd, 16);
+             return true;
+         }
+-        macl_flags_clobber(c);
+-        x_mov_rr(c, 1, HR_RAX, hn);
+-        swap_bits(c, 1, 0x00ff00ff00ff00ffull, 8);
+-        x_mov_rr(c, 1, macl_wx(c, rd), HR_RAX);
++        hd = macl_wx(c, rd);
++        x_vmovq_x_r(c, 0, hn);
++        x_mov_ri(c, HR_RAX, 0x0607040502030001ull);
++        x_vmovq_x_r(c, 1, HR_RAX);
++        x_vpshufb(c, 0, 0, 1);
++        x_vmovq_r_x(c, hd, 0);
+         return true;
+     case 2:                                      /* rev32 (sf=1) / rev (sf=0) */
+     case 3:                                      /* rev64 */
+@@ -1408,6 +1451,32 @@ static bool tr_dp1(MaclCtx *c)
+         }
+         return true;
+     }
++    if (opcode == 8) {                           /* abs */
++        hd = macl_wx(c, rd);
++        if (!sf) {
++            /* vpabsd on the low dword: 3 insns, flag-neutral, INT_MIN stays INT_MIN */
++            x_vmovd_x_r(c, 0, hn);
++            x_vex_rr(c, 1, 2, 0, 0, 0x1e, 0, 0, 0);
++            x_vmovd_r_x(c, hd, 0);
++            return true;
++        }
++        if (!fl_busy(c)) {
++            macl_flags_clobber(c);
++            x_mov_rr(c, 1, HR_RCX, hn);
++            x_grp3(c, 3, 1, HR_RCX);
++            x_cmov(c, XC_S, 1, HR_RCX, hn);
++            x_mov_rr(c, 1, hd, HR_RCX);
++            return true;
++        }
++        /* flags live: XMM path (x + mask) ^ mask with mask = (0 > x), no EFLAGS touch */
++        x_vmovq_x_r(c, 0, hn);
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, 2, 2, 2);          /* vpxor xmm2,xmm2,xmm2 */
++        x_vex_rr(c, 1, 2, 0, 0, 0x37, 1, 2, 0);          /* vpcmpgtq xmm1,xmm2,xmm0 */
++        x_vex_rr(c, 1, 1, 0, 0, 0xd4, 0, 0, 1);          /* vpaddq xmm0,xmm0,xmm1 */
++        x_vex_rr(c, 1, 1, 0, 0, 0xef, 0, 0, 1);          /* vpxor xmm0,xmm0,xmm1 */
++        x_vmovq_r_x(c, hd, 0);
++        return true;
++    }
+     hd = macl_wx(c, rd);
+     held = fl_hold(c);
+     switch (opcode) {
+@@ -1427,12 +1496,6 @@ static bool tr_dp1(MaclCtx *c)
+     case 7:                                      /* cnt */
+         x_popcnt(c, sf, hd, hn);
+         break;
+-    default:                                     /* abs */
+-        x_mov_rr(c, sf, HR_RCX, hn);
+-        x_grp3(c, 3, sf, HR_RCX);
+-        x_cmov(c, XC_S, sf, HR_RCX, hn);
+-        x_mov_rr(c, sf, hd, HR_RCX);
+-        break;
+     }
+     fl_release(c, held);
+     return true;
+@@ -1504,7 +1567,66 @@ static bool tr_dp3(MaclCtx *c)
+     hn = macl_rx(c, rn);
+     hm = macl_rx(c, rm);
+     if (widen) {
+-        if (op31 == 1) {
++        bool sgn = op31 == 1;
++        if (!fl_busy(c)) {
++            macl_flags_clobber(c);
++            hd = macl_wx(c, rd);
++            if (ha < 0) {
++                /* pure 32x32->64 product; widen directly into hd without RAX/RDX staging */
++                if (hn == hm) {
++                    if (sgn) {
++                        x_movsx32(c, hd, hn);
++                    } else {
++                        x_mov_rr(c, 0, hd, hn);
++                    }
++                    x_imul_rr(c, 1, hd, hd);
++                } else if (sgn) {
++                    if (hd == hn) {
++                        x_movsx32(c, HR_RAX, hm);
++                        x_movsx32(c, hd, hd);
++                    } else if (hd == hm) {
++                        x_movsx32(c, HR_RAX, hn);
++                        x_movsx32(c, hd, hd);
++                    } else {
++                        x_movsx32(c, hd, hn);
++                        x_movsx32(c, HR_RAX, hm);
++                    }
++                    x_imul_rr(c, 1, hd, HR_RAX);
++                } else {
++                    if (hd == hn) {
++                        x_mov_rr(c, 0, HR_RAX, hm);
++                        x_mov_rr(c, 0, hd, hd);
++                    } else if (hd == hm) {
++                        x_mov_rr(c, 0, HR_RAX, hn);
++                        x_mov_rr(c, 0, hd, hd);
++                    } else {
++                        x_mov_rr(c, 0, hd, hn);
++                        x_mov_rr(c, 0, HR_RAX, hm);
++                    }
++                    x_imul_rr(c, 1, hd, HR_RAX);
++                }
++                if (o0) {
++                    x_grp3(c, 3, 1, hd);
++                }
++                return true;
++            }
++            if (sgn) {
++                x_movsx32(c, HR_RAX, hn);
++                x_movsx32(c, HR_RDX, hm);
++            } else {
++                x_mov_rr(c, 0, HR_RAX, hn);
++                x_mov_rr(c, 0, HR_RDX, hm);
++            }
++            x_imul_rr(c, 1, HR_RAX, HR_RDX);
++            if (!o0) {
++                x_leax(c, 1, hd, ha, HR_RAX, 0, 0);
++            } else {
++                x_grp3(c, 3, 1, HR_RAX);
++                x_leax(c, 1, hd, ha, HR_RAX, 0, 0);
++            }
++            return true;
++        }
++        if (sgn) {
+             x_movsx32(c, HR_RAX, hn);
+             x_movsx32(c, HR_RDX, hm);
+         } else {
+-- 
+2.56.1
+

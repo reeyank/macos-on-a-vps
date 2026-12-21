@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: reeyank <62609793+reeyank@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 19:28:15 +0000
+Subject: [PATCH 082/225] macl fp: use named x_test_mem / x_btr_imm encoders
+ (tier2 recorder prep)
+
+Drop the local x_test_mi and x_btr raw encoders in favour of lead's
+named helpers. x_btc (0F BA /7) has no named helper yet; requested from
+tier2.
+
+Co-authored-by: capy-ai[bot] <230910855+capy-ai[bot]@users.noreply.github.com>
+---
+ target/arm/tcg/macl/a64-fp.c | 25 ++++++++++---------------
+ 1 file changed, 10 insertions(+), 15 deletions(-)
+
+diff --git a/target/arm/tcg/macl/a64-fp.c b/target/arm/tcg/macl/a64-fp.c
+index 8ed8779..58afc62 100644
+--- a/target/arm/tcg/macl/a64-fp.c
++++ b/target/arm/tcg/macl/a64-fp.c
+@@ -29,8 +29,6 @@ static void x_vst(MaclCtx *c, int xmm, int base, int32_t disp)
+ { x_vex_rm(c, 2, 1, 0, 0, 0x7f, xmm, 0, base, disp); }
+ static void x_vzero(MaclCtx *c, int xmm)
+ { x_vex_rr(c, 1, 1, 0, 0, 0xef, xmm, xmm, xmm); }
+-static void x_btr(MaclCtx *c, int w, int r, int bit)
+-{ x_opc(c, 0xba | X_0F, w, 6, 0, r); x_e8(c, 0xc0 | (6 << 3) | (r & 7)); x_e8(c, bit); }
+ static void x_vmovap(MaclCtx *c, int d, int s)
+ { x_vex_rr(c, 0, 1, 0, 0, 0x28, d, 0, s); }
+ /* vmovdqu ymm, [mem] and vpxor ymm, ymm, ymm */
+@@ -44,9 +42,6 @@ static void x_vmovld(MaclCtx *c, int sz, int xmm, int base, int32_t disp)
+ /* vmovq/d [mem], xmm */
+ static void x_vmovst_xr(MaclCtx *c, int w, int xmm, int base, int32_t disp)
+ { x_vex_rm(c, 1, 1, w, 0, 0x7e, xmm, 0, base, disp); }
+-/* test dword [base+disp], imm32 */
+-static void x_test_mi(MaclCtx *c, int base, int32_t disp, int32_t imm)
+-{ x_rm(c, 0xf7, 0, 0, base, disp); x_e32(c, imm); }
+ /* vmovq/vmovd xmm, r  and  r, xmm */
+ static void x_vmovq_xr(MaclCtx *c, int w, int xmm, int r)
+ { x_vex_rr(c, 1, 1, w, 0, 0x6e, xmm, 0, r); }
+@@ -58,7 +53,7 @@ static void x_vfma231(MaclCtx *c, int sz, int opc, int d, int vvvv, int rm)
+ /* scalar SSE op: dest = op(vvvv, rm); opc 58=add 5c=sub 59=mul 51=sqrt 5f=max 5d=min */
+ static void x_vsd(MaclCtx *c, int sz, int opc, int d, int vvvv, int rm)
+ { x_vex_rr(c, sz == FS_D ? 3 : 2, 1, sz == FS_D, 0, opc, d, vvvv, rm); }
+-/* btc reg, imm8: flip one bit */
++/* btc reg, imm8: flip one bit (no named x_btc_imm helper yet; requested from tier2) */
+ static void x_btc(MaclCtx *c, int w, int r, int bit)
+ { x_opc(c, 0xba | X_0F, w, 0, 0, r); x_e8(c, 0xc0 | (7 << 3) | (r & 7)); x_e8(c, bit); }
+ 
+@@ -276,7 +271,7 @@ static void fp_abs_rax(MaclCtx *c, int sz)
+         return;
+     }
+     x_mov_rr(c, w, HR_RDX, HR_RAX);
+-    x_btr(c, w, HR_RAX, w ? 63 : sz == FS_S ? 31 : 15);
++    x_btr_imm(c, w, HR_RAX, w ? 63 : sz == FS_S ? 31 : 15);
+     x_mov_ri(c, HR_RCX, f_inf(sz));
+     x_alu_rr(c, XA_CMP, w, HR_RAX, HR_RCX);
+     int j = x_jcc(c, XC_A);
+@@ -297,7 +292,7 @@ static void fp_neg_rax(MaclCtx *c, int sz)
+         return;
+     }
+     x_mov_rr(c, w, HR_RDX, HR_RAX);            /* rdx = s */
+-    x_btr(c, w, HR_RAX, w ? 63 : sz == FS_S ? 31 : 15);
++    x_btr_imm(c, w, HR_RAX, w ? 63 : sz == FS_S ? 31 : 15);
+     x_mov_ri(c, HR_RCX, f_inf(sz));
+     x_alu_rr(c, XA_CMP, w, HR_RAX, HR_RCX);
+     int j = x_jcc(c, XC_A);
+@@ -463,7 +458,7 @@ static bool fp_bin_fast(MaclCtx *c, int sz, int fop, bool neg, int rn, int rm, i
+         return false;
+     }
+     macl_slow_begin(c);
+-    x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     /* both operands' exponent fields in [elo, ehi]: (da | db) has no bits above log2(span) */
+     x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
+@@ -552,7 +547,7 @@ static bool fp_minmax_fast(MaclCtx *c, int sz, int which, int rn, int rm, int rd
+         return false;
+     }
+     macl_slow_begin(c);
+-    x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
+     x_ld(c, w, HR_RDX, HR_ENV, MOFF_V(rm));
+@@ -650,7 +645,7 @@ static bool fp_fma_fast(MaclCtx *c, int sz, int b21, int b15, int rn, int rm, in
+         return false;
+     }
+     macl_slow_begin(c);
+-    x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     /* exponent guards for N, M and A (A's raw bits stay in RAX for the optional sign flip) */
+     x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
+@@ -983,7 +978,7 @@ static bool tr_fp1(MaclCtx *c)
+             int j[6], nj = 0, j_done;
+             fl = fs_fl(sz);
+             macl_slow_begin(c);
+-            x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++            x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+             j[nj++] = x_jcc(c, XC_NE);
+             /* input: any normal (zero/subnormal/Inf/NaN rejected; negative -> NaN result) */
+             j[nj++] = emit_exp_check_mem(c, sz, MOFF_V(rn), 1, w ? 0x7fe : 0xfe);
+@@ -1137,7 +1132,7 @@ static bool fp_cvtf_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sgn)
+         return false;
+     }
+     macl_slow_begin(c);
+-    x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     if (sf) {
+         x_ld(c, 1, HR_RAX, HR_ENV, MOFF_X(rn));
+@@ -1192,7 +1187,7 @@ static bool fp_fcvt_size_fast(MaclCtx *c, bool to_double, int rn, int rd)
+         return false;
+     }
+     macl_slow_begin(c);
+-    x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     if (to_double) {
+         j[nj++] = emit_exp_check_mem(c, FS_S, MOFF_V(rn), 1, 0xfe);
+@@ -1371,7 +1366,7 @@ static bool fp_fcvt_int_fast(MaclCtx *c, int sf, int sz, int rn, int rd, bool sg
+     if (rd != 31) {
+         hd = macl_wx(c, rd);
+     }
+-    x_test_mi(c, HR_ENV, MOFF_FPCR, 0x01c00001);
++    x_test_mem(c, 0, HR_ENV, MOFF_FPCR, 0x01c00001);
+     j[nj++] = x_jcc(c, XC_NE);
+     x_ld(c, w, HR_RAX, HR_ENV, MOFF_V(rn));
+     if (!sgn) {
+-- 
+2.56.1
+
