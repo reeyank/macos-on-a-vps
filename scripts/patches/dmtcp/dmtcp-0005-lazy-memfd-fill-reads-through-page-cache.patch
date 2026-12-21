@@ -1,0 +1,19 @@
+diff --git a/src/plugin/file/fileconnlist.cpp b/src/plugin/file/fileconnlist.cpp
+index eddc0ab0..b84c1889 100644
+--- a/src/plugin/file/fileconnlist.cpp
++++ b/src/plugin/file/fileconnlist.cpp
+@@ -587,9 +587,12 @@ static ssize_t
+ lazyRead(const LazySeg &s, char *buf, size_t len, off_t off)
+ {
+   size_t got = 0;
++  // resume: read through the page cache (readahead makes the sequential fill disk-speed; one
++  // O_DIRECT stream was latency-bound at ~130 MB/s on a virtio disk). The clean pages are
++  // evictable under the memory pressure of a 16 GB host; O_DIRECT is the fallback.
+   while (got < len) {
+-    long r = rawsys(SYS_pread64, s.in, (long)(buf + got), len - got, off + got);
+-    if (r == -EINVAL) r = rawsys(SYS_pread64, s.inBuf, (long)(buf + got), len - got, off + got);
++    long r = rawsys(SYS_pread64, s.inBuf, (long)(buf + got), len - got, off + got);
++    if (r < 0) r = rawsys(SYS_pread64, s.in, (long)(buf + got), len - got, off + got);
+     if (r < 0) return r;
+     if (r == 0) {  // past the copy's end: zeros
+       for (size_t k = got; k < len; k++) buf[k] = 0;

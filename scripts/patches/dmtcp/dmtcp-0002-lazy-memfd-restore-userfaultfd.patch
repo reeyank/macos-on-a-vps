@@ -1,0 +1,282 @@
+diff --git a/src/plugin/file/fileconnlist.cpp b/src/plugin/file/fileconnlist.cpp
+index fd99e2a2..eddc0ab0 100644
+--- a/src/plugin/file/fileconnlist.cpp
++++ b/src/plugin/file/fileconnlist.cpp
+@@ -556,9 +556,267 @@ loadMemfdCopy(int fd, const char *saved, std::map<uint64_t, bool> &loaded, uint6
+   _real_close(bufferedIn);
+ }
+ 
++// resume: lazy memfd restore. Instead of reading every memfd copy into its new
++// memfd before the process continues (7 GB of guest RAM: the bulk of a restore),
++// the new memfds are mapped empty and registered with userfaultfd (missing mode,
++// shmem). A helper process (raw clone: it shares no locks with the restarted
++// threads and makes raw syscalls only) holds the userfaultfd: it answers each
++// fault from the copy at once, and fills the rest of the copy's data extents in
++// the background; when every data extent is in, it closes the userfaultfd, which
++// unregisters the ranges (a hole of the copy is a zero page, as the kernel's own
++// fault gives it). A file "eager" beside the copies, or no userfaultfd access
++// (vm.unprivileged_userfaultfd=0 without CAP_SYS_PTRACE), falls back to the eager
++// loaders above.
++#include <linux/userfaultfd.h>
++#include <sys/ioctl.h>
++#include <poll.h>
++
++struct LazySeg {          // one memfd mapping: fault addresses resolve through it
++  char *addr;
++  size_t size;
++  off_t foff;             // memfd offset of addr
++  int in;                 // copy, O_DIRECT where possible
++  int inBuf;              // copy, buffered (O_DIRECT refused an unaligned read)
++};
++struct LazyExt {          // a data extent of a copy and the mapping it is copied through
++  off_t a, b;
++  int seg;
++};
++
++static ssize_t
++lazyRead(const LazySeg &s, char *buf, size_t len, off_t off)
++{
++  size_t got = 0;
++  while (got < len) {
++    long r = rawsys(SYS_pread64, s.in, (long)(buf + got), len - got, off + got);
++    if (r == -EINVAL) r = rawsys(SYS_pread64, s.inBuf, (long)(buf + got), len - got, off + got);
++    if (r < 0) return r;
++    if (r == 0) {  // past the copy's end: zeros
++      for (size_t k = got; k < len; k++) buf[k] = 0;
++      return len;
++    }
++    got += r;
++  }
++  return got;
++}
++
++// UFFDIO_COPY len bytes of buf to dst, skipping pages someone already filled
++static void
++lazyCopy(int uffd, char *dst, char *buf, size_t len)
++{
++  size_t done = 0;
++  while (done < len) {
++    struct uffdio_copy c;
++    c.dst = (uint64_t)(dst + done);
++    c.src = (uint64_t)(buf + done);
++    c.len = len - done;
++    c.mode = 0;
++    c.copy = 0;
++    long r = rawsys(SYS_ioctl, uffd, UFFDIO_COPY, (long)&c);
++    if (r == 0) return;
++    if (c.copy > 0) { done += c.copy; continue; }
++    if (c.copy == -EAGAIN || r == -EAGAIN) continue;
++    if (r == -ESRCH || c.copy == -ESRCH) rawsys(SYS_exit_group, 0);  // the process is gone
++    // EEXIST (filled already) or anything else: wake whoever waits on it, skip it
++    struct uffdio_range w;
++    w.start = (uint64_t)(dst + done);
++    w.len = 4096;
++    rawsys(SYS_ioctl, uffd, UFFDIO_WAKE, (long)&w);
++    done += 4096;
++  }
++}
++
++static int
++lazySegOf(const std::vector<LazySeg> &segs, uint64_t a)
++{
++  for (size_t i = 0; i < segs.size(); i++) {
++    if (a >= (uint64_t)segs[i].addr && a < (uint64_t)segs[i].addr + segs[i].size) return (int)i;
++  }
++  return -1;
++}
++
++#define LAZY_FAULT_WIN (256u << 10)
++#define LAZY_CHUNK (2u << 20)
++
++static long
++lazyServe(int uffd, const std::vector<LazySeg> &segs, char *buf, int timeoutMs)
++{
++  struct pollfd pfd;
++  pfd.fd = uffd;
++  pfd.events = POLLIN;
++  pfd.revents = 0;
++  long n = rawsys(SYS_poll, (long)&pfd, 1, timeoutMs);
++  if (n <= 0) return 0;
++  struct uffd_msg msgs[32];
++  long r = rawsys(SYS_read, uffd, (long)msgs, sizeof msgs);
++  if (r <= 0) return 0;
++  long served = 0;
++  for (long k = 0; k < r / (long)sizeof(struct uffd_msg); k++) {
++    if (msgs[k].event != UFFD_EVENT_PAGEFAULT) continue;
++    uint64_t a = msgs[k].arg.pagefault.address & ~(uint64_t)4095;
++    int i = lazySegOf(segs, a);
++    if (i < 0) continue;
++    const LazySeg &s = segs[i];
++    uint64_t lo = a & ~(uint64_t)(LAZY_FAULT_WIN - 1), hi = lo + LAZY_FAULT_WIN;
++    if (lo < (uint64_t)s.addr) lo = (uint64_t)s.addr;
++    if (hi > (uint64_t)s.addr + s.size) hi = (uint64_t)s.addr + s.size;
++    if (lazyRead(s, buf, hi - lo, s.foff + (lo - (uint64_t)s.addr)) < 0) rawsys(SYS_exit_group, 5);
++    lazyCopy(uffd, (char *)lo, buf, hi - lo);
++    served++;
++  }
++  return served;
++}
++
++static void
++lazyHelper(int uffd, std::vector<LazySeg> &segs, std::vector<LazyExt> &exts, int logfd)
++{
++  char *buf = (char *)rawsys(SYS_mmap, 0, LAZY_CHUNK, PROT_READ | PROT_WRITE,
++                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  char *fbuf = (char *)rawsys(SYS_mmap, 0, LAZY_FAULT_WIN, PROT_READ | PROT_WRITE,
++                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  long faults = 0;
++  uint64_t bytes = 0;
++  struct timespec t0, t1;
++  rawsys(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&t0);
++  for (size_t e = 0; e < exts.size(); e++) {
++    const LazySeg &s = segs[exts[e].seg];
++    for (off_t o = exts[e].a; o < exts[e].b; ) {
++      faults += lazyServe(uffd, segs, fbuf, 0);
++      size_t len = (size_t)((exts[e].b - o) < (off_t)LAZY_CHUNK ? (exts[e].b - o) : (off_t)LAZY_CHUNK);
++      if (lazyRead(s, buf, len, o) < 0) rawsys(SYS_exit_group, 6);
++      lazyCopy(uffd, s.addr + (o - s.foff), buf, len);
++      bytes += len;
++      o += len;
++    }
++  }
++  faults += lazyServe(uffd, segs, fbuf, 0);
++  rawsys(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&t1);
++  if (logfd >= 0) {
++    char line[160];
++    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
++    int n = snprintf(line, sizeof line, "memfd lazy: %lu MiB filled in %ld ms, %ld faults served first\n",
++                     (unsigned long)(bytes >> 20), ms, faults);
++    rawsys(SYS_write, logfd, (long)line, n);
++  }
++  rawsys(SYS_close, uffd);  // unregisters: holes fault in as zero pages from now on
++}
++
++static bool
++lazyEnabled(const char *saved)
++{
++  char flag[600];
++  snprintf(flag, sizeof flag, "%s", saved);
++  char *slash = strrchr(flag, '/');
++  if (slash == NULL) return false;
++  strcpy(slash + 1, "eager");
++  struct stat st;
++  return stat(flag, &st) != 0;
++}
++
++static bool
++remapMemfdAreasLazy()
++{
++  if (memfdAreas.empty() || !lazyEnabled(memfdAreas[0].saved)) return false;
++  int uffd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK);
++  if (uffd < 0) return false;
++  struct uffdio_api api;
++  api.api = UFFD_API;
++  api.features = UFFD_FEATURE_MISSING_SHMEM;
++  api.ioctls = 0;
++  if (ioctl(uffd, UFFDIO_API, &api) != 0) { _real_close(uffd); return false; }
++
++  std::map<uint64_t, std::pair<int, int> > copies;   // ino -> (O_DIRECT fd, buffered fd)
++  std::vector<LazySeg> segs;
++  for (size_t i = 0; i < memfdAreas.size(); i++) {
++    MemfdArea &m = memfdAreas[i];
++    struct stat st;
++    ASSERT_NE(-1, stat(m.saved, &st), "memfd copy missing: {}", m.saved);
++    int fd = dmtcp_memfd_for(m.area.inodenum, m.area.name, st.st_size);
++    if (copies.find(m.area.inodenum) == copies.end()) {
++      int in = _real_open(m.saved, O_RDONLY | O_DIRECT, 0);
++      int inBuf = _real_open(m.saved, O_RDONLY, 0);
++      ASSERT_NE(-1, inBuf, "cannot read memfd copy: {}", m.saved);
++      if (in == -1) in = inBuf;
++      copies[m.area.inodenum] = std::make_pair(in, inBuf);
++    }
++    void *addr = mmap(m.area.addr, m.area.size, m.area.prot,
++                      MAP_FIXED | m.area.flags, fd, m.area.offset);
++    ASSERT_ERRNO(addr != MAP_FAILED, "memfd remap failed: {}", m.area.name);
++    struct uffdio_register reg;
++    reg.range.start = (uint64_t)m.area.addr;
++    reg.range.len = m.area.size;
++    reg.mode = UFFDIO_REGISTER_MODE_MISSING;
++    ASSERT_ERRNO(ioctl(uffd, UFFDIO_REGISTER, &reg) == 0, "userfaultfd register failed: {}", m.area.name);
++    LazySeg s;
++    s.addr = (char *)m.area.addr;
++    s.size = m.area.size;
++    s.foff = m.area.offset;
++    s.in = copies[m.area.inodenum].first;
++    s.inBuf = copies[m.area.inodenum].second;
++    segs.push_back(s);
++  }
++  // each copy's data extents, through the first mapping that covers them
++  std::vector<LazyExt> exts;
++  std::map<uint64_t, bool> walked;
++  for (size_t i = 0; i < memfdAreas.size(); i++) {
++    uint64_t ino = memfdAreas[i].area.inodenum;
++    if (walked[ino]) continue;
++    walked[ino] = true;
++    int in = copies[ino].second;
++    struct stat st;
++    fstat(in, &st);
++    for (off_t off = 0; off < st.st_size; ) {
++      off_t d = lseek(in, off, SEEK_DATA);
++      if (d < 0) break;
++      off_t h = lseek(in, d, SEEK_HOLE);
++      if (h < 0) h = st.st_size;
++      for (off_t x = d; x < h; ) {
++        int best = -1;
++        off_t end = x;
++        for (size_t j = 0; j < memfdAreas.size(); j++) {
++          if (memfdAreas[j].area.inodenum != ino) continue;
++          off_t a = segs[j].foff, b = segs[j].foff + (off_t)segs[j].size;
++          if (x >= a && x < b) { best = (int)j; end = b < h ? b : h; break; }
++        }
++        if (best < 0) { x += 4096; continue; }  // mapped by none: nothing reads it
++        LazyExt e;
++        e.a = x;
++        e.b = end;
++        e.seg = best;
++        exts.push_back(e);
++        x = end;
++      }
++      off = h;
++    }
++  }
++  char logpath[600];
++  snprintf(logpath, sizeof logpath, "%s", memfdAreas[0].saved);
++  char *slash = strrchr(logpath, '/');
++  strcpy(slash + 1, "lazy.log");
++  int logfd = _real_open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
++  // a raw clone with no exit signal: the helper is no thread of the restarted
++  // process, owns no lock of it, and leaves no SIGCHLD for QEMU to see
++  long c = rawsys(SYS_clone, 0, 0, 0, 0, 0);
++  ASSERT(c >= 0, "lazy memfd helper clone");
++  if (c == 0) {
++    lazyHelper(uffd, segs, exts, logfd);
++    rawsys(SYS_exit_group, 0);
++  }
++  _real_close(uffd);
++  if (logfd >= 0) _real_close(logfd);
++  for (std::map<uint64_t, std::pair<int, int> >::iterator it = copies.begin(); it != copies.end(); ++it) {
++    if (it->second.first != it->second.second) _real_close(it->second.first);
++    _real_close(it->second.second);
++  }
++  return true;
++}
++
+ static void
+ remapMemfdAreas(bool isRestart)
+ {
++  if (isRestart && remapMemfdAreasLazy()) {
++    return;
++  }
+   std::map<uint64_t, bool> loaded;
+   for (size_t i = 0; i < memfdAreas.size(); i++) {
+     MemfdArea &m = memfdAreas[i];
+@@ -573,9 +831,6 @@ remapMemfdAreas(bool isRestart)
+                       MAP_FIXED | m.area.flags, fd, m.area.offset);
+     ASSERT_ERRNO(addr != MAP_FAILED, "memfd remap failed: {}", m.area.name);
+   }
+-  if (!isRestart) {
+-    // a live run keeps the memfds themselves; the copies are only for a restart
+-  }
+ }
+ 
+ void

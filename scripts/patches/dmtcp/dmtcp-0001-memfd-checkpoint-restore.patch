@@ -1,0 +1,473 @@
+diff --git a/src/plugin/file/fileconnection.cpp b/src/plugin/file/fileconnection.cpp
+index c020d3a..51f2c9d 100644
+--- a/src/plugin/file/fileconnection.cpp
++++ b/src/plugin/file/fileconnection.cpp
+@@ -42,6 +42,7 @@
+ #include "util.h"
+ 
+ #include "fileconnection.h"
++extern "C" int dmtcp_memfd_for(uint64_t ino, const char *path, off_t size);
+ #include "fileconnlist.h"
+ #include "filewrappers.h"
+ #include "dmtcp_assert.h"
+@@ -194,6 +195,10 @@ FileConnection::drain()
+     return;
+   }
+ 
++  if (Util::strStartsWith(_path.c_str(), "/memfd:")) {
++    return;
++  }
++
+   if (dmtcp_must_ckpt_file && dmtcp_must_ckpt_file(_path.c_str())) {
+     _ckpted_file = true;
+     return;
+@@ -367,7 +372,14 @@ FileConnection::refill(bool isRestart)
+ 
+   if (!_ckpted_file) {
+     int tempfd;
+-    if (_type == FILE_DELETED &&
++    if (Util::strStartsWith(_path.c_str(), "/memfd:")) {
++      int mfd = dmtcp_memfd_for(_st_ino, _path.c_str(), _st_size);
++      tempfd = fcntl(mfd, F_DUPFD, 0);
++      ASSERT_NE(-1, tempfd, "memfd dup failed: path={}", _path);
++      restoreDupFds(tempfd);
++      refreshPath();
++      return;
++    } else if (_type == FILE_DELETED &&
+         ((_fcntlFlags & O_WRONLY) || (_fcntlFlags & O_RDWR))) {
+       tempfd = _real_open(_path.c_str(), _fcntlFlags | O_CREAT, 0600);
+       ASSERT_NE(-1, tempfd, "open() failed: path={}", _path);
+diff --git a/src/plugin/file/fileconnlist.cpp b/src/plugin/file/fileconnlist.cpp
+index 7614c1e..fd99e2a 100644
+--- a/src/plugin/file/fileconnlist.cpp
++++ b/src/plugin/file/fileconnlist.cpp
+@@ -57,6 +57,7 @@
+ 
+ // THESE INCLUDES ARE IN RANDOM ORDER.  LET'S CLEAN IT UP AFTER RELEASE. - Gene
+ #include "fileconnlist.h"
++#include <map>
+ #include <mqueue.h>
+ #include <signal.h>
+ #include <stdint.h>
+@@ -65,6 +66,8 @@
+ #include <sys/stat.h>
+ #include <sys/syscall.h>
+ #include <sys/types.h>
++#include <sys/wait.h>
++#include <vector>
+ #include <sys/types.h>
+ #include <unistd.h>
+ #include "jconvert.h"
+@@ -185,6 +188,21 @@ static vector<ProcMapsArea>unlinkedShmAreas;
+ static vector<ProcMapsArea>missingUnlinkedShmFiles;
+ static vector<FileConnection *>shmAreaConn;
+ 
++// save-restore: memfd areas are saved once per memfd into a sparse file next to the
++// image (not by mtcp, which would hold every mapping's copy in memory at
++// restart) and mapped again from one memfd per old inode.
++struct MemfdArea {
++  ProcMapsArea area;
++  int liveFd;            // an fd of this process on the memfd, -1 if none
++  char saved[512];       // sparse copy of the memfd's bytes
++};
++static vector<MemfdArea> memfdAreas;
++extern "C" int dmtcp_memfd_for(uint64_t ino, const char *path, off_t size);
++static void memfdClearRegistry();
++static void remapMemfdAreas(bool isRestart);
++static bool saveMemfdArea(ProcMapsArea &area);
++
++
+ // This hook is called after a successful completion of freopen or freopen64.
+ // Since the new path might be different from the old path, and the new
+ // connection type might be different from the old connection type, we need to
+@@ -329,6 +347,7 @@ FileConnList::preCkpt()
+ void
+ FileConnList::postRestart()
+ {
++  memfdClearRegistry();
+   /* Try to map the file as is, if it already exists on the disk.
+    */
+   for (size_t i = 0; i < unlinkedShmAreas.size(); i++) {
+@@ -350,6 +369,7 @@ FileConnList::postRestart()
+ void
+ FileConnList::refill(bool isRestart)
+ {
++  remapMemfdAreas(isRestart);
+   if (isRestart) {
+     // The backing file will be created as a result of restoreShmArea. We need
+     // to unlink all such files in the resume() call below.
+@@ -379,6 +399,185 @@ FileConnList::resume(bool isRestart)
+   }
+ }
+ 
++static int
++memfdLiveFd(ino_t ino)
++{
++  vector<int> fds = jalib::Filesystem::ListOpenFds();
++  for (size_t i = 0; i < fds.size(); i++) {
++    struct stat st;
++    if (fstat(fds[i], &st) == 0 && st.st_ino == ino && S_ISREG(st.st_mode) &&
++        jalib::Filesystem::GetDeviceName(fds[i]).find("/memfd:") == 0) {
++      return fds[i];
++    }
++  }
++  return -1;
++}
++
++static bool
++saveMemfdArea(ProcMapsArea &area)
++{
++  MemfdArea m;
++  memcpy(&m.area, &area, sizeof(area));
++  m.liveFd = memfdLiveFd(area.inodenum);
++  if (m.liveFd == -1) {
++    return false;  // no fd to map it again after the checkpoint: mtcp saves it
++  }
++  snprintf(m.saved, sizeof m.saved, "%s/memfd_%lu.img",
++           dmtcp_get_ckpt_files_subdir(), (unsigned long)area.inodenum);
++  bool written = false;
++  for (size_t i = 0; i < memfdAreas.size(); i++) {
++    if (memfdAreas[i].area.inodenum == area.inodenum) written = true;
++  }
++  ASSERT(FileConnList::createDirectoryTree(m.saved), "mkdir failed: {}", m.saved);
++  int out = _real_open(m.saved, O_WRONLY | O_CREAT | (written ? 0 : O_TRUNC), 0600);
++  ASSERT_NE(-1, out, "cannot write memfd copy: {}", m.saved);
++  struct stat st;
++  if (fstat(m.liveFd, &st) == 0) {
++    ASSERT_NE(-1, ftruncate(out, st.st_size), "ftruncate memfd copy");
++  }
++  // whole pages that are not zero, in runs of up to 64 MiB
++  static const char zero[4096] = { 0 };
++  char *p = (char *)area.addr;
++  size_t i = 0, n = area.size;
++  if (area.prot & PROT_READ) {
++    while (i < n) {
++      if (memcmp(p + i, zero, 4096) == 0) { i += 4096; continue; }
++      size_t j = i + 4096;
++      while (j < n && j - i < (64u << 20) && memcmp(p + j, zero, 4096) != 0) j += 4096;
++      ASSERT(pwrite(out, p + i, j - i, area.offset + i) == (ssize_t)(j - i), "memfd copy write");
++      i = j;
++    }
++  }
++  _real_close(out);
++  memfdAreas.push_back(m);
++  // mtcp skips it now; it is mapped again from the memfd at resume or restart
++  ASSERT_ERRNO(mmap(area.addr, area.size, PROT_NONE,
++                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED,
++               "failed to protect memfd area");
++  return true;
++}
++
++static inline long
++rawsys(long n, long a = 0, long b = 0, long c = 0, long d = 0, long e = 0, long f = 0)
++{
++  long r;
++  register long r10 asm("r10") = d;
++  register long r8 asm("r8") = e;
++  register long r9 asm("r9") = f;
++  asm volatile("syscall" : "=a"(r) : "0"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
++               : "rcx", "r11", "memory");
++  return r;
++}
++
++static int bufferedIn = -1;
++static void copyRange(int in, int fd, char *buf, size_t B, off_t from, off_t to);
++static void
++copyRangeBuffered(int in, int fd, char *buf, size_t B, off_t from, off_t to)
++{
++  copyRange(bufferedIn, fd, buf, B, from, to);
++}
++
++static void
++copyRange(int in, int fd, char *buf, size_t B, off_t from, off_t to)
++{
++  for (off_t o = from; o < to; ) {
++    size_t len = (size_t)((to - o) < (off_t)B ? (to - o) : (off_t)B);
++    long r = rawsys(SYS_pread64, in, (long)buf, len, o);
++    if (r == -EINVAL) {
++      return copyRangeBuffered(in, fd, buf, B, o, to);
++    }
++    if (r <= 0) rawsys(SYS_exit_group, 3);
++    if (rawsys(SYS_pwrite64, fd, (long)buf, r, o) != r) rawsys(SYS_exit_group, 4);
++    o += r;
++  }
++}
++
++// The copy is read by LOADERS processes side by side, each its share of the
++// copy's data extents (a single reader was bound to one disk queue: 7 GB took
++// 15-30 s). The children only pread and pwrite into the memfd they inherit.
++#define LOADERS 4
++static void
++loadMemfdCopy(int fd, const char *saved, std::map<uint64_t, bool> &loaded, uint64_t ino)
++{
++  if (loaded[ino]) return;
++  loaded[ino] = true;
++  // O_DIRECT: the copy goes straight into the memfd, not through the page cache
++  // as well (a second 7 GB on a 16 GB host made restores thrash)
++  int in = _real_open(saved, O_RDONLY | O_DIRECT, 0);
++  if (in == -1) in = _real_open(saved, O_RDONLY, 0);
++  ASSERT_NE(-1, in, "cannot read memfd copy: {}", saved);
++  struct stat st;
++  fstat(in, &st);
++  struct stat mst;
++  if (fstat(fd, &mst) == 0 && mst.st_size < st.st_size) {
++    ASSERT_NE(-1, ftruncate(fd, st.st_size), "ftruncate memfd");
++  }
++  std::vector<std::pair<off_t, off_t> > ext;
++  off_t total = 0;
++  for (off_t off = 0; off < st.st_size; ) {
++    off_t d = lseek(in, off, SEEK_DATA);
++    if (d < 0) break;
++    off_t h = lseek(in, d, SEEK_HOLE);
++    if (h < 0) h = st.st_size;
++    ext.push_back(std::make_pair(d, h));
++    total += h - d;
++    off = h;
++  }
++  bufferedIn = _real_open(saved, O_RDONLY, 0);
++  const size_t B = 16u << 20;
++  int n = total > (256 << 20) ? LOADERS : 1;
++  off_t share = (((total + n - 1) / n) + (1 << 20) - 1) & ~(off_t)((1 << 20) - 1), acc = 0;
++  pid_t kids[LOADERS];
++  int nkids = 0;
++  for (int k = 0; k < n; k++) {
++    off_t lo = acc, hi = acc + share;
++    acc = hi;
++    // a raw fork: the child is this thread alone, and makes raw syscalls only
++    pid_t c = (k == n - 1) ? 0 : (pid_t)rawsys(SYS_fork);
++    ASSERT(c >= 0, "memfd loader fork");
++    if (c > 0) { kids[nkids++] = c; continue; }
++    char *buf = (char *)rawsys(SYS_mmap, 0, B, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    off_t at = 0;
++    for (size_t e = 0; e < ext.size(); e++) {
++      off_t a = ext[e].first, b = ext[e].second, len = b - a;
++      off_t s = at > lo ? at : lo, t = (at + len) < hi ? (at + len) : hi;
++      if (s < t) copyRange(in, fd, buf, B, a + (s - at), a + (t - at));
++      at += len;
++    }
++    if (k != n - 1) rawsys(SYS_exit_group, 0);
++    rawsys(SYS_munmap, (long)buf, B);
++  }
++  for (int i = 0; i < nkids; i++) {
++    int status = 0;
++    while (rawsys(SYS_wait4, kids[i], (long)&status, 0, 0) == -EINTR) {}
++    ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0, "memfd loader failed");
++  }
++  _real_close(in);
++  _real_close(bufferedIn);
++}
++
++static void
++remapMemfdAreas(bool isRestart)
++{
++  std::map<uint64_t, bool> loaded;
++  for (size_t i = 0; i < memfdAreas.size(); i++) {
++    MemfdArea &m = memfdAreas[i];
++    int fd = m.liveFd;
++    if (isRestart) {
++      struct stat st;
++      ASSERT_NE(-1, stat(m.saved, &st), "memfd copy missing: {}", m.saved);
++      fd = dmtcp_memfd_for(m.area.inodenum, m.area.name, st.st_size);
++      loadMemfdCopy(fd, m.saved, loaded, m.area.inodenum);
++    }
++    void *addr = mmap(m.area.addr, m.area.size, m.area.prot,
++                      MAP_FIXED | m.area.flags, fd, m.area.offset);
++    ASSERT_ERRNO(addr != MAP_FAILED, "memfd remap failed: {}", m.area.name);
++  }
++  if (!isRestart) {
++    // a live run keeps the memfds themselves; the copies are only for a restart
++  }
++}
++
+ void
+ FileConnList::prepareShmList()
+ {
+@@ -390,6 +589,7 @@ FileConnList::prepareShmList()
+   unlinkedShmAreas.clear();
+   missingUnlinkedShmFiles.clear();
+   shmAreaConn.clear();
++  memfdAreas.clear();
+   while (procSelfMaps.getNextArea(&area)) {
+     if ((area.flags & MAP_SHARED) && area.prot != 0) {
+       if (strstr(area.name, "dmtcpPidMap") != NULL ||
+@@ -418,6 +618,9 @@ FileConnList::prepareShmList()
+                       "addr={} size={} path={} offset={}",
+                       area.addr, area.size, area.name, area.offset);
+ 
++        if (Util::strStartsWith(area.name, "/memfd:") && saveMemfdArea(area)) {
++          continue;
++        }
+         if (jalib::Filesystem::FileExists(area.name)) {
+           if (_real_access(area.name, W_OK) == 0) {
+             TRACE("Will checkpoint shared memory backing file: path={}",
+@@ -498,9 +701,75 @@ removeSuffix(const string &s, const string &suffix)
+   return s;
+ }
+ 
++
++// save-restore: memfd support. A memfd has no path to reopen: its fds and its shared
++// mappings are recreated on one new memfd per old inode, with the mapped bytes
++// written back (zero pages skipped, so the new memfd stays sparse).
++#include <sys/mman.h>
++#include <map>
++static std::map<uint64_t, int> *memfdByIno;
++static void
++memfdClearRegistry()
++{
++  if (memfdByIno) memfdByIno->clear();
++}
++extern "C" int
++dmtcp_memfd_for(uint64_t ino, const char *path, off_t size)
++{
++  if (memfdByIno == NULL) {
++    memfdByIno = new std::map<uint64_t, int>();
++  }
++  std::map<uint64_t, int>::iterator it = memfdByIno->find(ino);
++  int fd;
++  if (it == memfdByIno->end()) {
++    const char *name = path + strlen("/memfd:");
++    char buf[256];
++    snprintf(buf, sizeof buf, "%s", name);
++    char *del = strstr(buf, " (deleted)");
++    if (del) *del = 0;
++    fd = memfd_create(buf, MFD_CLOEXEC | MFD_ALLOW_SEALING);
++    ASSERT_ERRNO(fd != -1, "memfd_create failed: name={}", buf);
++    int keep = fcntl(fd, F_DUPFD_CLOEXEC, 900);
++    if (keep != -1) { _real_close(fd); fd = keep; }
++    (*memfdByIno)[ino] = fd;
++  } else {
++    fd = it->second;
++  }
++  struct stat st;
++  if (fstat(fd, &st) == 0 && st.st_size < size) {
++    ASSERT_ERRNO(ftruncate(fd, size) == 0, "memfd ftruncate failed: size={}", (long)size);
++  }
++  return fd;
++}
++
++static void
++recreateMemfdAndMap(const ProcMapsArea &area)
++{
++  int fd = dmtcp_memfd_for(area.inodenum, area.name, area.offset + area.size);
++  const size_t pg = 4096;
++  static const char zero[4096] = { 0 };
++  char *p = (char *)area.addr;
++  size_t i = 0;
++  while (i < (size_t)area.size) {
++    if (memcmp(p + i, zero, pg) == 0) { i += pg; continue; }
++    size_t j = i + pg;
++    while (j < (size_t)area.size && memcmp(p + j, zero, pg) != 0 && j - i < (64u << 20)) j += pg;
++    ssize_t w = pwrite(fd, p + i, j - i, area.offset + i);
++    ASSERT_ERRNO(w == (ssize_t)(j - i), "memfd pwrite failed: off={}", (long)(area.offset + i));
++    madvise(p + i, j - i, MADV_DONTNEED);  // the bytes live in the memfd now: no second copy
++    i = j;
++  }
++  void *addr = mmap(area.addr, area.size, area.prot, MAP_FIXED | area.flags, fd, area.offset);
++  ASSERT_ERRNO(addr != MAP_FAILED, "memfd remap failed: path={}", area.name);
++}
++
+ void
+ FileConnList::recreateShmFileAndMap(const ProcMapsArea &area)
+ {
++  if (Util::strStartsWith(area.name, "/memfd:")) {
++    recreateMemfdAndMap(area);
++    return;
++  }
+   // TODO(kapil): Handle /dev/zero, /dev/random, etc.
+   // Recreate file in dmtcp-tmpdir;
+   string filename = removeSuffix(area.name, DELETED_FILE_SUFFIX);
+diff --git a/src/plugin/file/filewrappers.cpp b/src/plugin/file/filewrappers.cpp
+index d8dc38c..1fecd42 100644
+--- a/src/plugin/file/filewrappers.cpp
++++ b/src/plugin/file/filewrappers.cpp
+@@ -42,4 +42,25 @@
+ #include "fileconnection.h"
+ #include "fileconnlist.h"
+ #include "filewrappers.h"
++#include "wrapperlock.h"
++#include <dlfcn.h>
++using namespace dmtcp;
+ 
++
++// save-restore: memfds are tracked like files so that their fds come back on restart
++// (FileConnection::refill and FileConnList::recreateShmFileAndMap rebuild them).
++extern "C" int
++memfd_create(const char *name, unsigned int flags)
++{
++  typedef int (*fn_t)(const char *, unsigned int);
++  static fn_t real = NULL;
++  if (real == NULL) {
++    real = (fn_t)dmtcp_dlsym(RTLD_NEXT, "memfd_create");
++  }
++  WrapperLock wrapperLock;
++  int fd = real(name, flags);
++  if (fd != -1 && dmtcp_is_running_state()) {
++    FileConnList::instance().processFileConnection(fd, NULL, O_RDWR, 0);
++  }
++  return fd;
++}
+diff --git a/src/plugin/socket/socketconnection.cpp b/src/plugin/socket/socketconnection.cpp
+index 44feb18..e142c7c 100644
+--- a/src/plugin/socket/socketconnection.cpp
++++ b/src/plugin/socket/socketconnection.cpp
+@@ -57,6 +57,23 @@ using namespace dmtcp;
+ 
+ constexpr char const *PeerDiscoveryDbCkpt = "/plugin/socket/ckpt";
+ 
++// save-restore: a connection to a peer outside the computation (a VM's NAT socket to
++// the internet) comes back as a socket that is quiet, not dead: its peer end is
++// kept open, so it never reads EOF or polls HUP. An event loop that reads on
++// HUP (QEMU's slirp) would otherwise spin on it; here the guest's connection
++// just stalls and times out, as after a network change.
++static int
++_makeSilentSocket()
++{
++  int sp[2] = { -1, -1 };
++  ASSERT_NE(-1, _real_socketpair(AF_UNIX, SOCK_STREAM, 0, sp));
++  int keep = fcntl(sp[1], F_DUPFD_CLOEXEC, 1000);
++  if (keep != -1) {
++    _real_close(sp[1]);
++  }
++  return sp[0];
++}
++
+ // this function creates a socket that is in an error state
+ static int
+ _makeDeadSocket(const char *refillData = NULL, ssize_t len = -1)
+@@ -724,9 +741,9 @@ TcpConnection::postRestart()
+   case TCP_PREEXISTING:
+   case TCP_INVALID:
+   case TCP_EXTERNAL_CONNECT:
+-    TRACE("Restoring TCP connection as dead socket: fd={} fd_count={}",
++    TRACE("Restoring TCP connection as silent socket: fd={} fd_count={}",
+           _fds[0], _fds.size());
+-    restoreDupFds(_makeDeadSocket());
++    restoreDupFds(_makeSilentSocket());
+     break;
+ 
+   case TCP_ERROR:
+diff --git a/src/wrappers.cpp b/src/wrappers.cpp
+index 5a96714..626888c 100644
+--- a/src/wrappers.cpp
++++ b/src/wrappers.cpp
+@@ -794,6 +794,20 @@ fcntl(int fd, int cmd, ...)
+   return res;
+ }
+ 
++// save-restore: glibc >= 2.28 builds with 64-bit offsets call fcntl64, not fcntl;
++// without this a dup by fcntl64(F_DUPFD_CLOEXEC) went unseen, and the copy came
++// back from a restart as an eventfd of its own (QEMU's doorbell copies lost
++// every ring of the guest's GPU).
++extern "C" int
++fcntl64(int fd, int cmd, ...)
++{
++  va_list ap;
++  va_start(ap, cmd);
++  void *arg = va_arg(ap, void *);
++  va_end(ap);
++  return fcntl(fd, cmd, arg);
++}
++
+ extern "C" FILE *
+ tmpfile()
+ {

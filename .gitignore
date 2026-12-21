@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.ipsw
+*.img
+*.qcow2
+*.dmtcp
+*.tar.zst
+*.bundle
+*.so
+bench/plugin/*.so
+out/

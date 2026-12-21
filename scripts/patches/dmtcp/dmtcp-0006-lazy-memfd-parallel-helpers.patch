@@ -1,0 +1,89 @@
+diff --git a/src/plugin/file/fileconnlist.cpp b/src/plugin/file/fileconnlist.cpp
+index b84c1889..a6f8bec3 100644
+--- a/src/plugin/file/fileconnlist.cpp
++++ b/src/plugin/file/fileconnlist.cpp
+@@ -638,7 +638,7 @@ lazySegOf(const std::vector<LazySeg> &segs, uint64_t a)
+   return -1;
+ }
+ 
+-#define LAZY_FAULT_WIN (256u << 10)
++#define LAZY_FAULT_WIN (64u << 10)
+ #define LAZY_CHUNK (2u << 20)
+ 
+ static long
+@@ -671,8 +671,14 @@ lazyServe(int uffd, const std::vector<LazySeg> &segs, char *buf, int timeoutMs)
+ }
+ 
+ static void
+-lazyHelper(int uffd, std::vector<LazySeg> &segs, std::vector<LazyExt> &exts, int logfd)
++lazyHelper(int uffd, std::vector<LazySeg> &segs, std::vector<LazyExt> &exts, int k, int K, int logfd)
+ {
++  // helper k of K fills its byte share of the copies' data extents (whole extents); every helper
++  // answers any fault that arrives while it fills
++  uint64_t total = 0, at = 0;
++  for (size_t e = 0; e < exts.size(); e++) total += exts[e].b - exts[e].a;
++  // page-aligned shares: UFFDIO_COPY needs aligned addresses
++  uint64_t lo = (total * k / K) & ~(uint64_t)4095, hi = k + 1 == K ? total : ((total * (k + 1) / K) & ~(uint64_t)4095);
+   char *buf = (char *)rawsys(SYS_mmap, 0, LAZY_CHUNK, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   char *fbuf = (char *)rawsys(SYS_mmap, 0, LAZY_FAULT_WIN, PROT_READ | PROT_WRITE,
+@@ -683,25 +689,29 @@ lazyHelper(int uffd, std::vector<LazySeg> &segs, std::vector<LazyExt> &exts, int
+   rawsys(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&t0);
+   for (size_t e = 0; e < exts.size(); e++) {
+     const LazySeg &s = segs[exts[e].seg];
+-    for (off_t o = exts[e].a; o < exts[e].b; ) {
++    off_t len = exts[e].b - exts[e].a;
++    off_t start = at >= lo ? 0 : (off_t)(lo - at);
++    off_t end = at >= hi ? 0 : (len < (off_t)(hi - at) ? len : (off_t)(hi - at));
++    at += len;
++    for (off_t o = exts[e].a + start; o < exts[e].a + end; ) {
+       faults += lazyServe(uffd, segs, fbuf, 0);
+-      size_t len = (size_t)((exts[e].b - o) < (off_t)LAZY_CHUNK ? (exts[e].b - o) : (off_t)LAZY_CHUNK);
+-      if (lazyRead(s, buf, len, o) < 0) rawsys(SYS_exit_group, 6);
+-      lazyCopy(uffd, s.addr + (o - s.foff), buf, len);
+-      bytes += len;
+-      o += len;
++      size_t n = (size_t)((exts[e].a + end - o) < (off_t)LAZY_CHUNK ? (exts[e].a + end - o) : (off_t)LAZY_CHUNK);
++      if (lazyRead(s, buf, n, o) < 0) rawsys(SYS_exit_group, 6);
++      lazyCopy(uffd, s.addr + (o - s.foff), buf, n);
++      bytes += n;
++      o += n;
+     }
+   }
+   faults += lazyServe(uffd, segs, fbuf, 0);
+   rawsys(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&t1);
+   if (logfd >= 0) {
+-    char line[160];
++    char line[200];
+     long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+-    int n = snprintf(line, sizeof line, "memfd lazy: %lu MiB filled in %ld ms, %ld faults served first\n",
+-                     (unsigned long)(bytes >> 20), ms, faults);
++    int n = snprintf(line, sizeof line, "memfd lazy: helper %d/%d filled %lu MiB in %ld ms, %ld faults served\n",
++                     k + 1, K, (unsigned long)(bytes >> 20), ms, faults);
+     rawsys(SYS_write, logfd, (long)line, n);
+   }
+-  rawsys(SYS_close, uffd);  // unregisters: holes fault in as zero pages from now on
++  rawsys(SYS_close, uffd);  // the last helper to close unregisters: holes then fault in as zeros
+ }
+ 
+ static bool
+@@ -799,11 +809,14 @@ remapMemfdAreasLazy()
+   int logfd = _real_open(logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+   // a raw clone with no exit signal: the helper is no thread of the restarted
+   // process, owns no lock of it, and leaves no SIGCHLD for QEMU to see
+-  long c = rawsys(SYS_clone, 0, 0, 0, 0, 0);
+-  ASSERT(c >= 0, "lazy memfd helper clone");
+-  if (c == 0) {
+-    lazyHelper(uffd, segs, exts, logfd);
+-    rawsys(SYS_exit_group, 0);
++  int K = exts.size() > 64 ? 3 : 1;
++  for (int k = 0; k < K; k++) {
++    long c = rawsys(SYS_clone, 0, 0, 0, 0, 0);
++    ASSERT(c >= 0, "lazy memfd helper clone");
++    if (c == 0) {
++      lazyHelper(uffd, segs, exts, k, K, logfd);
++      rawsys(SYS_exit_group, 0);
++    }
+   }
+   _real_close(uffd);
+   if (logfd >= 0) _real_close(logfd);

@@ -1,0 +1,4 @@
+1855ead60 memmove  # __platform_memmove; _memcpy and _memmove alias this one implementation
+1855eaa90 memset   # __platform_memset (_memset at 1855ee724 is a branch here)
+1855eaa30 bzero    # __platform_bzero
+1855e8170 memcmp   # __platform_memcmp

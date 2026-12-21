@@ -1,0 +1,36 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mode=$(sed -n 's/.*apfsmode=\([a-z]*\).*/\1/p' /proc/cmdline)
+echo "=== apfs edit, mode $mode"
+insmod /apfs.ko || { echo INSMOD FAILED; poweroff -f; }
+sleep 1; ls /dev/vd*
+mkdir -p /mnt; found=""
+for p in /dev/vda?*; do for v in 0 1 2 3 4 5 6 7; do
+  if mount -t apfs -o ro,vol=$v $p /mnt 2>/dev/null; then
+    echo "--- $p vol=$v: $(ls /mnt | tr '\n' ' ' | cut -c1-150)"
+    if [ -d /mnt/private/var/db ] && [ -d /mnt/Users ]; then found="$p $v"; fi
+    umount /mnt
+  fi
+done; done
+dmesg | grep -i apfs | tail -15
+echo "DATA: $found"
+if [ "$mode" = probe ]; then for p2 in /dev/vda2; do mount -t apfs -o ro,vol=0 $p2 /mnt 2>/dev/null && { echo "LABELS:"; ls /mnt/System/Library/LaunchDaemons /mnt/System/Library/LaunchAgents | grep -iE 'mobileasset|softwareupdate|linkd|homed|photoanalysis|mediaanalysis|metadata|mds|ReportMemory|sharingd|suggestd|knowledge|biome|duet|intelligence|spotlight|siri|translation|generative|modelmanager|triald|assistant|cloudd|bird|photolibrary|mlhost|ecosystem|aned|recentsd|parsec|weather|news|stocks'; echo "B64 System/Library/CoreServices/SystemVersion.plist"; base64 /mnt/System/Library/CoreServices/SystemVersion.plist | tr -d '\n'; echo; umount /mnt; }; done; fi
+if [ -n "$found" ]; then set -- $found
+  mount -t apfs -o ro,vol=$2 $1 /mnt
+  ls -la /mnt/Users
+  ls /mnt/private/var/db/dslocal/nodes/Default/groups/ | tr '\n' ' '; echo; for f in private/var/db/com.apple.xpc.launchd/disabled.plist Library/Preferences/com.apple.loginwindow.plist private/var/db/dslocal/nodes/Default/groups/admin.plist private/var/db/dslocal/nodes/Default/groups/com.apple.access_ssh.plist private/var/db/dslocal/nodes/Default/groups/com.apple.access_ssh-disabled.plist private/var/db/dslocal/nodes/Default/users/mac.plist Library/Preferences/com.apple.keyboardtype.plist Library/Preferences/com.apple.PowerManagement.plist; do [ -f /mnt/$f ] || continue; echo "B64 $f"; base64 /mnt/$f | tr -d '\n'; echo; done
+  umount /mnt
+  if [ "$mode" = write ]; then
+    mount -t apfs -o readwrite,vol=$2 $1 /mnt && echo MOUNTED RW || echo RW MOUNT FAILED
+    cd /payload && find . -type d | while read d; do mkdir -p "/mnt/$d"; done
+    find . -type f | while read f; do cat "$f" > "/mnt/$f"; done
+    chmod 600 /mnt/private/var/db/dslocal/nodes/Default/users/mac.plist /mnt/private/etc/kcpassword
+    chown 0:0 /mnt/private/var/db/dslocal/nodes/Default/users/mac.plist /mnt/private/etc/kcpassword /mnt/private/var/db/.AppleSetupDone
+    chown -R 501:20 /mnt/Users/mac; chmod 755 /mnt/Users/mac; chmod 700 /mnt/Users/mac/.ssh; chmod 600 /mnt/Users/mac/.ssh/authorized_keys; chmod 600 /mnt/private/var/db/dslocal/nodes/Default/groups/admin.plist; chown 0:0 /mnt/private/var/db/dslocal/nodes/Default/groups/admin.plist
+    cd /; sync
+    ls -la /mnt/private/var/db/.AppleSetupDone /mnt/private/var/db/dslocal/nodes/Default/users/mac.plist /mnt/Users/mac /mnt/private/etc/kcpassword /mnt/Library/Preferences/com.apple.loginwindow.plist /mnt/private/var/db/com.apple.xpc.launchd/disabled.plist
+    umount /mnt && echo UMOUNT OK; sync
+  fi
+fi
+echo "=== done"; poweroff -f

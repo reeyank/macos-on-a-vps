@@ -1,0 +1,51 @@
+diff --git a/src/mtcp/mtcp_restart.c b/src/mtcp/mtcp_restart.c
+index cba2eb85..fa17e834 100644
+--- a/src/mtcp/mtcp_restart.c
++++ b/src/mtcp/mtcp_restart.c
+@@ -93,6 +93,37 @@ static RestoreInfo rinfo;
+ 
+ /* Internal routines */
+ static int read_one_memory_area(RestoreInfo *rinfo, int fd, VA endOfStack);
++
++/* resume: lazy restore of a private anonymous area's bytes. Instead of
++ * reading them, map the image's page-aligned copy MAP_PRIVATE over the area:
++ * the kernel faults pages in from the page cache on first touch and copies a
++ * page only when it is written, so the process runs before its gigabytes are
++ * read. Only for areas of at least LAZY_MAP_MIN bytes, whose data starts at a
++ * page-aligned offset, and never for the heap or a stack (brk and growsdown
++ * keep their anonymous VMAs). The image must stay unchanged while a restored
++ * process runs (vmsnap.sh never rewrites a save in place). */
++#define LAZY_MAP_MIN (1UL << 20)
++static int
++lazy_map_area(RestoreInfo *rinfo, int fd, Area *area)
++{
++  int mtcp_sys_errno;
++  if (!(area->flags & MAP_ANONYMOUS) || (area->flags & MAP_GROWSDOWN) ||
++      area->size < LAZY_MAP_MIN || mtcp_strstr(area->name, "[heap]") ||
++      mtcp_strstr(area->name, "stack")) {
++    return 0;
++  }
++  off_t off = mtcp_sys_lseek(fd, 0, SEEK_CUR);
++  if (off < 0 || (off & 4095) != 0) {
++    return 0;
++  }
++  void *addr = mtcp_sys_mmap(area->addr, area->size, area->prot | PROT_WRITE,
++                             MAP_PRIVATE | MAP_FIXED, fd, off);
++  if (addr != area->addr) {
++    return 0;  /* the anonymous mapping is still there: read instead */
++  }
++  MTCP_ASSERT(mtcp_sys_lseek(fd, off + area->size, SEEK_SET) == off + (off_t)area->size);
++  return 1;
++}
+ static void restorememoryareas(RestoreInfo *rinfo_ptr);
+ static void restore_brk(RestoreInfo *rinfo);
+ static int doAreasOverlap(Area *area, MemRegion *memRegion);
+@@ -1047,6 +1078,8 @@ read_one_memory_area(RestoreInfo *rinfo, int fd, VA endOfStack)
+         DPRINTF(rinfo, "restoring memory region %p of %p bytes at %p\n",
+                     area.mmapFileSize, area.size, area.addr);
+         mtcp_readfile(fd, area.addr, area.mmapFileSize);
++      } else if (lazy_map_area(rinfo, fd, &area)) {
++        /* resume: mapped from the image, faulted in on first touch */
+       } else {
+         mtcp_readfile(fd, area.addr, area.size);
+       }

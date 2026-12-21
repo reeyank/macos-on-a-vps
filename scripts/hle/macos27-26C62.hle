@@ -1,0 +1,17 @@
+# macOS 27.3 (26C62) arm64e, dyld shared cache preferred VAs from ipsw 3.1.763 (dsc map 6.1G)
+# libsystem_platform.dylib / libsystem_c.dylib / libz.1.dylib entries, verified with ipsw dyld disass
+1855ead60 memmove  # __platform_memmove; _memcpy and _memmove alias this one implementation
+1855eaa90 memset   # __platform_memset (_memset at 1855ee724 is a branch here)
+1855eaa30 bzero    # __platform_bzero
+1855e8170 memcmp   # __platform_memcmp
+1855e7b40 strlen   # __platform_strlen
+1855e7aa0 strnlen  # __platform_strnlen
+1855ec0f0 strcmp   # __platform_strcmp$VARIANT$Base (resolver 1855e79a0 picks Base unless MTE bit)
+1855ec550 strcmp   # __platform_strcmp$VARIANT$MTE
+1855ec370 strncmp  # __platform_strncmp$VARIANT$Base (resolver 1855e7a34)
+1855ec1f0 strncmp  # __platform_strncmp$VARIANT$MTE
+1855e8060 memchr   # __platform_memchr
+1855eb060 strchr   # __platform_strchr
+1805a76c0 strrchr  # libsystem_c.dylib _strrchr
+2d132a26c crc32    # libz.1.dylib _crc32
+2d132a0dc adler32  # libz.1.dylib _adler32

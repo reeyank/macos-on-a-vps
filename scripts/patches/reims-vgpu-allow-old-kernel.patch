@@ -1,0 +1,13 @@
+diff --git a/crates/reims-ctl/src/runtime.rs b/crates/reims-ctl/src/runtime.rs
+index f063ff0..a16c540 100644
+--- a/crates/reims-ctl/src/runtime.rs
++++ b/crates/reims-ctl/src/runtime.rs
+@@ -572,7 +572,7 @@ fn kernel_version(release: &str) -> Option<(u32, u32)> {
+ 
+ /// Why a kernel of version `v` runs no VM on reims-vgpu's GPU, if it does not ([`MIN_LINUX`]).
+ pub fn kernel_problem(v: (u32, u32)) -> Option<String> {
+-    (v < MIN_LINUX).then(|| {
++    (v < MIN_LINUX && std::env::var_os("REIMS_ALLOW_OLD_KERNEL").is_none()).then(|| {
+         let min = format!("{}.{}", MIN_LINUX.0, MIN_LINUX.1);
+         format!(
+             "this host runs Linux {}.{}, and a VM on reims-vgpu's GPU needs Linux {min} or later: \

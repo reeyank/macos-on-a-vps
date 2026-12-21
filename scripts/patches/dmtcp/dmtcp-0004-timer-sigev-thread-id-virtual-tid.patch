@@ -1,0 +1,40 @@
+diff --git a/src/plugin/timer/timerlist.cpp b/src/plugin/timer/timerlist.cpp
+index 989fc480..480e6e32 100644
+--- a/src/plugin/timer/timerlist.cpp
++++ b/src/plugin/timer/timerlist.cpp
+@@ -218,8 +218,14 @@ TimerList::postRestart()
+     struct sigevent *sevp = NULL;
+     TimerInfo &tinfo = _iter->second;
+     clockid_t clockid = VIRTUAL_TO_REAL_CLOCK_ID(tinfo.clockid);
++    struct sigevent sevReal;
+     if (!tinfo.sevp_null) {
+       sevp = &tinfo.sevp;
++      if (sevp->sigev_notify == SIGEV_THREAD_ID) {
++        sevReal = *sevp;
++        sevReal._sigev_un._tid = dmtcp_pid_virtual_to_real(sevp->_sigev_un._tid);
++        sevp = &sevReal;
++      }
+     }
+     ASSERT_NE(-1, _real_timer_create(clockid, sevp, &realId),
+                                "creating timer: virt_id={} clock_id={}",
+diff --git a/src/plugin/timer/timerwrappers.cpp b/src/plugin/timer/timerwrappers.cpp
+index c4eabb82..4c039d2d 100644
+--- a/src/plugin/timer/timerwrappers.cpp
++++ b/src/plugin/timer/timerwrappers.cpp
+@@ -78,7 +78,15 @@ timer_create(clockid_t clockid, struct sigevent *sevp, timer_t *timerid)
+     ret = _real_timer_create(realClockId, sevIn, &realId);
+   }
+   if (ret != -1 && timerid != NULL) {
+-    virtId = TimerList::instance().on_timer_create(realId, clockid, sevIn);
++    // resume: a SIGEV_THREAD_ID timer is recorded with the caller's virtual
++    // tid, which postRestart() translates to the thread's new real tid (the
++    // real tid recorded before made every restart's timer_create fail, e.g.
++    // QEMU's per-vCPU host timers)
++    struct sigevent *sevRec = sevIn;
++    if (sevp != NULL && sevp->sigev_notify == SIGEV_THREAD_ID) {
++      sevRec = sevp;
++    }
++    virtId = TimerList::instance().on_timer_create(realId, clockid, sevRec);
+     TRACE("Created POSIX timer: clock_id={} real_clock_id={} real_id={} "
+           "virt_id={}",
+           clockid, realClockId, realId, virtId);
